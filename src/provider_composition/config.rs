@@ -30,7 +30,7 @@ pub(super) struct ProviderConfigV1 {
     pub(super) mcp_servers: BTreeMap<String, McpServerConfig>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct RuntimeSettings {
     pub(crate) model_request_limit_per_turn: usize,
@@ -160,7 +160,7 @@ impl ProviderConfigV1 {
 
 /// Explicit prompt paths, deliberately without prompt bytes. Interactive
 /// Context loading owns their I/O so `doctor` remains content-free.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PromptSources {
     pub(crate) personal_file: Option<PathBuf>,

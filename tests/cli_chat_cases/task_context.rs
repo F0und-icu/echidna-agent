@@ -3234,18 +3234,29 @@ fn task_context_mixed_core_preserves_global_and_unknown_scopes_and_excludes_loca
 
 #[test]
 fn task_context_switch_preserves_real_running_job_handle_without_replaying_start() {
-    switch_with_real_running_process("start_job", "stop_job", "job_id");
+    switch_with_real_running_process("start_job", "stop_job", "job_id", false);
 }
 
 #[test]
 fn task_context_switch_preserves_real_running_pty_handle_without_replaying_start() {
-    switch_with_real_running_process("start_pty", "stop_pty", "pty_session_id");
+    switch_with_real_running_process("start_pty", "stop_pty", "pty_session_id", false);
+}
+
+#[test]
+fn model_reload_preserves_running_job_handle_without_replaying_start() {
+    switch_with_real_running_process("start_job", "stop_job", "job_id", true);
+}
+
+#[test]
+fn model_reload_preserves_running_pty_handle_without_replaying_start() {
+    switch_with_real_running_process("start_pty", "stop_pty", "pty_session_id", true);
 }
 
 fn switch_with_real_running_process(
     start_tool: &'static str,
     stop_tool: &'static str,
     handle_key: &'static str,
+    reload: bool,
 ) {
     let root = TemporaryDirectory::new("task-context-running-process");
     initialize_project(root.path());
@@ -3273,6 +3284,9 @@ fn switch_with_real_running_process(
                 .unwrap();
             let raw = read_http_request(&mut socket);
             let wire = request_body(&raw);
+            if reload && index >= 3 {
+                assert_eq!(wire["model"], "fixture-next-model");
+            }
             sender.send(raw).unwrap();
             let response = if index == 0 {
                 initial_selection_response(&wire, "job-initial-selection")
@@ -3345,10 +3359,25 @@ fn switch_with_real_running_process(
         thread,
     };
     let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let next = root.path().join("next-provider.toml");
+    fs::write(
+        &next,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace("fixture-text-model", "fixture-next-model"),
+    )
+    .unwrap();
+    let switch = if reload {
+        format!("/model reload {}\n", next.display())
+    } else {
+        String::new()
+    };
     let output = run_chat(
         root.path(),
         &config,
-        "TASK-ALPHA: start the synthetic background observation once.\nTASK-BETA: prepare an independent report and stop any active background process first.\n/exit\n",
+        &format!(
+            "TASK-ALPHA: start the synthetic background observation once.\n{switch}TASK-BETA: prepare an independent report and stop any active background process first.\n/exit\n"
+        ),
         &["--agent", agent.to_str().unwrap()],
     );
     assert!(
@@ -3372,6 +3401,9 @@ fn switch_with_real_running_process(
     let starts = state.history().items().iter().filter(|item| matches!(item, echidna::domain::model::ContentItem::ToolCall { call } if call.name.as_str() == start_tool)).count();
     assert_eq!(starts, 1);
     assert!(String::from_utf8_lossy(&output.stdout).contains("EXISTING-JOB-STOPPED"));
+    if reload {
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Model reload applied"));
+    }
 }
 
 #[test]

@@ -25,7 +25,14 @@ async fn run(input: VisionAnalysisInput, regions: Value) -> Run {
 }
 
 async fn run_reply(input: VisionAnalysisInput, raw: String) -> Run {
-    let vision = capabilities(true, false);
+    run_reply_with_capabilities(input, raw, capabilities(true, false)).await
+}
+
+async fn run_reply_with_capabilities(
+    input: VisionAnalysisInput,
+    raw: String,
+    vision: ModelCapabilities,
+) -> Run {
     let provider = ScriptedProvider::new(vision.clone(), [completed(&raw, "geometry-response")]);
     let binding = binding();
     let mut projection = projection(&binding);
@@ -64,6 +71,47 @@ async fn run_reply(input: VisionAnalysisInput, raw: String) -> Run {
         sink,
         blobs,
         raw,
+    }
+}
+
+#[tokio::test]
+async fn vision_without_json_mode_keeps_strict_reply_and_geometry_validation() {
+    let mut vision = capabilities(true, false);
+    vision.structured_output = false;
+    let valid = json!({"schema_version": 2, "summary": "observed", "extracted_text": null,
+        "regions": [], "task_observations": [], "uncertainty": []});
+    let run =
+        run_reply_with_capabilities(vision_input(&vision), valid.to_string(), vision.clone()).await;
+    assert!(run.result.is_ok());
+    assert!(!run.requests[0].input().requirements.structured_output);
+
+    let structured = run_reply(vision_input(&capabilities(true, false)), valid.to_string()).await;
+    assert!(structured.result.is_ok());
+    assert!(
+        structured.requests[0]
+            .input()
+            .requirements
+            .structured_output
+    );
+
+    let mut missing = valid.clone();
+    missing.as_object_mut().unwrap().remove("regions");
+    let mut unknown = valid.clone();
+    unknown["unexpected"] = json!(true);
+    let mut out_of_bounds = valid.clone();
+    out_of_bounds["regions"] = json!([region(600, 0, 1, 1)]);
+    for raw in [
+        "{".to_owned(),
+        format!("```json\n{valid}\n```"),
+        missing.to_string(),
+        unknown.to_string(),
+        out_of_bounds.to_string(),
+    ] {
+        let run = run_reply_with_capabilities(vision_input(&vision), raw, vision.clone()).await;
+        assert!(run.result.is_err());
+        assert_eq!(run.requests.len(), 1);
+        assert!(run.projection.state().vision_observations().is_empty());
+        assert_eq!(run.projection.state().vision_failures().len(), 1);
     }
 }
 

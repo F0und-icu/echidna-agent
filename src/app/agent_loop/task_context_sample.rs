@@ -894,7 +894,7 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
             .retained_provenance;
         let mut expansion = None;
         let (prepared, decision, sample_event_id, refreshed) = loop {
-            let capture = self.capture_compaction_context(self.provider, 1)?;
+            let capture = self.capture_compaction_context(&*self.provider, 1)?;
             let scoped = (!boundary.source_refresh).then(|| boundary.stage.selection_provider());
             let actual_selection_capabilities =
                 scoped.as_ref().map(|(provider, _)| provider.capabilities());

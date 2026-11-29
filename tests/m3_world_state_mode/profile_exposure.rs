@@ -86,8 +86,35 @@ fn vision_route_matrix_is_capability_only_and_forced_modes_validate() {
         ),
         Err(AgentModelProfileError::PrimaryVisionProfileMustDiffer)
     );
-    let incomplete_vision = ModelCapabilities {
+    let unstructured_vision = ModelCapabilities {
         structured_output: false,
+        ..capabilities(true)
+    };
+    assert_eq!(
+        resolve_vision_route(
+            VisionMode::Auto,
+            &capabilities(false),
+            Some(&unstructured_vision),
+            true
+        )
+        .route,
+        VisionRoute::SecondaryTool
+    );
+    assert!(
+        AgentModelProfile::new(
+            ModelProfile::new("unstructured-vision", 1),
+            provider_profile("primary", 1, false),
+            Some(ProviderProfile::new(
+                ModelIdentity::new("fixture-provider", "vision-unstructured"),
+                ModelProfile::new("vision-unstructured", 1),
+                unstructured_vision,
+            )),
+            VisionMode::SecondaryTool,
+        )
+        .is_ok()
+    );
+    let incomplete_vision = ModelCapabilities {
+        streaming: false,
         ..capabilities(true)
     };
     assert_eq!(

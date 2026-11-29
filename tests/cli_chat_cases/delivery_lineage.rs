@@ -224,15 +224,31 @@ fn tool_incremental_retry_uses_only_accepted_baseline_and_requires_real_delivere
         "a logical anchor without actual chain delivery cannot be closed"
     );
 
-    // Explicit historical audit must reject a missing/corrupt original wire
-    // Blob without mutating the Session. Resume retires this Provider chain.
+    // List and export project durable Session state without reconstructing old
+    // requests. Show remains the explicit full historical verification path.
     let before = session_events(root.path(), &session);
+    let run_session = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_echidna"))
+            .current_dir(root.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let export_before = run_session(&["session", "export", &session, "--format", "json"]);
+    assert!(export_before.status.success());
     let required_id = audits[0]["payload"]["components"][0]["blob_id"]
         .as_str()
         .unwrap();
     let required_path = blob_directory.join(required_id);
     let original_blob = fs::read(&required_path).unwrap();
     fs::remove_file(&required_path).unwrap();
+    let list = run_session(&["session", "list"]);
+    assert!(list.status.success());
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list["sessions"][0]["status"], "ok");
+    let export_after = run_session(&["session", "export", &session, "--format", "json"]);
+    assert!(export_after.status.success());
+    assert_eq!(export_after.stdout, export_before.stdout);
     let audit = || {
         Command::new(env!("CARGO_BIN_EXE_echidna"))
             .current_dir(root.path())
@@ -258,4 +274,19 @@ fn tool_incremental_retry_uses_only_accepted_baseline_and_requires_real_delivere
     );
     assert_eq!(session_events(root.path(), &session), before);
     fs::write(required_path, original_blob).unwrap();
+
+    let events_path = root
+        .path()
+        .join(".echidna/sessions")
+        .join(&session)
+        .join("events.jsonl");
+    let mut bytes = fs::read(&events_path).unwrap();
+    bytes.extend_from_slice(b"not an event\n");
+    fs::write(events_path, bytes).unwrap();
+    let list = run_session(&["session", "list"]);
+    assert!(list.status.success());
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list["sessions"][0]["status"], "corrupt");
+    let export = run_session(&["session", "export", &session, "--format", "json"]);
+    assert!(!export.status.success());
 }

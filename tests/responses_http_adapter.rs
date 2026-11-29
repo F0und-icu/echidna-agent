@@ -507,6 +507,55 @@ async fn resolved_image_uses_real_responses_data_url_and_fixed_json_object_outpu
 }
 
 #[tokio::test]
+async fn codex_subscription_image_without_json_mode_omits_text_format() {
+    let (base_url, request_receiver, server) = spawn_sse_server(
+        200,
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"codex-image\",\"status\":\"completed\"}}\n\n",
+    ).await;
+    let directory = support::TemporaryDirectory::new("codex-responses-image");
+    let project = Project::initialize(directory.path()).unwrap();
+    let (artifact_id, _) = publish_image_fixture(&project).await;
+    let mut declared = subscription_capabilities();
+    declared.structured_output = false;
+    let provider = ResponsesHttpAdapter::new(
+        ResponsesHttpConfig::new(
+            base_url,
+            "fixture-codex-model",
+            "codex_subscription:fixture",
+            declared,
+        )
+        .with_codex_subscription_profile(),
+        AccountBoundCredentialSource::new(
+            "codex_subscription:fixture",
+            "fixture-token",
+            "fixture-account",
+        ),
+    )
+    .with_project_image_resolver(project);
+    let input = ModelInputIR::current(
+        "Return the requested JSON object.",
+        vec![ContentItem::ImageArtifact {
+            role: MessageRole::User,
+            artifact_id,
+        }],
+        ModelRequestRequirements::default(),
+    );
+    ModelStreamingService::new(&provider)
+        .consume(full(input), ModelStreamCancellation::new())
+        .await
+        .unwrap();
+    let request = request_receiver.await.unwrap();
+    server.await.unwrap();
+    let body: Value = serde_json::from_str(&request.body).unwrap();
+    assert!(
+        body.get("text")
+            .and_then(|text| text.get("format"))
+            .is_none()
+    );
+    assert_eq!(body["input"][0]["content"][0]["type"], "input_image");
+}
+
+#[tokio::test]
 async fn project_image_resolver_never_crosses_project_artifact_facts() {
     let first_directory = support::TemporaryDirectory::new("responses-image-project-a");
     let first_project = Project::initialize(first_directory.path()).unwrap();

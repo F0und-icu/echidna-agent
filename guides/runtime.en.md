@@ -107,6 +107,10 @@ the chain and completed tools are never replayed.
 
 ## Exports and diagnostics
 
+`session list` and `session export` restore the durable Session state without
+reconstructing every historical request. Use `session show SESSION_ID` for
+the full historical request and source verification; it can take longer.
+
 Export a session while preserving references to its process and materials:
 
 ```sh

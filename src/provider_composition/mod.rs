@@ -39,6 +39,7 @@ pub struct ProviderComposition {
     agent_definition_path: Option<std::path::PathBuf>,
     runtime: RuntimeSettings,
     mcp: McpRuntime,
+    mcp_config: std::collections::BTreeMap<String, crate::adapters::mcp::McpServerConfig>,
 
     diagnostic_output: bool,
 }
@@ -191,6 +192,28 @@ impl ProviderComposition {
         self.primary.as_ref()
     }
 
+    pub(crate) fn primary_provider_shared(&self) -> Arc<dyn ModelProvider> {
+        Arc::clone(&self.primary)
+    }
+
+    pub(crate) fn model_reload_compatible(&self, candidate: &ValidatedProviderConfig) -> bool {
+        let candidate = &candidate.0;
+        self.runtime == candidate.runtime
+            && self.prompt_sources == candidate.prompts
+            && self.agent_definition_path == candidate.agent_definition
+            && self.mcp_config == candidate.mcp_servers
+    }
+
+    pub(crate) fn install_model_composition(&mut self, candidate: Self) {
+        self.agent_profile = candidate.agent_profile;
+        self.primary = candidate.primary;
+        self.compaction = candidate.compaction;
+        self.task_selection = candidate.task_selection;
+        self.vision = candidate.vision;
+        self.primary_request_adapter_version = candidate.primary_request_adapter_version;
+        self.vision_request_adapter_version = candidate.vision_request_adapter_version;
+    }
+
     pub(crate) fn compaction_provider(&self) -> (&dyn ModelProvider, &AgentModelProfile) {
         (self.compaction.0.as_ref(), &self.compaction.1)
     }
@@ -253,6 +276,7 @@ impl ProviderComposition {
         debug: bool,
     ) -> Result<Self, ProviderCompositionError> {
         let config = config.0;
+        let mcp_config = config.mcp_servers.clone();
         let prompt_sources = config.prompts.clone();
         let agent_definition_path = config.agent_definition_path().map(Path::to_path_buf);
         let mcp = McpRuntime::new(config.mcp_servers.clone(), Arc::clone(&credential_source))
@@ -361,6 +385,7 @@ impl ProviderComposition {
             agent_definition_path,
             runtime: config.runtime,
             mcp,
+            mcp_config,
 
             diagnostic_output: debug,
         })

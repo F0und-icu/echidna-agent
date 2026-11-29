@@ -90,7 +90,8 @@ pub struct ToolRegistry {
     context_reader: Option<Arc<dyn crate::ports::context_read::ContextReadPort>>,
     input_verification_enabled: bool,
     automatic_verification_enabled: bool,
-    window_policy: ContextWindowPolicy,
+    window_policy: std::sync::RwLock<ContextWindowPolicy>,
+    context_core_limit: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl ToolRegistry {
@@ -193,7 +194,8 @@ impl ToolRegistry {
             context_reader: None,
             input_verification_enabled: false,
             automatic_verification_enabled: false,
-            window_policy: ContextWindowPolicy::for_window(32768),
+            window_policy: std::sync::RwLock::new(ContextWindowPolicy::for_window(32768)),
+            context_core_limit: None,
         }
     }
 
@@ -233,13 +235,37 @@ impl ToolRegistry {
         self
     }
 
-    pub(crate) fn with_window_policy(mut self, policy: ContextWindowPolicy) -> Self {
-        self.window_policy = policy;
+    pub(crate) fn with_window_policy(self, policy: ContextWindowPolicy) -> Self {
+        self.set_window_policy(policy);
         self
     }
 
+    pub(crate) fn with_context_core_limit(
+        mut self,
+        limit: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.context_core_limit = Some(limit);
+        self
+    }
+
+    pub(crate) fn set_window_policy(&self, policy: ContextWindowPolicy) {
+        *self
+            .window_policy
+            .write()
+            .expect("tool window policy lock poisoned") = policy;
+        if let Some(limit) = &self.context_core_limit {
+            limit.store(
+                policy.core_file_bytes(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
     pub(crate) fn window_policy(&self) -> ContextWindowPolicy {
-        self.window_policy
+        *self
+            .window_policy
+            .read()
+            .expect("tool window policy lock poisoned")
     }
 
     fn register_mcp(&mut self, discovered: &[McpCatalogTool]) -> Result<(), McpError> {
@@ -281,7 +307,7 @@ impl ToolRegistry {
                 self.control_directory_name,
             );
         }
-        builtin_spec.output_policy.max_bytes = self.window_policy.tool_output_bytes();
+        builtin_spec.output_policy.max_bytes = self.window_policy().tool_output_bytes();
         debug_assert_eq!(&builtin_spec.name, name);
         builtin_spec
     }
@@ -608,7 +634,7 @@ impl BuiltinTool {
         let project_root = &registry.project_root;
         let control = registry.control_directory_name;
         let artifact_scope = &registry.artifact_scope;
-        let window_policy = registry.window_policy;
+        let window_policy = registry.window_policy();
         match self {
             Self::Filesystem(tool) => tool.normalize(registry, arguments),
             Self::FileWrite(tool) => tool.normalize(registry, arguments),
@@ -657,13 +683,13 @@ impl BuiltinTool {
             Self::Research(tool) => tool.execute(registry, plan).await,
             Self::SearchFiles => search::execute(&registry.project_root, plan).await,
             Self::ReadOutput => {
-                read_output::execute(&registry.project_root, plan, registry.window_policy).await
+                read_output::execute(&registry.project_root, plan, registry.window_policy()).await
             }
             Self::ContextRead => context_read::execute(registry, plan).await,
             Self::ArtifactStore => artifact::execute(&registry.project_root, plan).await,
             Self::ViewImage => view_image::execute(&registry.project_root, plan).await,
             Self::HttpRequest => {
-                http_request::execute(&registry.project_root, plan, registry.window_policy).await
+                http_request::execute(&registry.project_root, plan, registry.window_policy()).await
             }
             Self::InspectEnvironment => environment::execute(&registry.project_root, plan).await,
             Self::InspectProject => snapshot::execute_registered(registry, plan).await,

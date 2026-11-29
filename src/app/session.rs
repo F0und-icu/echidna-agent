@@ -738,6 +738,7 @@ fn task_source_event(event: &EventEnvelope<serde_json::Value>) -> bool {
         event.event_type.as_str(),
         "session.history_item_recorded"
             | "session.resumed"
+            | "session.provider_session_replaced"
             | "session.agent_definition_applied"
             | "session.compaction_created"
             | "model.sample_rejected"

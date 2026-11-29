@@ -4,6 +4,184 @@ use super::task_context::{
 };
 use super::*;
 
+#[test]
+fn model_reload_preserves_session_and_uses_new_provider_epoch() {
+    use super::task_context::ScriptedResponse::ContinueSelection;
+    let root = TemporaryDirectory::new("jsonl-model-reload");
+    initialize_project(root.path());
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(
+            200,
+            format!(
+                "data: {}\n\n{}",
+                json!({"type":"response.output_item.done","item":{"type":"reasoning","content":[{"type":"reasoning_text","text":"OLD_PROVIDER_REASONING"}]}}),
+                text_response("FIRST_ANSWER", "first-answer")
+            ),
+        ),
+        ContinueSelection { usage: None },
+        Response(200, text_response("SECOND_ANSWER", "second-answer")),
+    ]);
+    let config = write_config(root.path(), &server.base_url);
+    let next = root.path().join("next.toml");
+    fs::write(
+        &next,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace("fixture-text-model", "fixture-next-model")
+            .replace("context_window = 32768", "context_window = 272000"),
+    )
+    .unwrap();
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!(
+            "FIRST_TASK\n/model reload {}\nContinue FIRST_TASK\n/exit\n",
+            next.display()
+        ),
+        &["--output-format", "jsonl"],
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = records(&output.stdout);
+    let index = events
+        .iter()
+        .position(|event| event["type"] == "model_reload")
+        .unwrap();
+    assert_eq!(events[index]["status"], "applied");
+    assert_eq!(events[index]["model"], "fixture-next-model");
+    assert_eq!(events[index]["session_id"], session_id(root.path()));
+    assert_eq!(events[index + 1]["type"], "input");
+    assert_eq!(events[index + 1]["mode"], "task");
+    let wires = (0..4)
+        .map(|_| f2a_request_body(&server.requests, "model switch"))
+        .collect::<Vec<_>>();
+    server.join();
+    assert_eq!(wires[1]["model"], "fixture-text-model");
+    assert_eq!(wires[3]["model"], "fixture-next-model");
+    assert!(wires[3].get("previous_response_id").is_none());
+    assert!(!wires[3].to_string().contains("OLD_PROVIDER_REASONING"));
+    let readback_limit = |wire: &Value| {
+        wire["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "context_read")
+            .unwrap()["parameters"]["properties"]["max_bytes"]["maximum"]
+            .as_u64()
+            .unwrap()
+    };
+    assert!(readback_limit(&wires[3]) > readback_limit(&wires[1]));
+    let session = session_id(root.path());
+    let events = session_events(root.path(), &session);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["event_type"] == "session.provider_session_replaced")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["event_type"] == "session.resumed")
+            .count(),
+        0
+    );
+    let show = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .args(["session", "show", &session])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+}
+
+#[test]
+fn model_reload_rejects_non_model_configuration_without_replacing_session() {
+    let root = TemporaryDirectory::new("jsonl-model-reload-rejected");
+    initialize_project(root.path());
+    let config = write_config(root.path(), "http://127.0.0.1:1/v1");
+    let next = root.path().join("invalid.toml");
+    fs::write(
+        &next,
+        format!(
+            "{}\n[runtime]\nauto_compact = true\n",
+            fs::read_to_string(&config).unwrap()
+        ),
+    )
+    .unwrap();
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!("/model reload {}\n/exit\n", next.display()),
+        &["--output-format", "jsonl"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = records(&output.stdout);
+    let index = events
+        .iter()
+        .position(|event| event["type"] == "model_reload")
+        .unwrap();
+    assert_eq!(events[index]["status"], "rejected");
+    assert_eq!(events[index]["model"], "fixture-text-model");
+    assert_eq!(events[index + 1]["mode"], "task");
+    let session = session_id(root.path());
+    assert!(
+        !session_events(root.path(), &session)
+            .iter()
+            .any(|event| event["event_type"] == "session.provider_session_replaced")
+    );
+}
+
+#[test]
+fn model_reload_does_not_resume_a_stopped_turn() {
+    let root = TemporaryDirectory::new("jsonl-model-reload-stopped");
+    initialize_project(root.path());
+    let body = [
+        json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"draft"}),
+        json!({"type":"response.output_text.done","output_index":0,"content_index":0,"text":"conflict"}),
+        json!({"type":"response.completed","response":{"id":"unaccepted"}}),
+    ].iter().map(|event| format!("data: {event}\n\n")).collect();
+    let server = spawn_scripted_responses_server(vec![InitialSelection, Response(200, body)]);
+    let config = write_config(root.path(), &server.base_url);
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!("FIRST_TASK\n/model reload {}\n/exit\n", config.display()),
+        &["--output-format", "jsonl"],
+    );
+    server.join();
+    assert!(!output.status.success());
+    let events = records(&output.stdout);
+    let reload = events
+        .iter()
+        .find(|event| event["type"] == "model_reload")
+        .unwrap();
+    assert_eq!(reload["status"], "rejected");
+    assert_eq!(reload["model"], "fixture-text-model");
+    let session = session_id(root.path());
+    assert!(
+        !session_events(root.path(), &session)
+            .iter()
+            .any(
+                |event| event["event_type"] == "session.provider_session_replaced"
+                    || event["event_type"] == "session.resumed"
+            )
+    );
+}
+
 fn records(bytes: &[u8]) -> Vec<Value> {
     assert!(bytes.ends_with(b"\n"));
     std::str::from_utf8(bytes)

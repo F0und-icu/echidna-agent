@@ -58,8 +58,11 @@ pub(crate) enum AuthCommand {
         #[arg(long, value_name = "EFFORT")]
         reasoning_effort: Option<String>,
         /// Import the selected catalog model's explicitly advertised capabilities.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "apply_available_capabilities")]
         apply_capabilities: bool,
+        /// Import explicitly advertised capabilities when present.
+        #[arg(long, conflicts_with = "apply_capabilities")]
+        apply_available_capabilities: bool,
     },
 }
 
@@ -163,6 +166,7 @@ async fn run_model_command(
         model,
         reasoning_effort,
         apply_capabilities,
+        apply_available_capabilities,
         ..
     } = command
     else {
@@ -179,11 +183,15 @@ async fn run_model_command(
             "the selected catalog model advertises no importable capabilities; omit --apply-capabilities to preserve the explicit mapping",
         ));
     }
-    let capabilities = apply_capabilities.then(|| CatalogCapabilityImport {
-        context_window: model.context_window,
-        input_modalities: model.input_modalities.clone(),
-        supports_reasoning_summary_parameter: model.supports_reasoning_summary_parameter,
-    });
+    let has_capabilities = model.context_window.is_some()
+        || model.input_modalities.is_some()
+        || model.supports_reasoning_summary_parameter.is_some();
+    let capabilities = (apply_capabilities || (apply_available_capabilities && has_capabilities))
+        .then(|| CatalogCapabilityImport {
+            context_window: model.context_window,
+            input_modalities: model.input_modalities.clone(),
+            supports_reasoning_summary_parameter: model.supports_reasoning_summary_parameter,
+        });
     ProviderComposition::select_model(config, &provider, &model.slug, effort.clone(), capabilities)
         .map_err(|error| selection_error(&error.to_string()))?;
     print_json(&SavedModelSelection {

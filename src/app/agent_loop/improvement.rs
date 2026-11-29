@@ -188,7 +188,7 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
         let mut final_audit = None;
         let mut discard_events =
             |_event: &crate::domain::model::ModelEvent| Ok::<(), ModelStreamingError>(());
-        let provider = self.provider;
+        let provider = &*self.provider;
         let outcome = prepare_and_consume_with_retry(
             provider,
             input.cancellation.clone(),

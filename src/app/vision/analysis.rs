@@ -179,7 +179,7 @@ impl VisionAnalysisInput {
                 capabilities,
                 Vec::new(),
                 ModelRequestRequirements {
-                    structured_output: true,
+                    structured_output: capabilities.structured_output,
                     ..ModelRequestRequirements::default()
                 },
                 None,

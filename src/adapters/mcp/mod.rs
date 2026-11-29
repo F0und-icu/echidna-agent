@@ -38,7 +38,7 @@ impl McpProtocolVersion {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct McpServerConfig {
     pub(crate) url: Option<String>,

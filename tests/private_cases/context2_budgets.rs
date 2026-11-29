@@ -358,6 +358,39 @@ fn config_defaults_validation_and_fingerprint_share_one_policy_snapshot() {
 }
 
 #[test]
+fn updated_window_reaches_tool_schema_dispatch_and_context_reader() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let small = ContextBudgetPolicy::default()
+        .for_capabilities(&capabilities(32_768, None))
+        .unwrap();
+    let large = ContextBudgetPolicy::default()
+        .for_capabilities(&capabilities(272_000, None))
+        .unwrap();
+    let core = std::sync::Arc::new(AtomicUsize::new(small.core_file_bytes()));
+    let tools = ToolRegistry::for_project(".")
+        .with_context_core_limit(core.clone())
+        .with_window_policy(small);
+    tools.set_window_policy(large);
+    assert_eq!(core.load(Ordering::Relaxed), large.core_file_bytes());
+    let spec = tools
+        .catalog()
+        .into_iter()
+        .find(|spec| spec.name.as_str() == "read_output")
+        .unwrap();
+    assert_eq!(
+        spec.input_schema["properties"]["max_bytes"]["maximum"],
+        large.readback_max_bytes()
+    );
+    assert_eq!(spec.output_policy.max_bytes, large.tool_output_bytes());
+    let call = ToolCall::new(
+        ToolCallId::new("read"),
+        ToolName::new("read_output"),
+        serde_json::json!({"blob_id":"a".repeat(64), "max_bytes":large.readback_max_bytes()}),
+    );
+    assert!(tools.plan(ExecutionId::new("accepted"), call).is_ok());
+}
+
+#[test]
 fn tool_schema_and_dispatch_use_same_configured_readback_bound() {
     let policy = ContextBudgetPolicy {
         readback_default_bps: 50,

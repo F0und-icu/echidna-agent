@@ -2,6 +2,171 @@
 use super::task_context::{ScriptedResponse, definition, spawn_scripted_responses_server};
 use super::*;
 
+#[test]
+fn model_reload_survives_restart_resume_and_compaction_without_tool_replay() {
+    let root = TemporaryDirectory::new("task-model-reload-resume");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let first = spawn_scripted_responses_server(vec![
+        ScriptedResponse::InitialSelection,
+        ScriptedResponse::Response(
+            200,
+            m4_long_flow_tool_response(
+                "switch-once",
+                "run_command",
+                json!({"argv":["/bin/sh","-c","printf 'once\\n' >> switch-count.txt"]}),
+                "switch-tool",
+            ),
+        ),
+        ScriptedResponse::Response(
+            200,
+            text_response(
+                &format!("ORIGINAL-RESULT {}", "original detail ".repeat(3000)),
+                "switch-first",
+            ),
+        ),
+    ]);
+    let config = write_context_window_config(root.path(), &first.base_url, 272_000);
+    let first_base_url = first.base_url.clone();
+    let selected = root.path().join("selected-model.toml");
+    fs::write(
+        &selected,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace("fixture-text-model", "fixture-next-model"),
+    )
+    .unwrap();
+    let initial = run_chat(
+        root.path(),
+        &config,
+        &format!(
+            "Perform the counted task.\n/model reload {}\n/exit\n",
+            selected.display()
+        ),
+        &["--agent", agent.to_str().unwrap()],
+    );
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    for _ in 0..3 {
+        f2a_request_body(&first.requests, "before model reload");
+    }
+    first.join();
+    assert!(String::from_utf8_lossy(&initial.stdout).contains("Model reload applied"));
+    let session = session_id(root.path());
+    let before = session_events(root.path(), &session);
+    assert_eq!(
+        before
+            .iter()
+            .filter(|event| event["event_type"] == "session.provider_session_replaced")
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("switch-count.txt")).unwrap(),
+        "once\n"
+    );
+
+    let resumed_server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::ContinueSelection { usage: None },
+        ScriptedResponse::Response(
+            200,
+            text_response(
+                &format!("RESUMED-RESULT {}", "continued detail ".repeat(3000)),
+                "switch-resumed",
+            ),
+        ),
+        ScriptedResponse::Response(
+            200,
+            compaction_summary_response(
+                "The counted task ran once and was continued.",
+                "switch-summary",
+            ),
+        ),
+    ]);
+    fs::write(
+        &selected,
+        fs::read_to_string(&selected)
+            .unwrap()
+            .replace(&first_base_url, &resumed_server.base_url),
+    )
+    .unwrap();
+    let resumed = run_chat(
+        root.path(),
+        &selected,
+        "Continue the counted task.\n/compact\n/exit\n",
+        &["--resume", &session],
+    );
+    assert!(
+        resumed.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&resumed.stdout),
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&resumed.stdout).contains("Compaction revision 1 applied"));
+    let wires = (0..3)
+        .map(|_| f2a_request_body(&resumed_server.requests, "after model reload and restart"))
+        .collect::<Vec<_>>();
+    resumed_server.join();
+    assert_eq!(wires[1]["model"], "fixture-next-model");
+    assert!(
+        wires[1]
+            .get("previous_response_id")
+            .is_none_or(Value::is_null)
+    );
+    let after = session_events(root.path(), &session);
+    assert!(after.starts_with(&before));
+    let replaced = after
+        .iter()
+        .find(|event| event["event_type"] == "session.provider_session_replaced")
+        .unwrap();
+    let resumed_epoch = after
+        .iter()
+        .find(|event| event["event_type"] == "session.resumed")
+        .unwrap();
+    assert_ne!(
+        replaced["payload"]["primary_provider_session"]["id"],
+        resumed_epoch["payload"]["primary_provider_session"]["id"]
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|event| event["event_type"] == "session.resumed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|event| event["event_type"] == "session.compaction_created")
+            .count(),
+        1
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|event| event["event_type"] == "tool.execution_outcome_recorded")
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("switch-count.txt")).unwrap(),
+        "once\n"
+    );
+    let show = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .args(["session", "show", &session])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+}
+
 fn select_original_for_later_audit(candidates: &Value) -> Value {
     let source = candidates["context"]
         .as_array()

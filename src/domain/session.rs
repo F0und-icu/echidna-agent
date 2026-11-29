@@ -234,6 +234,9 @@ pub enum SessionEvent {
     Resumed {
         primary_provider_session: ProviderSessionRef,
     },
+    ProviderSessionReplaced {
+        primary_provider_session: ProviderSessionRef,
+    },
     Ended,
     ExecutionReceiptRecorded {
         receipt: ExecutionReceipt,
@@ -344,6 +347,9 @@ impl SessionEvent {
             Self::SubcommandCheckpointed { .. } => EventType::new(SUBCOMMAND_CHECKPOINT_EVENT_TYPE),
             Self::Started { .. } => EventType::new(SESSION_STARTED_EVENT_TYPE),
             Self::Resumed { .. } => EventType::new(SESSION_RESUMED_EVENT_TYPE),
+            Self::ProviderSessionReplaced { .. } => {
+                EventType::new("session.provider_session_replaced")
+            }
             Self::Ended => EventType::new(SESSION_ENDED_EVENT_TYPE),
             Self::ExecutionReceiptRecorded { .. } => EventType::new(RECEIPT_RECORDED_EVENT_TYPE),
             Self::ToolResultCacheHit { .. } => EventType::new(CACHE_HIT_EVENT_TYPE),
@@ -499,6 +505,9 @@ impl SessionEvent {
                 primary_provider_session,
             }
             | Self::Resumed {
+                primary_provider_session,
+            }
+            | Self::ProviderSessionReplaced {
                 primary_provider_session,
             } => serde_json::to_value(SessionLifecyclePayload::current(
                 primary_provider_session.clone(),
@@ -698,6 +707,13 @@ impl SessionEvent {
                 let payload: SessionLifecyclePayload = decode_strict_payload(event_type, payload)?;
                 require_current_payload_schema(event_type, payload.schema_version)?;
                 Ok(Self::Resumed {
+                    primary_provider_session: payload.primary_provider_session,
+                })
+            }
+            "session.provider_session_replaced" => {
+                let payload: SessionLifecyclePayload = decode_strict_payload(event_type, payload)?;
+                require_current_payload_schema(event_type, payload.schema_version)?;
+                Ok(Self::ProviderSessionReplaced {
                     primary_provider_session: payload.primary_provider_session,
                 })
             }
@@ -1787,6 +1803,20 @@ fn apply_session_event(
             state.resume_count = increment("resume count", state.resume_count)?;
             state.primary_provider_session = Some(primary_provider_session);
             state.recovered_history_item_count = state.history.items().len();
+        }
+        SessionEvent::ProviderSessionReplaced {
+            primary_provider_session,
+        } => {
+            state.ensure_no_unknown_improvement()?;
+            state.ensure_completed_history()?;
+            require_primary_provider_session(&primary_provider_session)?;
+            require_transition(
+                state.lifecycle,
+                "session.provider_session_replaced",
+                SessionLifecycle::Active,
+            )?;
+            record_fresh_primary_provider_session_id(state, &primary_provider_session)?;
+            state.primary_provider_session = Some(primary_provider_session);
         }
         SessionEvent::Ended => {
             require_transition(state.lifecycle, "session.ended", SessionLifecycle::Active)?;

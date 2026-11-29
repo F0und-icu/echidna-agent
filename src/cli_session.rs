@@ -13,7 +13,7 @@ use crate::adapters::project_event_store::{
 use crate::app::session::SessionProjection;
 use crate::domain::events::{EventId, OccurredAt, StreamId};
 use crate::domain::model::{ContentItem, MessageRole};
-use crate::domain::session::{SessionEvent, SessionLifecycle, SessionState};
+use crate::domain::session::{SessionEvent, SessionLifecycle, SessionReducer, SessionState};
 use crate::ports::EventSource;
 use crate::{CliError, discover_current_project, print_json};
 
@@ -199,7 +199,7 @@ pub(crate) fn print_list() -> Result<(), CliError> {
 pub(crate) fn print_show(requested: &str) -> Result<(), CliError> {
     let project = discover_current_project()?;
     let session_id = require_session(&project, requested)?;
-    let state = reduce(&project, &session_id).map_err(session_error)?;
+    let state = reduce_verified(&project, &session_id).map_err(session_error)?;
     print_json(&SessionShowReport {
         command: "session show",
         status: "ok",
@@ -462,6 +462,14 @@ fn indent(value: &str) -> String {
 }
 
 fn reduce(project: &Project, session_id: &StreamId) -> Result<SessionState, String> {
+    let events =
+        read_existing_session_events(project, session_id).map_err(|error| error.to_string())?;
+    SessionReducer
+        .reduce(events)
+        .map_err(|error| error.to_string())
+}
+
+fn reduce_verified(project: &Project, session_id: &StreamId) -> Result<SessionState, String> {
     let events =
         read_existing_session_events(project, session_id).map_err(|error| error.to_string())?;
     let project_events =

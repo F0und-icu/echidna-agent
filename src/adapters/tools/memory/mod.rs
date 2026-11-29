@@ -622,7 +622,7 @@ impl Tool {
                     false,
                 ),
                 ToolExposure::Deferred,
-                write_input_schema(registry.window_policy.core_memory_bytes()),
+                write_input_schema(registry.window_policy().core_memory_bytes()),
                 output_schema(),
                 ToolParallelism::ResourceLocked,
                 Some("file:.echidna/memory/{path},file:.echidna/research.jsonl"),
@@ -673,8 +673,8 @@ impl Tool {
                         .as_ref()
                         .expect("Memory Tool is registered only with a scope"),
                     plan,
-                    registry.window_policy.core_memory_bytes(),
-                    registry.window_policy.core_file_bytes(),
+                    registry.window_policy().core_memory_bytes(),
+                    registry.window_policy().core_file_bytes(),
                 )
                 .await
             }
@@ -687,8 +687,8 @@ impl Tool {
                         .as_ref()
                         .expect("Memory Tool is registered only with a scope"),
                     plan,
-                    registry.window_policy.core_memory_bytes(),
-                    registry.window_policy.core_file_bytes(),
+                    registry.window_policy().core_memory_bytes(),
+                    registry.window_policy().core_file_bytes(),
                 )
                 .await
             }

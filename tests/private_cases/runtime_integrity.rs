@@ -77,6 +77,7 @@ fn resume_checks_current_sources_without_auditing_retired_requests() {
         store: &store,
         ids: Mutex::new(BTreeSet::new()),
     };
+    let started = std::time::Instant::now();
     let full = SessionProjection::replay_project_verified(
         id.clone(),
         &events,
@@ -85,6 +86,18 @@ fn resume_checks_current_sources_without_auditing_retired_requests() {
         &reads,
     )
     .unwrap();
+    let full_elapsed = started.elapsed();
+    let started = std::time::Instant::now();
+    let state = crate::domain::session::SessionReducer
+        .reduce(events.iter().cloned())
+        .unwrap();
+    let reduced_elapsed = started.elapsed();
+    assert_eq!(&state, full.state());
+    eprintln!(
+        "fixture events={} requests={} full={full_elapsed:?} state={reduced_elapsed:?}",
+        events.len(),
+        state.request_audits().len(),
+    );
     let full_reads = std::mem::take(&mut *reads.ids.lock().unwrap());
     let recent = SessionProjection::replay_for_resume(
         id.clone(),

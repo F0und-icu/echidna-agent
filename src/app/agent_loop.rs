@@ -403,8 +403,24 @@ struct CommittedPrimaryDelivery {
     project_memory_core: Option<crate::domain::context::ContextFragment>,
 }
 
+enum PrimaryProvider<'a, Provider: ?Sized> {
+    Borrowed(&'a Provider),
+    Shared(Arc<Provider>),
+}
+
+impl<Provider: ?Sized> std::ops::Deref for PrimaryProvider<'_, Provider> {
+    type Target = Provider;
+
+    fn deref(&self) -> &Provider {
+        match self {
+            Self::Borrowed(provider) => provider,
+            Self::Shared(provider) => provider,
+        }
+    }
+}
+
 pub struct AgentLoop<'provider, 'tools, Provider: ?Sized, Tools: ?Sized> {
-    provider: &'provider Provider,
+    provider: PrimaryProvider<'provider, Provider>,
     tools: &'tools Tools,
     output_publisher: Option<Box<output_capture::OutputPublisher<'tools>>>,
     prompt_composition: PromptComposition,
@@ -508,7 +524,7 @@ where
             .tool_exposure()
             .restricted_to_catalog(&tools.catalog());
         Ok(Self {
-            provider,
+            provider: PrimaryProvider::Borrowed(provider),
             tools,
             prompt_composition,
             output_publisher: None,
@@ -786,6 +802,22 @@ where
 
     pub fn agent_model_profile(&self) -> Option<&AgentModelProfile> {
         self.active_agent_model_profile.as_ref()
+    }
+
+    /// Install a durably published idle-boundary Provider epoch.
+    pub(crate) fn replace_primary_provider(
+        &mut self,
+        provider: Arc<Provider>,
+        profile: AgentModelProfile,
+        session: ProviderSession,
+    ) {
+        self.model = profile.primary().model().clone();
+        self.profile = profile.primary().profile().clone();
+        self.provider = PrimaryProvider::Shared(provider);
+        self.provider_session = session;
+        self.active_agent_model_profile = Some(profile);
+        self.pending_agent_model_profile = None;
+        self.clear_committed_primary_delivery_state();
     }
 
     /// The most recently compiled Context, including a request which later
@@ -1672,7 +1704,7 @@ where
         assessment: &BaselineAssessment,
         event_stage: &mut ModelStreamingEventStage<'_>,
     ) -> Result<ModelStreamOutcome, AgentLoopError> {
-        let provider = self.provider;
+        let provider = &*self.provider;
         prepare_and_consume_with_retry(
             provider,
             cancellation,

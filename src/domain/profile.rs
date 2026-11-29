@@ -249,10 +249,7 @@ pub fn resolve_vision_route(
 }
 
 fn supports_secondary_vision(capabilities: &ModelCapabilities) -> bool {
-    capabilities.text_input
-        && capabilities.image_input
-        && capabilities.structured_output
-        && capabilities.streaming
+    capabilities.text_input && capabilities.image_input && capabilities.streaming
 }
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
@@ -271,8 +268,6 @@ pub enum AgentModelProfileError {
     PrimaryImageInputRequired,
     #[error("secondary_tool Vision mode requires a Vision Provider profile")]
     VisionProfileRequired,
-    #[error(
-        "the optional Vision Provider must declare text, image, structured-output, and streaming support"
-    )]
+    #[error("the optional Vision Provider must declare text, image, and streaming support")]
     VisionCapabilitiesIncomplete,
 }

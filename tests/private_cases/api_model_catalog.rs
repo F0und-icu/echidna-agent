@@ -271,6 +271,79 @@ generation = 1
     }
 
     #[test]
+    fn available_capabilities_uses_one_catalog_and_keeps_missing_values() {
+        for (catalog, expected_window, expected_image) in [
+            (json!({"id":"chosen"}), 32768, false),
+            (
+                json!({"id":"chosen","context_window":272000,"input_modalities":["text","image"]}),
+                272000,
+                true,
+            ),
+        ] {
+            let directory = TemporaryDirectory::new("api-catalog-available");
+            let server = Server::new(vec![data(json!([catalog]))]);
+            let path = write_config(
+                directory.path(),
+                &server.base,
+                &format!("api_key = \"{KEY}\""),
+            );
+            let output = cli(
+                directory.path(),
+                &path,
+                &[
+                    "select-model",
+                    "--provider",
+                    "custom",
+                    "--model",
+                    "chosen",
+                    "--apply-available-capabilities",
+                ],
+            );
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let saved: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            let selected = &saved["capability_mappings"]["custom-selection-2"];
+            assert_eq!(
+                selected["context_window"].as_integer(),
+                Some(expected_window)
+            );
+            assert_eq!(selected["image_input"].as_bool(), Some(expected_image));
+            let requests = server.finish();
+            assert_eq!(requests.len(), 1);
+            assert_get(&requests[0]);
+        }
+    }
+
+    #[test]
+    fn strict_and_available_import_flags_are_mutually_exclusive() {
+        let directory = TemporaryDirectory::new("api-catalog-conflicting-flags");
+        let path = write_config(
+            directory.path(),
+            "http://127.0.0.1:1",
+            &format!("api_key = \"{KEY}\""),
+        );
+        let before = fs::read(&path).unwrap();
+        let output = cli(
+            directory.path(),
+            &path,
+            &[
+                "select-model",
+                "--provider",
+                "custom",
+                "--model",
+                "chosen",
+                "--apply-capabilities",
+                "--apply-available-capabilities",
+            ],
+        );
+        assert!(!output.status.success());
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
     fn actual_cli_selection_imports_only_advertised_metadata_and_preserves_other_state() {
         let directory = TemporaryDirectory::new("api-catalog-cli-select");
         let server = Server::new(vec![data(json!([{

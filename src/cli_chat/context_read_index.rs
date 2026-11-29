@@ -1339,7 +1339,11 @@ impl ColdIndex {
     pub(in crate::cli_chat) fn acquire(
         session: &super::super::DurableChatSession,
     ) -> Result<Arc<Self>, ChatError> {
-        let runtime = ContextReadRuntime::new(session, 0, false)?;
+        let runtime = ContextReadRuntime::new(
+            session,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            false,
+        )?;
         Self::acquire_runtime(&runtime)
     }
 

@@ -95,6 +95,9 @@ reasoning-output 子集，并绑定实际请求审计保存。子集已经包含
 
 ## 导出与诊断
 
+`session list` 和 `session export` 恢复耐久会话状态，不逐一重建历史请求。
+使用 `session show SESSION_ID` 对历史请求及其来源进行完整核验，耗时可能较长。
+
 导出指定会话，保留对过程和材料的引用：
 
 ```sh

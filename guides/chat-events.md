@@ -11,6 +11,7 @@ Every line is one flushed JSON object with `v: 1` and a `type`. Newlines inside 
 | Type | Fields and meaning |
 | --- | --- |
 | `session` | `session_id`, `disposition` (`started` or `resumed`). A session switch emits a new record. |
+| `model_reload` | `session_id`, `status` (`applied` or `rejected`), `message`, current primary `model`, and nullable `reasoning_effort`. Wait for the following `input.mode=task` before sending another command. |
 | `input` | `mode` is `task`, `processing` or `paste`. |
 | `assistant_delta` | Append `text` to the assistant's draft. Preserve embedded whitespace. |
 | `sample` | `role`, process-local `request_id` and `state` (`started`, `completed`, `rejected` or `interrupted`). Use the primary sample boundary to mark abandoned draft output. Completion here refers to the Provider stream. |
@@ -26,6 +27,16 @@ Every line is one flushed JSON object with `v: 1` and a `type`. Newlines inside 
 | `error` | A Chat failure, including startup errors after CLI argument parsing. `text` explains the failure. A fatal exit returns a nonzero code. |
 
 The stream is a live display. Read it continuously. Regular output applies pipe backpressure. Tool previews share a bounded queue and can be skipped while execution proceeds. Use the existing Session export for a durable transcript.
+
+At a completed idle boundary, `/model reload <absolute config path>` changes
+the configured model while retaining the Session and Agent. The candidate may
+change model composition but not prompts, Agent definition path, runtime or MCP
+settings. Pending images and stopped Turns prevent the change. Running Jobs and
+PTYs retain their existing handles and continue through the change.
+The old Provider's volatile continuation is retired; the next request starts a
+fresh ProviderSession. A rejected reload leaves the active model unchanged.
+Successful reload adds a Session event that older Echidna binaries do not
+understand; use a binary with model-reload support to reopen that Session.
 
 Each physical attempt starts a new process-local request ID, including retries.
 Combine it with the child process identity across invocations. `sample` starts

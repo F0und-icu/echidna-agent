@@ -19,6 +19,13 @@ pub(crate) enum Event<'a> {
         session_id: &'a str,
         disposition: &'a str,
     },
+    ModelReload {
+        session_id: &'a str,
+        status: &'a str,
+        message: &'a str,
+        model: &'a str,
+        reasoning_effort: Option<&'a str>,
+    },
     Input {
         mode: &'a str,
     },

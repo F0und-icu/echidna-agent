@@ -218,6 +218,10 @@ input metadata while selecting:
 echidna --config /absolute/path/codex.toml auth select-model --provider codex --apply-capabilities
 ```
 
+Use `--apply-available-capabilities` when metadata may be absent. It imports
+only fields advertised by the same catalog request and preserves the remaining
+configured capabilities.
+
 Changing only the model ID does not update `context_window`. Leaving the
 template at 272000 keeps local planning at 272K. If the service does not provide an
 importable window, configure its documented capacity explicitly.

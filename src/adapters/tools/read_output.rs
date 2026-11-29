@@ -131,6 +131,6 @@ pub(super) fn spec(registry: &ToolRegistry) -> ToolSpec {
         5_000,
     );
     spec.input_schema["properties"]["max_bytes"]["maximum"] =
-        json!(registry.window_policy.readback_max_bytes());
+        json!(registry.window_policy().readback_max_bytes());
     spec
 }

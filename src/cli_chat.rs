@@ -84,15 +84,17 @@ static NEXT_CHAT_SESSION: AtomicU64 = AtomicU64::new(1);
 /// Provider, URL, model, credential source, or protocol Adapter itself.
 pub(crate) async fn run(
     project: Project,
-    composition: &ProviderComposition,
+    mut active_composition: ProviderComposition,
+    debug_failures: Option<PathBuf>,
     mut requested_agent: Option<PathBuf>,
     mut requested_session: Option<String>,
     mut requested_domain: Option<DomainProfile>,
     mut requested_phase: Option<ResearchPhase>,
 ) -> Result<(), ChatError> {
-    let startup_timing = timing::TurnTiming::new(composition.diagnostic_output_enabled());
+    let debug = active_composition.diagnostic_output_enabled();
+    let startup_timing = timing::TurnTiming::new(active_composition.diagnostic_output_enabled());
     let _runtime_lease = project.acquire_chat_runtime_lease()?;
-    let discovered_mcp = composition.discover_chat_mcp().await?;
+    let discovered_mcp = active_composition.discover_chat_mcp().await?;
     startup_timing.checkpoint("resume_discovery");
     let display = JsonLines::current();
     let terminal_input = display.is_none() && io::stdin().is_terminal();
@@ -101,6 +103,7 @@ pub(crate) async fn run(
     let mut chat_input = None;
     let mut next_binding = None;
     'sessions: loop {
+        let composition = &active_composition;
         let explicit_resume = requested_session.is_some();
         let session_id = match requested_session.take() {
             Some(session_id) => StreamId::new(session_id),
@@ -152,8 +155,9 @@ pub(crate) async fn run(
 
         let tools = session.bound_tools(&discovered_mcp, composition)?;
         let mut context_cache = context::ChatContextCache::default();
+        let initial_primary = composition.primary_provider_shared();
         let mut agent = AgentLoop::with_primary_context(
-            composition.primary_provider(),
+            initial_primary.as_ref(),
             &tools,
             composition.agent_profile().primary().model().clone(),
             composition.agent_profile().primary().profile().clone(),
@@ -188,7 +192,7 @@ pub(crate) async fn run(
             session.project.project_id().clone(),
             ProjectEventStream::Session(session_id.clone()).stream_id(),
         )?;
-        let audit_context = RequestAuditRunContext::new(
+        let mut audit_context = RequestAuditRunContext::new(
             binding,
             composition.primary_request_adapter_version().clone(),
         );
@@ -242,6 +246,7 @@ pub(crate) async fn run(
         );
         let tool_output = std::cell::RefCell::new(tool_output::ToolOutput::default());
         loop {
+            let composition = &active_composition;
             lines.prompt(crate::terminal_console::InputMode::Task)?;
             let follow_up = pending_input.is_some();
             let line = if pending_input.is_some() {
@@ -331,6 +336,88 @@ pub(crate) async fn run(
                     session_id.as_str()
                 );
                 return recovery::exit_status(recovery_state);
+            }
+            if line == "/model reload" || line.starts_with("/model reload ") {
+                let path = line
+                    .strip_prefix("/model reload ")
+                    .map(str::trim)
+                    .unwrap_or("");
+                let candidate = if path.is_empty() {
+                    Err("Usage: /model reload <config path>".to_owned())
+                } else if recovery_state != recovery::RecoveryState::Ready {
+                    Err(
+                        "Model reload requires a completed Turn; resolve the stopped state first."
+                            .to_owned(),
+                    )
+                } else if !pending_images.is_empty() {
+                    Err(
+                        "Model reload requires no queued images; submit them or use /image cancel."
+                            .to_owned(),
+                    )
+                } else if let Err(error) = agent.history().ensure_all_tool_calls_paired() {
+                    Err(error.to_string())
+                } else {
+                    ProviderComposition::load_config(path)
+                        .map_err(|error| error.to_string())
+                        .and_then(|config| {
+                            if !composition.model_reload_compatible(&config) {
+                                return Err("Model reload cannot change non-model configuration.".to_owned());
+                            }
+                            ProviderComposition::compose_for_project(
+                                config,
+                                Arc::new(crate::adapters::credentials::ProcessEnvironmentCredentialSource),
+                                project.clone(),
+                                debug_failures.clone(),
+                                debug,
+                            ).map_err(|error| error.to_string())
+                        })
+                };
+                let (status, message) = match candidate {
+                    Ok(candidate) => {
+                        let window_policy = candidate
+                            .runtime()
+                            .context_budget
+                            .for_capabilities(candidate.agent_profile().primary().capabilities())
+                            .map_err(AgentLoopError::from)?;
+                        let provider_session = session.replace_provider_session(&agent)?;
+                        tools.set_window_policy(window_policy);
+                        agent.replace_primary_provider(
+                            candidate.primary_provider_shared(),
+                            candidate.agent_profile().clone(),
+                            provider_session,
+                        );
+                        audit_context = RequestAuditRunContext::new(
+                            RequestAuditBinding::new(
+                                session.project.project_id().clone(),
+                                ProjectEventStream::Session(session_id.clone()).stream_id(),
+                            )?,
+                            candidate.primary_request_adapter_version().clone(),
+                        );
+                        active_composition.install_model_composition(candidate);
+                        (
+                            "applied",
+                            "Model configuration applied; ProviderSession replaced.",
+                        )
+                    }
+                    Err(error) => {
+                        report_model_reload(
+                            display.as_ref(),
+                            &session_id,
+                            composition,
+                            "rejected",
+                            &error,
+                        )?;
+                        continue;
+                    }
+                };
+                report_model_reload(
+                    display.as_ref(),
+                    &session_id,
+                    &active_composition,
+                    status,
+                    message,
+                )?;
+                continue;
             }
             if recovery_state != recovery::RecoveryState::Ready
                 && line != "/context"
@@ -1333,6 +1420,52 @@ struct DurableChatSession {
 }
 
 impl DurableChatSession {
+    fn replace_provider_session<Provider, Tools>(
+        &self,
+        agent: &AgentLoop<'_, '_, Provider, Tools>,
+    ) -> Result<ProviderSession, ChatError>
+    where
+        Provider: crate::ports::model::ModelProvider + ?Sized,
+        Tools: crate::ports::tool::ToolExecutor + ?Sized,
+    {
+        self.with_projection(|projection, store, stream_id| {
+            if let Some(call_id) = unresolved_receipted_tool_call(projection.state()) {
+                return Err(ChatError::UnresolvedExecutionReceipt {
+                    call_id: call_id.as_str().to_owned(),
+                });
+            }
+            recovery::validate_runtime_history(projection.state(), agent)?;
+            let sequence = store.next_sequence()?;
+            let provider = ProviderSession::new(
+                ProviderSessionId::new(format!(
+                    "primary:{}:{}",
+                    self.session_id.as_str(),
+                    sequence.get()
+                )),
+                ProviderSessionRole::Primary,
+                sequence.get(),
+            );
+            let event = SessionEvent::ProviderSessionReplaced {
+                primary_provider_session: provider.reference().clone(),
+            }
+            .into_envelope(
+                event_id(
+                    self.project.project_id(),
+                    &self.session_id,
+                    sequence.get(),
+                    "model-reload",
+                ),
+                stream_id,
+                sequence,
+                occurred_at(),
+            )?;
+            projection
+                .append(store, event)
+                .map_err(ChatError::from_session_append)?;
+            Ok(provider)
+        })
+    }
+
     fn publish_binding(&self, binding: &AgentDefinitionBinding) -> Result<(), ChatError> {
         *self
             .current_binding
@@ -2047,6 +2180,34 @@ impl DurableChatSession {
         }
         Ok(())
     }
+}
+
+fn report_model_reload(
+    display: Option<&JsonLines>,
+    session_id: &StreamId,
+    composition: &ProviderComposition,
+    status: &str,
+    message: &str,
+) -> Result<(), ChatError> {
+    let primary = composition.agent_profile().primary();
+    let model = primary.model().model_id.to_string();
+    let effort = primary
+        .capabilities()
+        .reasoning_effort
+        .as_ref()
+        .map(|value| value.as_str());
+    if let Some(display) = display {
+        display.send(DisplayEvent::ModelReload {
+            session_id: session_id.as_str(),
+            status,
+            message,
+            model: &model,
+            reasoning_effort: effort,
+        })?;
+    } else {
+        console_println!("Model reload {status}: {message} Model: {model}.");
+    }
+    Ok(())
 }
 
 enum ReceiptRecordDisposition {

@@ -156,7 +156,7 @@ fn artifact_reference(reference: &str) -> Option<(&str, &str, Option<&str>)> {
 
 pub(super) struct ContextReadRuntime {
     session: DurableChatSession,
-    core_limit: usize,
+    core_limit: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     diagnostics: bool,
     index: std::sync::Mutex<Vec<index::ColdSearch>>,
 }
@@ -206,7 +206,7 @@ impl ContextReadRuntime {
     }
     pub(super) fn new(
         session: &DurableChatSession,
-        core_limit: usize,
+        core_limit: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         diagnostics: bool,
     ) -> Result<Self, ChatError> {
         let mut reader_session = DurableChatSession::new(
@@ -492,7 +492,7 @@ impl ContextReadRuntime {
             Err(_) => return Ok((None, None)),
         };
         let store = LocalProjectMemory::with_scope(&self.session.project, scope.clone())
-            .with_core_byte_limit(self.core_limit);
+            .with_core_byte_limit(self.core_limit.load(std::sync::atomic::Ordering::Relaxed));
         let mut bytes = Vec::new();
         let mut position = 0usize;
         let document = store
@@ -633,7 +633,7 @@ impl ContextReadRuntime {
             return Ok(());
         };
         let store = LocalProjectMemory::with_scope(&self.session.project, scope)
-            .with_core_byte_limit(self.core_limit);
+            .with_core_byte_limit(self.core_limit.load(std::sync::atomic::Ordering::Relaxed));
         store
             .visit_context_paths(|path| visit(&store, &path))
             .map_err(super::context::ChatContextRefreshError::from)?;

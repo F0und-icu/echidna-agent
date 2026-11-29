@@ -169,9 +169,12 @@ impl DurableChatSession {
             .context_budget
             .for_capabilities(composition.agent_profile().primary().capabilities())
             .map_err(crate::app::agent_loop::AgentLoopError::from)?;
+        let core_limit = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
+            window_policy.core_file_bytes(),
+        ));
         let context_reader = std::sync::Arc::new(super::context_read::ContextReadRuntime::new(
             self,
-            window_policy.core_file_bytes(),
+            core_limit.clone(),
             composition.diagnostic_output_enabled(),
         )?);
         ToolRegistry::for_agent_with_mcp(
@@ -193,6 +196,7 @@ impl DurableChatSession {
                         .rsi()
                         .is_some_and(|rsi| rsi.improvement),
                 )
+                .with_context_core_limit(core_limit)
                 .with_window_policy(window_policy)
         })
         .map_err(ChatError::from)

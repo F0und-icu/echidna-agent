@@ -120,7 +120,7 @@ enum CliCommand {
 
 #[derive(Debug, Subcommand)]
 enum SessionCommand {
-    /// List every strictly replayable Session in the current Project.
+    /// List Sessions using their durable event state.
     List,
     /// Show one strictly replayed Session summary.
     Show {
@@ -423,14 +423,15 @@ fn run_chat(
         config,
         Arc::new(adapters::credentials::ProcessEnvironmentCredentialSource),
         project.clone(),
-        debug_failures,
+        debug_failures.clone(),
         debug,
     )?;
     let runtime = chat_runtime()?;
     runtime
         .block_on(cli_chat::run(
             project,
-            &composition,
+            composition,
+            debug_failures,
             agent,
             session,
             domain.map(DomainProfile::from),

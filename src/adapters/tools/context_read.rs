@@ -75,7 +75,7 @@ pub(super) async fn execute(
     registry: &ToolRegistry,
     plan: ToolExecutionPlan,
 ) -> ToolExecutionOutcome {
-    let (normalized, _) = match normalize(plan.call.arguments.clone(), registry.window_policy) {
+    let (normalized, _) = match normalize(plan.call.arguments.clone(), registry.window_policy()) {
         Ok(value) => value,
         Err(error) => return invalid_plan(plan, error),
     };
@@ -102,7 +102,7 @@ pub(super) async fn execute(
 }
 
 pub(super) fn spec(registry: &ToolRegistry) -> ToolSpec {
-    let maximum = registry.window_policy.readback_max_bytes();
+    let maximum = registry.window_policy().readback_max_bytes();
     super::spec(
         NAME,
         "1",

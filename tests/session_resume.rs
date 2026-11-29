@@ -55,6 +55,61 @@ fn session_started(sequence: u64) -> EventEnvelope<Value> {
 }
 
 #[test]
+fn provider_replacement_requires_a_fresh_identity_and_complete_tool_history() {
+    let reducer = SessionReducer;
+    let mut state = reducer.reduce([session_started(1)]).unwrap();
+    let replacement = |id: &str, sequence: u64| {
+        SessionEvent::ProviderSessionReplaced {
+            primary_provider_session: primary_session(id, sequence),
+        }
+        .into_envelope(
+            EventId::new(format!("replace-{sequence}")),
+            session_stream(),
+            EventSequence::new(sequence),
+            OccurredAt::new("2026-08-23T00:00:00Z"),
+        )
+        .unwrap()
+    };
+    let before = state.clone();
+    assert!(matches!(
+        reducer.apply(&mut state, replacement("primary-initial", 2)),
+        Err(SessionError::ProviderSessionIdReused { .. })
+    ));
+    assert_eq!(state, before);
+    reducer
+        .apply(&mut state, replacement("primary-new", 2))
+        .unwrap();
+    assert_eq!(
+        state.primary_provider_session(),
+        Some(&primary_session("primary-new", 2))
+    );
+    let call = SessionEvent::HistoryItemRecorded {
+        item: ContentItem::ToolCall {
+            call: ToolCall::new(
+                ToolCallId::new("unfinished"),
+                ToolName::new("fixture"),
+                json!({}),
+            ),
+        },
+    }
+    .into_envelope(
+        EventId::new("call"),
+        session_stream(),
+        EventSequence::new(3),
+        OccurredAt::new("2026-08-23T00:00:00Z"),
+    )
+    .unwrap();
+    reducer.apply(&mut state, call).unwrap();
+    let before = state.clone();
+    assert!(
+        reducer
+            .apply(&mut state, replacement("primary-other", 4))
+            .is_err()
+    );
+    assert_eq!(state, before);
+}
+
+#[test]
 fn full_replay_matches_atomic_apply_and_discards_a_late_sequence_gap() {
     let reducer = SessionReducer;
     let mut events = vec![session_started(1)];

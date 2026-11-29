@@ -197,6 +197,9 @@ echidna --config /absolute/path/codex.toml auth select-model --provider codex
 echidna --config /absolute/path/codex.toml auth select-model --provider codex --apply-capabilities
 ```
 
+目录可能没有能力字段时，可使用 `--apply-available-capabilities`：只导入
+同一次目录查询中明确提供的字段，未提供的能力保留原配置。
+
 只换模型 ID 不会自动修改 `context_window`；模板默认按272,000规划，支持1M时需明确配置或导入。
 没有可导入窗口时，按该服务明确给出的容量填写，不要按模型名猜。
 
