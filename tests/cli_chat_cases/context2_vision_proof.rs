@@ -76,27 +76,36 @@ fn task_selection_preserves_vision_authority_for_history_and_excerpts_and_reject
             ScriptedResponse::Response(200, text_response("first answer", "vision-first")),
             ScriptedResponse::SelectionDecision(decide),
         ];
-        if !invalid {
-            replies.push(ScriptedResponse::Response(
-                200,
-                text_response("second answer", "vision-second"),
-            ));
+        if invalid {
+            replies.push(ScriptedResponse::SelectionDecision(decide));
+            replies.push(ScriptedResponse::SelectionDecision(decide));
         }
+        replies.push(ScriptedResponse::Response(
+            200,
+            text_response("second answer", "vision-second"),
+        ));
         let primary = spawn_scripted_responses_server(replies);
         let vision = spawn_responses_server(vec![(
             200,
             vision_response(TASK_VISION_MARKER, "vision-observation"),
         )]);
         let config = write_dual_config(root.path(), &primary.base_url, &vision.base_url);
+        if invalid {
+            let contents = fs::read_to_string(&config).unwrap().replacen(
+                "incremental_input = true",
+                "incremental_input = false",
+                1,
+            );
+            fs::write(&config, contents).unwrap();
+        }
         let output = run_chat(
             root.path(),
             &config,
             "/image screen.png\nExplain this image.\nContinue using the observation.\n/exit\n",
             &["--agent", agent.to_str().unwrap()],
         );
-        assert_eq!(
+        assert!(
             output.status.success(),
-            !invalid,
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -109,47 +118,75 @@ fn task_selection_preserves_vision_authority_for_history_and_excerpts_and_reject
         assert!(json_contains_text(&first["input"], TASK_VISION_MARKER));
         let candidates = super::task_context::selector_candidates(&selector);
         let source = vision_candidate(&candidates)["ref"].as_str().unwrap();
-        if !invalid {
-            let second = f2a_request_body(&primary.requests, "vision selected Primary");
-            assert!(json_contains_text(&second["input"], TASK_VISION_MARKER));
-            let project = Project::discover(root.path()).unwrap();
-            let state = reduced_session(&project, &session_id(root.path()));
-            let audit = state.request_audits().last().unwrap();
-            let map = serde_json::to_value(audit.context_delivery_map().unwrap()).unwrap();
-            let matching = map["content_items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|item| {
-                    item["provenance"]["references"]["source_event_refs"]
-                        .as_array()
-                        .is_some_and(|refs| refs.iter().any(|id| id == source))
-                })
-                .collect::<Vec<_>>();
-            assert!(
-                !matching.is_empty(),
-                "selected Vision source has provenance"
-            );
-            for item in matching {
-                assert_eq!(item["provenance"]["authority_level"], "model_observation");
+        if invalid {
+            for _ in 0..2 {
+                let wire = f2a_request_body(&primary.requests, "vision selector correction");
+                vision_candidate(&super::task_context::selector_candidates(&wire));
             }
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("constraint update is not bound to the inspected input or an existing constraint"), "{stderr}");
             let events = session_events(root.path(), &session_id(root.path()));
-            assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| event["event_type"] == "session.task_context_selected")
-                    .count(),
-                1
+            let rejected = events
+                .iter()
+                .filter(|event| event["event_type"] == "session.task_selection_sample_recorded")
+                .collect::<Vec<_>>();
+            assert_eq!(rejected.len(), 4);
+            assert!(rejected.last().unwrap()["payload"]["rejection"]["reason"].as_str().unwrap().contains("constraint update is not bound to the inspected input or an existing constraint"));
+            let selected = events
+                .iter()
+                .rfind(|event| event["event_type"] == "session.task_context_selected")
+                .unwrap();
+            assert!(selected["payload"]["fallback"].is_object());
+            assert!(
+                selected["payload"]["decision"]["constraint_updates"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
             );
-            assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| event["event_type"] == "session.model_delivery_committed")
-                    .count(),
-                1
+            assert!(
+                selected["payload"]["constraint_revisions"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let second = f2a_request_body(&primary.requests, "vision selected Primary");
+        assert!(json_contains_text(&second["input"], TASK_VISION_MARKER));
+        let project = Project::discover(root.path()).unwrap();
+        let state = reduced_session(&project, &session_id(root.path()));
+        let audit = state.request_audits().last().unwrap();
+        let map = serde_json::to_value(audit.context_delivery_map().unwrap()).unwrap();
+        let matching = map["content_items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| {
+                item["provenance"]["references"]["source_event_refs"]
+                    .as_array()
+                    .is_some_and(|refs| refs.iter().any(|id| id == source))
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            !matching.is_empty(),
+            "selected Vision source has provenance"
+        );
+        for item in matching {
+            assert_eq!(item["provenance"]["authority_level"], "model_observation");
+        }
+        if invalid {
+            let id = session_id(root.path());
+            let show = Command::new(env!("CARGO_BIN_EXE_echidna"))
+                .current_dir(root.path())
+                .args(["session", "show", &id])
+                .output()
+                .unwrap();
+            assert!(
+                show.status.success(),
+                "{}",
+                String::from_utf8_lossy(&show.stderr)
+            );
+            let resumed = run_chat(root.path(), &config, "/exit\n", &["--session", &id]);
+            assert!(
+                resumed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&resumed.stderr)
             );
         }
         primary.join();

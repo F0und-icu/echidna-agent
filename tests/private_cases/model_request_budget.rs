@@ -5,7 +5,8 @@ use crate::domain::context::ProviderSessionRole;
 
 #[test]
 fn unlimited_budget_counts_primary_and_vision_without_a_finite_replacement_cap() {
-    let budget = ModelRequestBudget::new(0);
+    assert_eq!(DEFAULT_MODEL_REQUEST_LIMIT, 0);
+    let budget = ModelRequestBudget::new(DEFAULT_MODEL_REQUEST_LIMIT);
     assert_eq!(budget.limit(), None);
     for index in 0..10_005 {
         let role = if index % 2 == 0 {
@@ -22,9 +23,8 @@ fn unlimited_budget_counts_primary_and_vision_without_a_finite_replacement_cap()
 }
 
 #[test]
-fn default_and_positive_budgets_keep_exact_shared_exhaustion_and_counts() {
-    assert_eq!(DEFAULT_MODEL_REQUEST_LIMIT, 32);
-    for limit in [1, DEFAULT_MODEL_REQUEST_LIMIT, 10_000] {
+fn positive_budgets_keep_exact_shared_exhaustion_and_counts() {
+    for limit in [1, 32, 10_000] {
         let budget = ModelRequestBudget::new(limit);
         assert_eq!(budget.limit(), Some(limit));
         assert_eq!(budget.remaining(), Some(limit));

@@ -1736,6 +1736,566 @@ fn invalid_reference(candidates: &Value) -> Value {
     })
 }
 
+fn fallback_full_logical_content(root: &std::path::Path, events: &[Value]) -> Value {
+    let audit = events
+        .iter()
+        .rev()
+        .find(|event| event["event_type"] == "session.request_audit_recorded")
+        .unwrap();
+    let components = audit["payload"]["full_logical_components"]
+        .as_array()
+        .unwrap_or_else(|| audit["payload"]["components"].as_array().unwrap());
+    let blobs = root.join(".echidna/artifacts/blobs/sha256");
+    Value::Array(
+        components
+            .iter()
+            .filter(|component| component["source"] == "rendered_content_item")
+            .map(|component| {
+                serde_json::from_slice(
+                    &fs::read(blobs.join(component["blob_id"].as_str().unwrap())).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn selection_recovery_accepts_the_third_valid_selector_sample() {
+    let root = TemporaryDirectory::new("selection-third-sample");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::InitialSelection,
+        ScriptedResponse::Response(200, text_response(A_RESULT, "prior-answer")),
+        ScriptedResponse::SelectionDecision(invalid_reference),
+        ScriptedResponse::SelectionDecision(invalid_reference),
+        ScriptedResponse::SelectionDecision(corrected_reference),
+        ScriptedResponse::Response(200, text_response("THIRD-ACCEPTED", "third-answer")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!("{TASK_A}\n{TASK_B}\n/exit\n"),
+        &["--agent", agent.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = (0..6)
+        .map(|_| f2a_request_body(&server.requests, "third selector"))
+        .collect::<Vec<_>>();
+    server.join();
+    assert!(json_contains_text(&requests[5]["input"], TASK_B));
+    let events = session_events(root.path(), &session_id(root.path()));
+    let samples: Vec<_> = events
+        .iter()
+        .filter(|event| event["event_type"] == "session.task_selection_sample_recorded")
+        .collect();
+    assert_eq!(samples.len(), 4);
+    assert_eq!(samples[1]["payload"]["schema_version"], 2);
+    assert_eq!(samples[2]["payload"]["schema_version"], 2);
+    assert_eq!(samples[3]["payload"]["schema_version"], 3);
+    assert!(samples[3]["payload"].get("rejection").is_none());
+    let show = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .args(["session", "show", &session_id(root.path())])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+}
+
+#[test]
+fn selection_recovery_retains_prior_completed_tool_and_current_input_across_resume() {
+    let root = TemporaryDirectory::new("selection-fallback-prior");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::InitialSelection,
+        ScriptedResponse::Response(
+            200,
+            m4_long_flow_tool_response(
+                "once",
+                "run_command",
+                json!({"argv":["/bin/sh","-c","printf 'once\\n' >> selection-count.txt"]}),
+                "first-tool",
+            ),
+        ),
+        ScriptedResponse::Response(200, text_response("PRIOR-ANSWER", "first-answer")),
+        ScriptedResponse::Response(200, text_response("{bad", "bad-json")),
+        ScriptedResponse::SelectionDecision(invalid_reference),
+        ScriptedResponse::SelectionDecision(invalid_reference),
+        ScriptedResponse::Response(200, text_response("FALLBACK-ANSWER", "fallback-answer")),
+        ScriptedResponse::ContinueSelection { usage: None },
+        ScriptedResponse::Response(200, text_response("RESUMED-ANSWER", "resume-answer")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "FIRST-REQUEST\nFOLLOWUP-REQUEST\n/exit\n",
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = (0..7)
+        .map(|_| f2a_request_body(&server.requests, "fallback prior"))
+        .collect::<Vec<_>>();
+    assert!(
+        selector_candidates(&requests[4])["previous_rejection"]
+            .as_str()
+            .unwrap()
+            .contains("invalid selection JSON")
+    );
+    let fallback = &requests[6];
+    assert!(json_contains_text(&fallback["input"], "FOLLOWUP-REQUEST"));
+    assert_eq!(fallback["previous_response_id"], "first-answer");
+    assert_eq!(
+        fs::read_to_string(root.path().join("selection-count.txt")).unwrap(),
+        "once\n"
+    );
+    let output_text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output_text.matches("[task selection]").count(), 3);
+    let id = session_id(root.path());
+    let events = session_events(root.path(), &id);
+    let logical = fallback_full_logical_content(root.path(), &events);
+    assert!(json_contains_text(&logical, "FIRST-REQUEST"));
+    assert!(json_contains_text(&logical, "PRIOR-ANSWER"));
+    assert!(json_contains_text(&logical, "FOLLOWUP-REQUEST"));
+    assert!(logical.to_string().contains("selection-count.txt"));
+    assert_eq!(
+        logical.to_string().matches("\"call_id\":\"once\"").count(),
+        2
+    );
+    let samples: Vec<_> = events
+        .iter()
+        .filter(|event| event["event_type"] == "session.task_selection_sample_recorded")
+        .collect();
+    assert_eq!(samples.len(), 4);
+    assert_eq!(samples[1]["payload"]["schema_version"], 3);
+    assert!(samples[1]["payload"]["decision"].is_null());
+    assert_eq!(samples[1]["payload"]["rejection"]["output"], "{bad");
+    let selection = events
+        .iter()
+        .rfind(|event| event["event_type"] == "session.task_context_selected")
+        .unwrap();
+    assert_eq!(selection["payload"]["request_proof_version"], 11);
+    assert!(selection["payload"]["sample_event_id"].is_null());
+    assert_eq!(
+        selection["payload"]["fallback"]["rejected_sample_event_id"],
+        samples[3]["event_id"]
+    );
+    let show = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .args(["session", "show", &id])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let resumed = run_chat(
+        root.path(),
+        &config,
+        "Continue the previous task.\n/exit\n",
+        &["--session", &id],
+    );
+    assert!(
+        resumed.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&resumed.stdout),
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    f2a_request_body(&server.requests, "resumed selector");
+    f2a_request_body(&server.requests, "resumed main");
+    server.join();
+    assert_eq!(
+        fs::read_to_string(root.path().join("selection-count.txt")).unwrap(),
+        "once\n"
+    );
+}
+
+#[test]
+fn selection_recovery_reserves_the_last_request_for_main() {
+    let root = TemporaryDirectory::new("selection-fallback-budget");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::InitialSelection,
+        ScriptedResponse::Response(200, text_response("BUDGET-PRIOR", "budget-prior")),
+        ScriptedResponse::SelectionDecision(invalid_reference),
+        ScriptedResponse::Response(200, text_response("BUDGET-FALLBACK", "budget-fallback")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    fs::write(
+        &config,
+        format!(
+            "{}\n[runtime]\nmodel_request_limit_per_turn = 2\n",
+            fs::read_to_string(&config).unwrap()
+        ),
+    )
+    .unwrap();
+    let output = run_chat(
+        root.path(),
+        &config,
+        "FIRST BUDGET TASK\nCONTINUE BUDGET TASK\n/exit\n",
+        &["--agent", agent.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = (0..4)
+        .map(|_| f2a_request_body(&server.requests, "fallback budget"))
+        .collect::<Vec<_>>();
+    assert!(server.requests.try_recv().is_err());
+    server.join();
+    assert!(json_contains_text(
+        &requests[3]["input"],
+        "CONTINUE BUDGET TASK"
+    ));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("continuing with previous conversation")
+    );
+    assert_eq!(requests[3]["previous_response_id"], "budget-prior");
+    let events = session_events(root.path(), &session_id(root.path()));
+    let logical = fallback_full_logical_content(root.path(), &events);
+    assert!(json_contains_text(&logical, "BUDGET-PRIOR"));
+    assert!(json_contains_text(&logical, "CONTINUE BUDGET TASK"));
+    let show = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .args(["session", "show", &session_id(root.path())])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+}
+
+#[test]
+fn selection_recovery_preserves_first_input_after_three_malformed_samples() {
+    let root = TemporaryDirectory::new("selection-fallback-first");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::Response(200, text_response("{bad", "bad-one")),
+        ScriptedResponse::Response(200, text_response("{bad", "bad-two")),
+        ScriptedResponse::Response(200, text_response("{bad", "bad-three")),
+        ScriptedResponse::Response(200, text_response("FIRST-FALLBACK", "fallback-answer")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "FIRST-INPUT-MUST-STAY\n/exit\n",
+        &["--agent", agent.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = (0..4)
+        .map(|_| f2a_request_body(&server.requests, "first fallback"))
+        .collect::<Vec<_>>();
+    for request in &requests[1..3] {
+        assert!(
+            selector_candidates(request)["previous_rejection"]
+                .as_str()
+                .unwrap()
+                .contains("invalid selection JSON")
+        );
+    }
+    server.join();
+    assert!(json_contains_text(
+        &requests[3]["input"],
+        "FIRST-INPUT-MUST-STAY"
+    ));
+    let events = session_events(root.path(), &session_id(root.path()));
+    let samples: Vec<_> = events
+        .iter()
+        .filter(|event| event["event_type"] == "session.task_selection_sample_recorded")
+        .collect();
+    assert_eq!(samples.len(), 3);
+    assert!(
+        samples
+            .iter()
+            .all(|sample| sample["payload"]["schema_version"] == 3
+                && sample["payload"]["decision"].is_null())
+    );
+    let selected = events
+        .iter()
+        .find(|event| event["event_type"] == "session.task_context_selected")
+        .unwrap();
+    assert!(selected["payload"]["fallback"]["prior_selection_event_id"].is_null());
+    let show = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .args(["session", "show", &session_id(root.path())])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+}
+
+#[test]
+fn selection_recovery_retains_prior_task_summary_after_compaction() {
+    let root = TemporaryDirectory::new("selection-fallback-summary");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::InitialSelection,
+        ScriptedResponse::Response(
+            200,
+            text_response(&"Observed progress. ".repeat(1000), "summary-prior"),
+        ),
+        ScriptedResponse::Response(
+            200,
+            compaction_summary_response("SUMMARY-FALLBACK-MARK", "summary-created"),
+        ),
+        ScriptedResponse::SelectionDecision(invalid_reference),
+        ScriptedResponse::SelectionDecision(invalid_reference),
+        ScriptedResponse::SelectionDecision(invalid_reference),
+        ScriptedResponse::Response(200, text_response("SUMMARY-CONTINUED", "summary-fallback")),
+    ]);
+    let config = write_config(root.path(), &server.base_url);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Write original document.\n/compact\nContinue the document.\n/exit\n",
+        &["--agent", agent.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Compaction revision 1 applied"));
+    let requests = (0..7)
+        .map(|_| f2a_request_body(&server.requests, "fallback summary"))
+        .collect::<Vec<_>>();
+    server.join();
+    assert!(requests[6].to_string().contains("SUMMARY-FALLBACK-MARK"));
+    assert!(json_contains_text(
+        &requests[6]["input"],
+        "Continue the document."
+    ));
+    let id = session_id(root.path());
+    let events = session_events(root.path(), &id);
+    let selection = events
+        .iter()
+        .rfind(|event| event["event_type"] == "session.task_context_selected")
+        .unwrap();
+    assert!(
+        selection["payload"]["selected_summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("summary:")
+    );
+    let show = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .args(["session", "show", &id])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let resumed = run_chat(root.path(), &config, "/exit\n", &["--session", &id]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+}
+
+#[test]
+fn selection_recovery_retains_legacy_summary_without_prior_task_selection() {
+    let root = TemporaryDirectory::new("selection-fallback-legacy-summary");
+    let id = load_pre_task_context_fixture(root.path(), "read");
+    let project = Project::discover(root.path()).unwrap();
+    append_v2_compaction_with_progress(
+        &project,
+        &id,
+        TargetSnapshotId::new("snapshot-legacy-zero-floor"),
+        "LEGACY-FALLBACK-SUMMARY",
+    );
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::Response(200, text_response("{bad", "legacy-invalid-1")),
+        ScriptedResponse::Response(200, text_response("{bad", "legacy-invalid-2")),
+        ScriptedResponse::Response(200, text_response("{bad", "legacy-invalid-3")),
+        ScriptedResponse::Response(
+            200,
+            text_response("LEGACY-FALLBACK-CONTINUED", "legacy-main"),
+        ),
+    ]);
+    let config = write_config(root.path(), &server.base_url);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Continue legacy task.\n/exit\n",
+        &["--session", &id],
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = (0..4)
+        .map(|_| f2a_request_body(&server.requests, "legacy fallback summary"))
+        .collect::<Vec<_>>();
+    server.join();
+    assert!(requests[3].to_string().contains("LEGACY-FALLBACK-SUMMARY"));
+    assert!(json_contains_text(
+        &requests[3]["input"],
+        "Continue legacy task."
+    ));
+    let events = session_events(root.path(), &id);
+    let selection = events
+        .iter()
+        .rfind(|event| event["event_type"] == "session.task_context_selected")
+        .unwrap();
+    assert!(
+        selection["payload"]["selected_summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("legacy-summary:")
+    );
+    let show = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .args(["session", "show", &id])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+}
+
+#[test]
+fn selection_recovery_preserves_legacy_compaction_retained_tool_pair() {
+    use echidna::domain::model::ContentItem;
+    let root = TemporaryDirectory::new("selection-fallback-legacy-retained");
+    let id = load_pre_task_context_fixture(root.path(), "read");
+    let project = Project::discover(root.path()).unwrap();
+    let old_input = session_events(root.path(), &id)
+        .into_iter()
+        .find(|event| event["event_type"] == "session.history_item_recorded")
+        .unwrap()["event_id"]
+        .clone();
+    append_v2_compaction_with_retained_progress(
+        &project,
+        &id,
+        TargetSnapshotId::new("snapshot-legacy-zero-floor"),
+        "LEGACY-RETAINED-SUMMARY",
+        3,
+    );
+    let before = reduced_session(&project, &id);
+    let retained = before.latest_compaction().unwrap().retained_history();
+    assert!(
+        retained
+            .iter()
+            .any(|item| matches!(item, ContentItem::ToolCall { .. }))
+    );
+    assert!(
+        retained
+            .iter()
+            .any(|item| matches!(item, ContentItem::ToolResult { .. }))
+    );
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::Response(200, text_response("{bad", "legacy-retained-invalid-1")),
+        ScriptedResponse::Response(200, text_response("{bad", "legacy-retained-invalid-2")),
+        ScriptedResponse::Response(200, text_response("{bad", "legacy-retained-invalid-3")),
+        ScriptedResponse::Response(
+            200,
+            text_response("LEGACY-RETAINED-CONTINUED", "legacy-retained-main"),
+        ),
+    ]);
+    let config = write_config(root.path(), &server.base_url);
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("incremental_input = true", "incremental_input = false");
+    fs::write(&config, text).unwrap();
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Continue legacy task.\n/exit\n",
+        &["--session", &id],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = (0..4)
+        .map(|_| f2a_request_body(&server.requests, "legacy retained fallback"))
+        .collect::<Vec<_>>();
+    server.join();
+    assert!(requests[3].to_string().contains("LEGACY-RETAINED-SUMMARY"));
+    assert!(json_contains_type(&requests[3]["input"], "function_call"));
+    assert!(json_contains_type(
+        &requests[3]["input"],
+        "function_call_output"
+    ));
+    assert!(requests[3].to_string().contains("RETAIN-CURRENT-RESULT"));
+    let events = session_events(root.path(), &id);
+    let selection = events
+        .iter()
+        .rfind(|event| event["event_type"] == "session.task_context_selected")
+        .unwrap();
+    assert!(
+        !selection["payload"]["selected_history"]
+            .as_array()
+            .unwrap()
+            .contains(&old_input)
+    );
+    let show = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .args(["session", "show", &id])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let resumed = run_chat(root.path(), &config, "/exit\n", &["--session", &id]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+}
+
 fn invalid_task_reference(candidates: &Value) -> Value {
     let mut decision = invalid_reference(candidates);
     decision["required_context_refs"] = json!([]);
@@ -1860,9 +2420,10 @@ fn task_context_reference_correction_preserves_main_request_reservation() {
     let root = TemporaryDirectory::new("task-reference-budget");
     initialize_project(root.path());
     let agent = definition(root.path(), None);
-    let server = spawn_scripted_responses_server(vec![ScriptedResponse::SelectionDecision(
-        invalid_reference,
-    )]);
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::SelectionDecision(invalid_reference),
+        ScriptedResponse::Response(200, text_response("BUDGET-FALLBACK", "budget-main")),
+    ]);
     let config = write_context_window_config(root.path(), &server.base_url, 272_000);
     fs::write(
         &config,
@@ -1878,9 +2439,13 @@ fn task_context_reference_correction_preserves_main_request_reservation() {
         &format!("{TASK_A}\n/exit\n"),
         &["--agent", agent.to_str().unwrap()],
     );
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unresolved stopped Turn"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     f2a_request_body(&server.requests, "bounded reference correction");
+    f2a_request_body(&server.requests, "reserved main request");
     assert!(server.requests.try_recv().is_err());
     server.join();
     let events = session_events(root.path(), &session_id(root.path()));
@@ -1892,11 +2457,20 @@ fn task_context_reference_correction_preserves_main_request_reservation() {
         1
     );
     assert!(
-        !events
+        events
             .iter()
             .any(|e| e["event_type"] == "session.task_context_selected"
-                || e["event_type"] == "session.model_delivery_committed"
-                || e["event_type"] == "tool.execution_outcome_recorded")
+                && e["payload"]["fallback"].is_object())
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event_type"] == "session.model_delivery_committed")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["event_type"] == "tool.execution_outcome_recorded")
     );
 }
 
@@ -2025,6 +2599,8 @@ fn task_context_reference_correction_shares_expansion_limit_and_never_adopts_fai
             ScriptedResponse::Response(200, text_response(A_RESULT, "ref-limit-a")),
             ScriptedResponse::SelectionDecision(first),
             ScriptedResponse::SelectionDecision(invalid_reference),
+            ScriptedResponse::SelectionDecision(invalid_reference),
+            ScriptedResponse::Response(200, text_response("LIMIT-FALLBACK", "ref-limit-main")),
         ]);
         let config = write_context_window_config(root.path(), &server.base_url, 272_000);
         let output = run_chat(
@@ -2033,12 +2609,12 @@ fn task_context_reference_correction_shares_expansion_limit_and_never_adopts_fai
             &format!("{TASK_A}\n{TASK_B}\n/exit\n"),
             &["--agent", agent.to_str().unwrap()],
         );
-        assert!(!output.status.success());
         assert!(
+            output.status.success(),
+            "{}",
             String::from_utf8_lossy(&output.stderr)
-                .contains("unknown candidate `fabricated-source` in required_context_refs")
         );
-        for _ in 0..4 {
+        for _ in 0..6 {
             f2a_request_body(&server.requests, "reference correction limit");
         }
         assert!(server.requests.try_recv().is_err());
@@ -2049,21 +2625,27 @@ fn task_context_reference_correction_shares_expansion_limit_and_never_adopts_fai
                 .iter()
                 .filter(|e| e["event_type"] == "session.task_selection_sample_recorded")
                 .count(),
-            3
+            4
         );
         assert_eq!(
             events
                 .iter()
                 .filter(|e| e["event_type"] == "session.task_context_selected")
                 .count(),
-            1
+            2
         );
         assert_eq!(
             events
                 .iter()
                 .filter(|e| e["event_type"] == "session.model_delivery_committed")
                 .count(),
-            1
+            2
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event_type"] == "session.task_context_selected"
+                    && e["payload"]["fallback"].is_object())
         );
         let resumed = run_chat(root.path(), &config, "/exit\n", &["--resume", "latest"]);
         assert!(
@@ -2095,15 +2677,17 @@ fn task_context_partial_core_scope_preserves_limits_and_unknown_content() {
         let core_text = format!("# Large task notes\n{}UNINSPECTED-TAIL", "x".repeat(5000));
         fs::write(&memory, &core_text).unwrap();
         let server = super::task_context_paging::paged_server(move |step, wire| {
-            if step == 2 {
-                assert_eq!(mode, "unknown");
+            if (step == 1 && mode == "budget")
+                || (step == 2 && mode == "unknown")
+                || (step == 3 && mode != "budget")
+            {
                 assert!(wire.to_string().contains("UNINSPECTED-TAIL"));
                 return (
                     text_response("UNKNOWN-CORE-PRESERVED", "scope-boundary-main"),
                     true,
                 );
             }
-            assert!(step < 2, "no third selector sample");
+            assert!(step < 3, "at most three selector samples");
             let candidates = selector_candidates(wire);
             let core = candidates["context"]
                 .as_array()
@@ -2116,7 +2700,7 @@ fn task_context_partial_core_scope_preserves_limits_and_unknown_content() {
                 if step == 0 { 1024 } else { 4096 }
             );
             assert_eq!(core["truncated"], true);
-            if step == 1 && mode != "already_expanded" {
+            if step >= 1 && mode != "already_expanded" {
                 let error = candidates["previous_selection"]["validation_error"]
                     .as_str()
                     .unwrap();
@@ -2133,7 +2717,7 @@ fn task_context_partial_core_scope_preserves_limits_and_unknown_content() {
                 "scope_classifications":[{"context_ref":core["ref"],"scope":{"kind":scope}}]});
             (
                 text_response(&decision.to_string(), "scope-boundary-proposal"),
-                mode == "budget" || (step == 1 && mode != "unknown"),
+                false,
             )
         });
         let config = write_context_window_config(root.path(), &server.base_url, 272_000);
@@ -2153,24 +2737,17 @@ fn task_context_partial_core_scope_preserves_limits_and_unknown_content() {
             "Analyze the synthetic core notes.\n/exit\n",
             &["--agent", agent.to_str().unwrap()],
         );
-        assert_eq!(
+        assert!(
             output.status.success(),
-            mode == "unknown",
             "{mode}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        if mode == "repeat" || mode == "already_expanded" {
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("requires full Core inspection (4096/")
-            );
-        }
         let expected = if mode == "budget" {
-            1
+            2
         } else if mode == "unknown" {
             3
         } else {
-            2
+            4
         };
         for _ in 0..expected {
             f2a_request_body(&server.requests, "partial Core boundary");
@@ -2183,7 +2760,16 @@ fn task_context_partial_core_scope_preserves_limits_and_unknown_content() {
             .iter()
             .filter(|e| e["event_type"] == "session.task_selection_sample_recorded")
             .collect::<Vec<_>>();
-        assert_eq!(samples.len(), if mode == "budget" { 1 } else { 2 });
+        assert_eq!(
+            samples.len(),
+            if mode == "budget" {
+                1
+            } else if mode == "unknown" {
+                2
+            } else {
+                3
+            }
+        );
         assert_eq!(
             samples[0]["payload"]["schema_version"],
             if mode == "already_expanded" { 1 } else { 2 }
@@ -2193,8 +2779,16 @@ fn task_context_partial_core_scope_preserves_limits_and_unknown_content() {
                 .iter()
                 .filter(|e| e["event_type"] == "session.task_context_selected")
                 .count(),
-            usize::from(mode == "unknown")
+            1
         );
+        if mode != "unknown" {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["event_type"] == "session.task_context_selected"
+                        && e["payload"]["fallback"].is_object())
+            );
+        }
         assert!(
             !events
                 .iter()
@@ -2251,7 +2845,7 @@ fn task_context_reference_correction_does_not_mask_range_scope_or_authority_erro
             let server = super::task_context_paging::paged_server(move |step, wire| match step {
                 0 => (initial_selection_response(wire, "mixed-initial"), false),
                 1 => (text_response(A_RESULT, "mixed-main"), false),
-                2 => {
+                2..=4 => {
                     let candidates = selector_candidates(wire);
                     let mut decision = match kind {
                         "authority" => invalid_assistant_constraint(&candidates),
@@ -2275,9 +2869,10 @@ fn task_context_reference_correction_does_not_mask_range_scope_or_authority_erro
                         decision["relation"] = json!("continue");
                         decision["focus"] = json!({"kind":"existing","task_ref":"task:absent"});
                     }
-                    (text_response(&decision.to_string(), "mixed-invalid"), true)
+                    (text_response(&decision.to_string(), "mixed-invalid"), false)
                 }
-                _ => panic!("mixed semantic failure must not request correction"),
+                5 => (text_response("MIXED-FALLBACK", "mixed-fallback-main"), true),
+                _ => panic!("mixed semantic failure exceeded correction limit"),
             });
             let config = write_context_window_config(root.path(), &server.base_url, 272_000);
             let output = run_chat(
@@ -2286,7 +2881,11 @@ fn task_context_reference_correction_does_not_mask_range_scope_or_authority_erro
                 &format!("{TASK_A}\n{TASK_B}\n/exit\n"),
                 &["--agent", agent.to_str().unwrap()],
             );
-            assert!(!output.status.success());
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             let expected = match kind {
                 "objective" => "task objective range",
                 "scope" => "context scope classification",
@@ -2294,27 +2893,43 @@ fn task_context_reference_correction_does_not_mask_range_scope_or_authority_erro
                 "source_range" => "selected source range",
                 _ => unreachable!(),
             };
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains(expected),
-                "{kind}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
             server.join();
             let events = session_events(root.path(), &session_id(root.path()));
+            let rejected = events
+                .iter()
+                .filter(|e| {
+                    e["event_type"] == "session.task_selection_sample_recorded"
+                        && e["payload"]["rejection"].is_object()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rejected.len(), 1);
+            assert!(
+                rejected.iter().all(|e| e["payload"]["rejection"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected)),
+                "{kind}: {rejected:?}"
+            );
             assert_eq!(
                 events
                     .iter()
                     .filter(|e| e["event_type"] == "session.task_selection_sample_recorded")
                     .count(),
-                1,
-                "only the initial valid sample is recorded; mixed failures never enter correction"
+                4,
+                "invalid samples are recorded without being adopted"
             );
             assert_eq!(
                 events
                     .iter()
                     .filter(|e| e["event_type"] == "session.request_audit_recorded")
                     .count(),
-                3
+                6
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["event_type"] == "session.task_context_selected"
+                        && e["payload"]["fallback"].is_object())
             );
         }
     }
@@ -2328,7 +2943,7 @@ fn invalid_obsolete_inconsistent_change_and_update(candidates: &Value) -> Value 
 }
 
 #[test]
-fn task_context_invalid_sources_ranges_and_constraint_authority_stop_before_main_delivery() {
+fn task_context_invalid_sources_ranges_and_constraint_authority_fall_back_without_adoption() {
     for decide in [
         invalid_utf8_objective as fn(&Value) -> Value,
         invalid_assistant_constraint,
@@ -2342,6 +2957,9 @@ fn task_context_invalid_sources_ranges_and_constraint_authority_stop_before_main
             ScriptedResponse::InitialSelection,
             ScriptedResponse::Response(200, text_response(A_RESULT, "invalid-a")),
             ScriptedResponse::SelectionDecision(decide),
+            ScriptedResponse::SelectionDecision(decide),
+            ScriptedResponse::SelectionDecision(decide),
+            ScriptedResponse::Response(200, text_response("INVALID-FALLBACK", "invalid-main")),
         ]);
         let config = write_context_window_config(root.path(), &server.base_url, 272_000);
         let output = run_chat(
@@ -2351,10 +2969,11 @@ fn task_context_invalid_sources_ranges_and_constraint_authority_stop_before_main
             &["--agent", agent.to_str().unwrap()],
         );
         assert!(
-            !output.status.success(),
-            "invalid selection cannot become successful delivery"
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
-        let _wires = (0..3)
+        let _wires = (0..6)
             .map(|_| f2a_request_body(&server.requests, "invalid selection"))
             .collect::<Vec<_>>();
         assert!(server.requests.try_recv().is_err());
@@ -2365,16 +2984,27 @@ fn task_context_invalid_sources_ranges_and_constraint_authority_stop_before_main
                 .iter()
                 .filter(|event| event["event_type"] == "session.task_context_selected")
                 .count(),
-            1
+            2
         );
         assert_eq!(
             events
                 .iter()
                 .filter(|event| event["event_type"] == "session.model_delivery_committed")
                 .count(),
-            1
+            2
         );
-        assert!(String::from_utf8_lossy(&output.stderr).contains("task"));
+        let samples = events
+            .iter()
+            .filter(|e| e["event_type"] == "session.task_selection_sample_recorded")
+            .collect::<Vec<_>>();
+        assert_eq!(samples.len(), 4);
+        assert!(samples.last().unwrap()["payload"]["rejection"].is_object());
+        assert!(
+            events
+                .iter()
+                .any(|e| e["event_type"] == "session.task_context_selected"
+                    && e["payload"]["fallback"].is_object())
+        );
     }
 }
 
@@ -2630,24 +3260,39 @@ fn task_context_read_reports_ranges_missing_stale_and_unknown_time_separately() 
 }
 
 #[test]
-fn task_context_selector_cannot_execute_tools_or_silently_repair_invalid_json() {
-    for invalid_response in [
-        text_response("not a selection JSON object", "invalid-selector-json"),
-        m4_long_flow_tool_response(
-            "selector-must-not-execute",
-            "run_command",
-            json!({"argv":["/bin/sh","-c","printf executed > forbidden-selector-effect.txt"]}),
-            "invalid-selector-tool",
+fn task_context_selector_rejects_tool_calls_and_recovers_invalid_json_without_execution() {
+    for (tool_call, invalid_response) in [
+        (
+            false,
+            text_response("not a selection JSON object", "invalid-selector-json"),
+        ),
+        (
+            true,
+            m4_long_flow_tool_response(
+                "selector-must-not-execute",
+                "run_command",
+                json!({"argv":["/bin/sh","-c","printf executed > forbidden-selector-effect.txt"]}),
+                "invalid-selector-tool",
+            ),
         ),
     ] {
         let root = TemporaryDirectory::new("task-context-selector-no-execution");
         initialize_project(root.path());
         let agent = definition(root.path(), None);
-        let server = spawn_scripted_responses_server(vec![
+        let mut responses = vec![
             ScriptedResponse::InitialSelection,
             ScriptedResponse::Response(200, text_response(A_RESULT, "selector-boundary-a")),
-            ScriptedResponse::Response(200, invalid_response),
-        ]);
+            ScriptedResponse::Response(200, invalid_response.clone()),
+        ];
+        if !tool_call {
+            responses.push(ScriptedResponse::Response(200, invalid_response.clone()));
+            responses.push(ScriptedResponse::Response(200, invalid_response));
+            responses.push(ScriptedResponse::Response(
+                200,
+                text_response("JSON-FALLBACK", "selector-fallback"),
+            ));
+        }
+        let server = spawn_scripted_responses_server(responses);
         let config = write_context_window_config(root.path(), &server.base_url, 272_000);
         let output = run_chat(
             root.path(),
@@ -2655,7 +3300,12 @@ fn task_context_selector_cannot_execute_tools_or_silently_repair_invalid_json() 
             &format!("{TASK_A}\n{TASK_B}\n/exit\n"),
             &["--agent", agent.to_str().unwrap()],
         );
-        assert!(!output.status.success());
+        assert_eq!(
+            output.status.success(),
+            !tool_call,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         selector_candidates(&f2a_request_body(
             &server.requests,
             "initial selector before invalid selector",
@@ -2663,6 +3313,15 @@ fn task_context_selector_cannot_execute_tools_or_silently_repair_invalid_json() 
         f2a_request_body(&server.requests, "first main before invalid selector");
         let selector = f2a_request_body(&server.requests, "invalid tool-free selector");
         selector_candidates(&selector);
+        if !tool_call {
+            for _ in 0..2 {
+                selector_candidates(&f2a_request_body(
+                    &server.requests,
+                    "invalid JSON correction",
+                ));
+            }
+            f2a_request_body(&server.requests, "invalid JSON fallback main");
+        }
         assert!(server.requests.try_recv().is_err());
         server.join();
         assert!(!root.path().join("forbidden-selector-effect.txt").exists());
@@ -2670,14 +3329,14 @@ fn task_context_selector_cannot_execute_tools_or_silently_repair_invalid_json() 
         let state = reduced_session(&Project::discover(root.path()).unwrap(), &session);
         assert_eq!(
             state.request_audits().len(),
-            3,
-            "invalid selector content does not trigger transport retry or a main request"
+            if tool_call { 3 } else { 6 },
+            "only bounded selector attempts and an authorized fallback main are sent"
         );
         assert_eq!(state.execution_receipt_count(), 0);
         assert_eq!(
             state.history().items().len(),
-            3,
-            "only the two real user inputs and the prior real answer are History"
+            if tool_call { 3 } else { 4 },
+            "History contains only real inputs and accepted main answers"
         );
         let events = session_events(root.path(), &session);
         assert_eq!(
@@ -2685,15 +3344,37 @@ fn task_context_selector_cannot_execute_tools_or_silently_repair_invalid_json() 
                 .iter()
                 .filter(|event| event["event_type"] == "session.task_context_selected")
                 .count(),
-            1
+            if tool_call { 1 } else { 2 }
         );
         assert_eq!(
             events
                 .iter()
                 .filter(|event| event["event_type"] == "session.task_selection_sample_recorded")
                 .count(),
-            1
+            if tool_call { 1 } else { 4 }
         );
+        if !tool_call {
+            let samples = events
+                .iter()
+                .filter(|event| event["event_type"] == "session.task_selection_sample_recorded")
+                .collect::<Vec<_>>();
+            for sample in &samples[1..] {
+                assert_eq!(
+                    sample["payload"]["rejection"]["output"],
+                    "not a selection JSON object"
+                );
+                assert!(sample["payload"]["decision"].is_null());
+            }
+            assert!(events.iter().any(|event| event["event_type"]
+                == "session.task_context_selected"
+                && event["payload"]["fallback"].is_object()));
+            let resumed = run_chat(root.path(), &config, "/exit\n", &["--resume", "latest"]);
+            assert!(
+                resumed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&resumed.stderr)
+            );
+        }
     }
 }
 
@@ -3041,28 +3722,41 @@ fn task_context_global_core_correction_requires_source_range_and_survives_resume
                 _ => invalid_global_core_downgrade,
             }),
         ];
-        if valid {
-            steps.extend([
-                ScriptedResponse::Response(200, text_response("Corrected.", "core-corrected")),
-                ScriptedResponse::NewSelection,
-                ScriptedResponse::Response(200, text_response("Retained.", "core-retained")),
-            ]);
+        if !valid {
+            steps.push(ScriptedResponse::SelectionDecision(
+                invalid_global_core_downgrade,
+            ));
+            steps.push(ScriptedResponse::SelectionDecision(
+                invalid_global_core_downgrade,
+            ));
         }
+        steps.extend([
+            ScriptedResponse::Response(200, text_response("Corrected.", "core-corrected")),
+            ScriptedResponse::NewSelection,
+            ScriptedResponse::Response(200, text_response("Retained.", "core-retained")),
+        ]);
         let server = spawn_scripted_responses_server(steps);
         let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+        if !valid {
+            let contents = fs::read_to_string(&config).unwrap().replacen(
+                "incremental_input = true",
+                "incremental_input = false",
+                1,
+            );
+            fs::write(&config, contents).unwrap();
+        }
         let output = run_chat(
             root.path(),
             &config,
             &format!("{TASK_A}\n{correction_text}\nA separate task.\n/exit\n"),
             &["--agent", agent.to_str().unwrap()],
         );
-        assert_eq!(
+        assert!(
             output.status.success(),
-            valid,
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let wires = (0..if valid { 6 } else { 3 })
+        let wires = (0..if valid { 6 } else { 8 })
             .map(|_| f2a_request_body(&server.requests, "global Core correction"))
             .collect::<Vec<_>>();
         assert!(server.requests.try_recv().is_err());
@@ -3132,7 +3826,64 @@ fn task_context_global_core_correction_requires_source_range_and_survives_resume
                 String::from_utf8_lossy(&resumed.stderr)
             );
         } else {
-            assert_eq!(state.request_audits().len(), 3);
+            assert_eq!(state.request_audits().len(), 8);
+            for index in [5, 7] {
+                assert!(json_contains_text(
+                    &wires[index]["input"],
+                    "GLOBAL-CORE-UNITS"
+                ));
+            }
+            let events = session_events(root.path(), &id);
+            let samples = events
+                .iter()
+                .filter(|event| event["event_type"] == "session.task_selection_sample_recorded")
+                .collect::<Vec<_>>();
+            assert_eq!(samples.len(), 5);
+            assert!(
+                samples[3]["payload"]["rejection"]["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("context scope classification"))
+            );
+            let selections = events
+                .iter()
+                .filter(|event| event["event_type"] == "session.task_context_selected")
+                .collect::<Vec<_>>();
+            assert_eq!(selections.len(), 3);
+            let fallback = &selections[1]["payload"];
+            assert!(fallback["fallback"].is_object());
+            assert!(
+                fallback["constraint_revisions"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                fallback["decision"]["scope_classifications"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
+            );
+            assert_audits_reconstruct(root.path(), &state);
+            let show = Command::new(env!("CARGO_BIN_EXE_echidna"))
+                .current_dir(root.path())
+                .args(["session", "show", &id])
+                .output()
+                .unwrap();
+            assert!(
+                show.status.success(),
+                "{}",
+                String::from_utf8_lossy(&show.stderr)
+            );
+            let resumed = run_chat(
+                root.path(),
+                &config,
+                "/context\n/exit\n",
+                &["--resume", "latest"],
+            );
+            assert!(
+                resumed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&resumed.stderr)
+            );
         }
         assert_eq!(fs::read_to_string(memory).unwrap(), MIXED_CORE);
     }
@@ -3360,11 +4111,33 @@ fn switch_with_real_running_process(
     };
     let config = write_context_window_config(root.path(), &server.base_url, 272_000);
     let next = root.path().join("next-provider.toml");
+    let mcp = reload.then(|| {
+        spawn_responses_server(vec![(
+            200,
+            format!(
+                "data: {}\n\n",
+                json!({"jsonrpc":"2.0","id":"1","result":{"tools":[]}})
+            ),
+        )])
+    });
+    let mcp_config = mcp
+        .as_ref()
+        .map(|server| {
+            format!(
+                "\n[mcp_servers.fixture]\nurl = {}\nprotocol_version = \"2026-07-28\"\n",
+                json!(server.base_url)
+            )
+        })
+        .unwrap_or_default();
     fs::write(
         &next,
-        fs::read_to_string(&config)
-            .unwrap()
-            .replace("fixture-text-model", "fixture-next-model"),
+        format!(
+            "{}{}",
+            fs::read_to_string(&config)
+                .unwrap()
+                .replace("fixture-text-model", "fixture-next-model"),
+            mcp_config
+        ),
     )
     .unwrap();
     let switch = if reload {
@@ -3390,6 +4163,11 @@ fn switch_with_real_running_process(
     }
     assert!(server.requests.try_recv().is_err());
     server.join();
+    if let Some(mcp) = mcp {
+        let request = f2a_request_body(&mcp.requests, "running Job MCP reload");
+        assert_eq!(request["method"], "tools/list");
+        mcp.join();
+    }
     assert_eq!(fs::read_to_string(counter).unwrap(), "started\n");
     let state = reduced_session(
         &Project::discover(root.path()).unwrap(),
@@ -4564,6 +5342,11 @@ fn task_context_cancelled_selection_keeps_prior_adoption_and_never_sends_main() 
         .filter(|event| event["event_type"] == "session.task_context_selected")
         .collect::<Vec<_>>();
     assert_eq!(selections, vec![original_selection]);
+    assert!(
+        selections
+            .iter()
+            .all(|event| event["payload"]["fallback"].is_null())
+    );
     assert_eq!(
         events
             .iter()

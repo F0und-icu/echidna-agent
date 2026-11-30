@@ -147,8 +147,21 @@ impl Facts {
     }
 }
 
-struct FixtureStage(Rc<RefCell<Facts>>, Arc<dyn ModelProvider>);
+struct FixtureStage(
+    Rc<RefCell<Facts>>,
+    Arc<dyn ModelProvider>,
+    Option<&'static str>,
+);
 impl TaskContextStage for FixtureStage {
+    fn report_selection(&mut self, _: &str) {}
+    fn fallback_decision(
+        &mut self,
+        prepared: &TaskContextPrepared,
+    ) -> Result<(Option<EventId>, TaskSelectionDecision), AgentLoopError> {
+        let facts = self.0.borrow();
+        let (state, _, _) = facts.captured.as_ref().unwrap();
+        Ok(state.deterministic_task_fallback(&prepared.input_ref, &prepared.candidates)?)
+    }
     fn selection_provider(
         &self,
     ) -> (
@@ -234,6 +247,7 @@ impl TaskContextStage for FixtureStage {
             .projection
             .state()
             .append_current_visual_candidates(input, &mut candidates)?;
+        let samples_used = facts.projection.state().task_selection_sample_count(input);
         let capture = TaskContextCapture {
             schema_version: 2,
             candidate_policy_version: crate::domain::session::TASK_CANDIDATE_POLICY_VERSION,
@@ -267,7 +281,7 @@ impl TaskContextStage for FixtureStage {
             capture_blob: blob,
             input_ref: input.clone(),
             candidates,
-            samples_used: 0,
+            samples_used,
             expansion,
         })
     }
@@ -280,18 +294,58 @@ impl TaskContextStage for FixtureStage {
         scope: &ProviderSessionRef,
         output: &TaskSelectionSampleOutput,
     ) -> Result<EventId, AgentLoopError> {
+        if self.2 == Some("sample") {
+            return Err(AgentLoopError::HistoryCheckpointCommit {
+                message: "injected selector sample persistence failure".to_owned(),
+            });
+        }
+        let (source, capture_event_id, capture_blob) = if self.2 == Some("source-mismatch")
+            && output.rejection.is_some()
+            && self
+                .0
+                .borrow()
+                .projection
+                .state()
+                .task_selection_sample_count(&prepared.input_ref)
+                == 2
+        {
+            let facts = self.0.borrow();
+            let first = facts
+                .sink
+                .0
+                .iter()
+                .find_map(|event| {
+                    match SessionEvent::decode(&event.event_type, event.payload.clone()).ok()? {
+                        SessionEvent::TaskSelectionSampleRecorded { sample }
+                            if sample.input_ref == prepared.input_ref =>
+                        {
+                            Some(sample)
+                        }
+                        _ => None,
+                    }
+                })
+                .expect("the rejected input has an earlier selector sample");
+            (first.source, first.capture_event_id, first.capture_blob)
+        } else {
+            (
+                prepared.source.clone(),
+                prepared.capture_event_id.clone(),
+                prepared.capture_blob.clone(),
+            )
+        };
         self.0
             .borrow_mut()
             .append(SessionEvent::TaskSelectionSampleRecorded {
                 sample: TaskSelectionSample {
-                    schema_version: 1,
-                    source: prepared.source.clone(),
-                    capture_event_id: prepared.capture_event_id.clone(),
-                    capture_blob: prepared.capture_blob.clone(),
+                    schema_version: if output.decision.is_none() { 3 } else { 1 },
+                    source,
+                    capture_event_id,
+                    capture_blob,
                     input_ref: prepared.input_ref.clone(),
                     audit_event_id: output.audit_event_id.clone(),
                     provider_session: scope.clone(),
                     decision: output.decision.clone(),
+                    rejection: output.rejection.clone(),
                 },
             })
     }
@@ -337,6 +391,12 @@ impl TaskContextStage for FixtureStage {
         compiled: crate::app::agent_loop::CompiledTaskSelection,
     ) -> Result<(), AgentLoopError> {
         let selection = compiled.into_selection();
+        if self.2 == Some("fallback") {
+            assert!(selection.fallback.is_some());
+            return Err(AgentLoopError::HistoryCheckpointCommit {
+                message: "injected fallback persistence failure".to_owned(),
+            });
+        }
         let mut facts = self.0.borrow_mut();
         let (state, capture, events) = facts.captured.as_ref().unwrap();
         let history = state.compaction_source_history()?;
@@ -433,6 +493,15 @@ struct CancelOnRefresh {
 }
 
 impl TaskContextStage for CancelOnRefresh {
+    fn report_selection(&mut self, message: &str) {
+        self.inner.report_selection(message);
+    }
+    fn fallback_decision(
+        &mut self,
+        prepared: &TaskContextPrepared,
+    ) -> Result<(Option<EventId>, TaskSelectionDecision), AgentLoopError> {
+        self.inner.fallback_decision(prepared)
+    }
     fn selection_provider(
         &self,
     ) -> (
@@ -662,6 +731,25 @@ async fn epoch_server(
 
 #[tokio::test]
 async fn subscription_opaque_state_isolated_across_real_task_selection_epochs() {
+    run_subscription_epoch(None).await;
+}
+
+#[tokio::test]
+async fn fallback_rejection_reconstructs_its_selector_request_from_its_source() {
+    run_subscription_epoch(Some("source-mismatch")).await;
+}
+
+#[tokio::test]
+async fn rejected_selector_sample_persistence_failure_stops_without_fallback() {
+    run_subscription_epoch(Some("sample")).await;
+}
+
+#[tokio::test]
+async fn fallback_persistence_failure_stops_without_main_request() {
+    run_subscription_epoch(Some("fallback")).await;
+}
+
+async fn run_subscription_epoch(failure: Option<&'static str>) {
     let root = TemporaryDirectory::new("subscription-task-epoch");
     let project = Project::initialize(root.path()).unwrap();
     let definition = root.path().join("definition");
@@ -701,23 +789,47 @@ async fn subscription_opaque_state_isolated_across_real_task_selection_epochs() 
         primary_audit: None,
         captured: None,
     }));
-    let (url, mut requests, server_task) = epoch_server(vec![
-        EpochResponse::Selection {
-            id: "initial-selector",
-            opaque: false,
-        },
-        EpochResponse::Response(response(
-            "parent-response",
-            vec![encrypted("parent")],
-            "A completed",
-        )),
-        EpochResponse::Selection {
-            id: "selector-response",
-            opaque: true,
-        },
-        EpochResponse::Response(response("new-response", Vec::new(), "B completed")),
-    ])
-    .await;
+    let responses = if failure == Some("source-mismatch") {
+        vec![
+            EpochResponse::Selection {
+                id: "initial-selector",
+                opaque: false,
+            },
+            EpochResponse::Response(response(
+                "parent-response",
+                vec![encrypted("parent")],
+                "A completed",
+            )),
+            EpochResponse::Response(response("invalid-selector-1", Vec::new(), "{bad")),
+            EpochResponse::Response(response("invalid-selector-2", Vec::new(), "{bad")),
+            EpochResponse::Response(response("invalid-selector-3", Vec::new(), "{bad")),
+            EpochResponse::Response(response("new-response", Vec::new(), "B completed")),
+        ]
+    } else if failure.is_some() {
+        vec![EpochResponse::Response(response(
+            "invalid-selector",
+            Vec::new(),
+            "{bad",
+        ))]
+    } else {
+        vec![
+            EpochResponse::Selection {
+                id: "initial-selector",
+                opaque: false,
+            },
+            EpochResponse::Response(response(
+                "parent-response",
+                vec![encrypted("parent")],
+                "A completed",
+            )),
+            EpochResponse::Selection {
+                id: "selector-response",
+                opaque: true,
+            },
+            EpochResponse::Response(response("new-response", Vec::new(), "B completed")),
+        ]
+    };
+    let (url, mut requests, server_task) = epoch_server(responses).await;
     let mut mapping = capabilities();
     mapping.context_window = 272_000;
     let observed = Arc::new(Mutex::new(Vec::new()));
@@ -764,7 +876,7 @@ async fn subscription_opaque_state_isolated_across_real_task_selection_epochs() 
         ResponsesHttpAdapter::request_adapter_version(),
     );
     for input in ["EPOCH-A-ONLY task", "EPOCH-B-ONLY unrelated task"] {
-        let mut stage = FixtureStage(facts.clone(), provider.clone());
+        let mut stage = FixtureStage(facts.clone(), provider.clone(), failure);
         let primary = facts.clone();
         let mut record = move |attempt| {
             let id = primary.borrow_mut().audit(attempt)?;
@@ -832,7 +944,7 @@ async fn subscription_opaque_state_isolated_across_real_task_selection_epochs() 
                 None,
             ))
         };
-        agent
+        let result = agent
             .run_turn_audited_with_context_refresh_and_vision_stages(
                 input,
                 Vec::new(),
@@ -845,24 +957,61 @@ async fn subscription_opaque_state_isolated_across_real_task_selection_epochs() 
                     &mut tool_start,
                     &mut checkpoint,
                     &mut refresh,
-                    Arc::new(ModelRequestBudget::new(4)),
+                    Arc::new(ModelRequestBudget::new(
+                        if matches!(failure, Some("sample" | "fallback")) {
+                            2
+                        } else {
+                            4
+                        },
+                    )),
                 )
                 .with_task_context(&mut stage),
                 None,
             )
-            .await
-            .unwrap_or_else(|error| {
-                panic!(
-                    "task epoch input {input:?}: {error:?}; events={:?}",
+            .await;
+        if let Some(failure @ ("sample" | "fallback")) = failure {
+            let expected = if failure == "sample" {
+                "injected selector sample persistence failure"
+            } else {
+                "injected fallback persistence failure"
+            };
+            assert!(
+                matches!(result, Err(AgentLoopError::HistoryCheckpointCommit { message }) if message == expected)
+            );
+            {
+                let facts = facts.borrow();
+                assert!(!facts.sink.0.iter().any(|event| matches!(
+                    event.event_type.as_str(),
+                    "session.task_context_selected" | "session.model_delivery_committed"
+                )));
+                assert_eq!(
                     facts
-                        .borrow()
                         .sink
                         .0
                         .iter()
-                        .map(|event| event.event_type.as_str())
-                        .collect::<Vec<_>>()
-                )
-            });
+                        .filter(|event| event.event_type.as_str()
+                            == "session.task_selection_sample_recorded")
+                        .count(),
+                    usize::from(failure == "fallback")
+                );
+            }
+            assert!(requests.recv().await.is_some());
+            assert!(requests.recv().await.is_none());
+            server_task.await.unwrap();
+            return;
+        }
+        result.unwrap_or_else(|error| {
+            panic!(
+                "task epoch input {input:?}: {error:?}; events={:?}",
+                facts
+                    .borrow()
+                    .sink
+                    .0
+                    .iter()
+                    .map(|event| event.event_type.as_str())
+                    .collect::<Vec<_>>()
+            )
+        });
         let protected = facts
             .borrow()
             .projection
@@ -876,6 +1025,71 @@ async fn subscription_opaque_state_isolated_across_real_task_selection_epochs() 
         wires.push(wire);
     }
     server_task.await.unwrap();
+    if failure == Some("source-mismatch") {
+        assert_eq!(wires.len(), 6);
+        let facts = facts.borrow();
+        let rejected = facts
+            .sink
+            .0
+            .iter()
+            .filter_map(|event| {
+                match SessionEvent::decode(&event.event_type, event.payload.clone()) {
+                    Ok(SessionEvent::TaskSelectionSampleRecorded { sample })
+                        if sample.rejection.is_some() =>
+                    {
+                        Some(sample)
+                    }
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rejected.len(), 3);
+        assert_eq!(rejected[0].input_ref, rejected[2].input_ref);
+        assert_eq!(rejected[0].source, rejected[2].source);
+        assert_eq!(rejected[0].capture_event_id, rejected[2].capture_event_id);
+        assert_eq!(rejected[0].capture_blob, rejected[2].capture_blob);
+        assert_ne!(rejected[0].audit_event_id, rejected[2].audit_event_id);
+        assert_ne!(rejected[0].provider_session, rejected[2].provider_session);
+        let scope = rejected[2].provider_session.id.to_string();
+        let (scope_capture, scope_attempt) = scope
+            .strip_prefix("task-selection:")
+            .unwrap()
+            .rsplit_once(':')
+            .unwrap();
+        assert_eq!(scope_attempt, "2");
+        assert_ne!(scope_capture, rejected[2].capture_event_id.as_str());
+
+        let store = LocalArtifactStore::for_project(&project);
+        let error = SessionProjection::replay_project_verified(
+            project.project_id().clone(),
+            &facts.sink.0,
+            &[],
+            || Ok(crate::domain::research::ResearchReferenceCatalog::default()),
+            &store,
+        )
+        .err()
+        .expect("strict replay must bind the last rejected sample to its own selector request");
+        assert!(
+            format!("{error:?}")
+                .contains("selection audit differs from independently compiled source"),
+            "unexpected first strict-replay failure: {error:?}"
+        );
+        let resume_error = SessionProjection::replay_for_resume(
+            project.project_id().clone(),
+            &facts.sink.0,
+            &[],
+            || Ok(crate::domain::research::ResearchReferenceCatalog::default()),
+            &store,
+        )
+        .err()
+        .expect("Resume must bind the last rejected sample to its own selector request");
+        assert!(
+            format!("{resume_error:?}")
+                .contains("selection audit differs from independently compiled source"),
+            "unexpected first Resume failure: {resume_error:?}"
+        );
+        return;
+    }
     assert_eq!(wires.len(), 4);
     assert!(wires[0].to_string().contains("TASK_CONTEXT_CANDIDATES_V1"));
     assert!(wires[1].to_string().contains("EPOCH-A-ONLY"));
@@ -1023,7 +1237,7 @@ async fn settled_batch_refresh_cancellation_preserves_real_outcome_and_fatal_err
         );
         let cancellation = AgentCancellation::new();
         let mut task = CancelOnRefresh {
-            inner: FixtureStage(facts.clone(), provider.clone()),
+            inner: FixtureStage(facts.clone(), provider.clone(), None),
             cancellation: cancellation.clone(),
             fail,
             refreshes: 0,

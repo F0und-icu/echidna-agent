@@ -68,6 +68,7 @@ enum BuiltinTool {
     ToolSearch,
 }
 
+#[derive(Clone)]
 enum RegisteredTool {
     Builtin(BuiltinTool),
     Mcp {
@@ -79,7 +80,7 @@ enum RegisteredTool {
 pub struct ToolRegistry {
     project_root: PathBuf,
     control_directory_name: &'static str,
-    tools: BTreeMap<ToolName, RegisteredTool>,
+    tools: std::sync::RwLock<BTreeMap<ToolName, RegisteredTool>>,
     jobs: job::BackgroundJobs,
     ptys: pty::PtySessions,
     active_leases: ActiveProcessLeases,
@@ -184,7 +185,7 @@ impl ToolRegistry {
         Self {
             project_root,
             control_directory_name: Project::DEFAULT_CONTROL_DIRECTORY,
-            tools,
+            tools: std::sync::RwLock::new(tools),
             jobs: job::BackgroundJobs::new(),
             ptys: pty::PtySessions::new(),
             active_leases: ActiveProcessLeases::new(),
@@ -269,11 +270,11 @@ impl ToolRegistry {
     }
 
     fn register_mcp(&mut self, discovered: &[McpCatalogTool]) -> Result<(), McpError> {
+        let tools = self.tools.get_mut().expect("tool catalog lock poisoned");
         for tool in discovered {
             let spec = mcp::spec(tool)?;
             let name = spec.name.clone();
-            if self
-                .tools
+            if tools
                 .insert(
                     name.clone(),
                     RegisteredTool::Mcp {
@@ -289,6 +290,20 @@ impl ToolRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Replace only the verified MCP entries at an idle boundary; Job and PTY
+    /// owners and all builtin bindings remain attached to this registry.
+    pub(crate) fn replace_mcp_from(&self, candidate: &Self) {
+        let candidate = candidate.tools.read().expect("tool catalog lock poisoned");
+        let mut tools = self.tools.write().expect("tool catalog lock poisoned");
+        tools.retain(|_, tool| matches!(tool, RegisteredTool::Builtin(_)));
+        tools.extend(
+            candidate
+                .iter()
+                .filter(|(_, tool)| matches!(tool, RegisteredTool::Mcp { .. }))
+                .map(|(name, tool)| (name.clone(), tool.clone())),
+        );
     }
 
     fn canonical_spec(&self, name: &ToolName, tool: &RegisteredTool) -> ToolSpec {
@@ -314,6 +329,8 @@ impl ToolRegistry {
 
     fn canonical_specs(&self) -> Vec<ToolSpec> {
         self.tools
+            .read()
+            .expect("tool catalog lock poisoned")
             .iter()
             .map(|(name, tool)| self.canonical_spec(name, tool))
             .collect()
@@ -321,6 +338,8 @@ impl ToolRegistry {
 
     pub(crate) fn discovered_mcp_specs(&self) -> Vec<ToolSpec> {
         self.tools
+            .read()
+            .expect("tool catalog lock poisoned")
             .values()
             .filter_map(|tool| match tool {
                 RegisteredTool::Mcp { spec, .. } => Some(spec.as_ref().clone()),
@@ -338,12 +357,15 @@ impl ToolRegistry {
     ) -> Result<ToolExecutionPlan, ToolExecutorError> {
         let tool = self
             .tools
+            .read()
+            .expect("tool catalog lock poisoned")
             .get(&call.name)
+            .cloned()
             .ok_or_else(|| ToolExecutorError::UnknownTool {
                 tool_name: call.name.to_string(),
             })?;
         if let RegisteredTool::Mcp { tool, .. } = tool {
-            return mcp::plan(execution_id, call, tool, spec, resolved);
+            return mcp::plan(execution_id, call, &tool, spec, resolved);
         }
         let RegisteredTool::Builtin(tool) = tool else {
             unreachable!("registered tool is builtin or MCP")
@@ -446,13 +468,15 @@ impl ToolExecutor for ToolRegistry {
         execution_id: ExecutionId,
         call: ToolCall,
     ) -> Result<ToolExecutionPlan, ToolExecutorError> {
-        let tool = self
-            .tools
-            .get(&call.name)
-            .ok_or_else(|| ToolExecutorError::UnknownTool {
-                tool_name: call.name.to_string(),
-            })?;
-        let spec = self.canonical_spec(&call.name, tool);
+        let spec = {
+            let tools = self.tools.read().expect("tool catalog lock poisoned");
+            let tool = tools
+                .get(&call.name)
+                .ok_or_else(|| ToolExecutorError::UnknownTool {
+                    tool_name: call.name.to_string(),
+                })?;
+            self.canonical_spec(&call.name, tool)
+        };
         self.plan_with_spec(execution_id, call, &spec, None)
     }
 
@@ -493,7 +517,10 @@ impl ToolExecutor for ToolRegistry {
         cancellation: crate::ports::tool::ToolCancellation,
     ) -> ToolExecutionFuture<'_> {
         let cooperative = matches!(
-            self.tools.get(&plan.call.name),
+            self.tools
+                .read()
+                .expect("tool catalog lock poisoned")
+                .get(&plan.call.name),
             Some(RegisteredTool::Builtin(BuiltinTool::Command(_)))
         );
         let execution = self.execute_with_observer(plan, observer, cancellation.clone());
@@ -512,7 +539,12 @@ impl ToolRegistry {
         observer: Option<crate::ports::tool::ToolObservationSender>,
         cancellation: crate::ports::tool::ToolCancellation,
     ) -> ToolExecutionFuture<'_> {
-        let tool = self.tools.get(&plan.call.name);
+        let tool = self
+            .tools
+            .read()
+            .expect("tool catalog lock poisoned")
+            .get(&plan.call.name)
+            .cloned();
         Box::pin(async move {
             let Some(tool) = tool else {
                 return Ok(ToolExecutionOutcome::failed(
@@ -522,12 +554,11 @@ impl ToolRegistry {
                 ));
             };
             if let RegisteredTool::Mcp { tool, .. } = tool {
-                return mcp::execute(tool, plan).await;
+                return mcp::execute(&tool, plan).await;
             }
             let RegisteredTool::Builtin(tool) = tool else {
                 unreachable!("registered tool is builtin or MCP")
             };
-            let tool = *tool;
             // Catalog-only discovery does not touch the leased environment.
             // Keep deferred lifecycle controls reachable, without exempting
             // arbitrary read-only filesystem/process tools from resource locks.

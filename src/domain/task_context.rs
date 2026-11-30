@@ -197,6 +197,8 @@ pub(crate) struct SelectionCandidates {
     pub(crate) suppressed_core: Vec<CoreRange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) expansion_references: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_rejection: Option<String>,
 }
 
 impl SelectionCandidates {

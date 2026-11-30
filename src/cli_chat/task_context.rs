@@ -337,6 +337,22 @@ impl TaskContextRuntime<'_> {
 }
 
 impl TaskContextStage for TaskContextRuntime<'_> {
+    fn report_selection(&mut self, message: &str) {
+        console_println!("[task selection] {message}");
+    }
+
+    fn fallback_decision(
+        &mut self,
+        prepared: &TaskContextPrepared,
+    ) -> Result<(Option<EventId>, TaskSelectionDecision), AgentLoopError> {
+        self.session
+            .with_projection(|_, store, _| {
+                let (state, _, _) = self.verify_source(prepared, store)?;
+                Ok(state.deterministic_task_fallback(&prepared.input_ref, &prepared.candidates)?)
+            })
+            .map_err(stage_error)
+    }
+
     fn control_directory(&self) -> &'static str {
         self.session.project.control_directory_name()
     }
@@ -651,7 +667,13 @@ impl TaskContextStage for TaskContextRuntime<'_> {
         output: &TaskSelectionSampleOutput,
     ) -> Result<EventId, AgentLoopError> {
         let sample = TaskSelectionSample {
-            schema_version: if output.rejected { 2 } else { 1 },
+            schema_version: if output.decision.is_none() || prepared.samples_used >= 2 {
+                3
+            } else if output.rejection.is_some() {
+                2
+            } else {
+                1
+            },
             source: prepared.source.clone(),
             capture_event_id: prepared.capture_event_id.clone(),
             capture_blob: prepared.capture_blob.clone(),
@@ -659,6 +681,11 @@ impl TaskContextStage for TaskContextRuntime<'_> {
             audit_event_id: output.audit_event_id.clone(),
             provider_session: scope.clone(),
             decision: output.decision.clone(),
+            rejection: if output.decision.is_none() || prepared.samples_used >= 2 {
+                output.rejection.clone()
+            } else {
+                None
+            },
         };
         let id =
             self.session

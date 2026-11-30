@@ -11,7 +11,7 @@ Every line is one flushed JSON object with `v: 1` and a `type`. Newlines inside 
 | Type | Fields and meaning |
 | --- | --- |
 | `session` | `session_id`, `disposition` (`started` or `resumed`). A session switch emits a new record. |
-| `model_reload` | `session_id`, `status` (`applied` or `rejected`), `message`, current primary `model`, and nullable `reasoning_effort`. Wait for the following `input.mode=task` before sending another command. |
+| `model_reload` | `session_id`, `status` (`applied` or `rejected`), `message`, active primary `model` and nullable `reasoning_effort`, `vision_mode`, nullable dedicated `vision_model` and `vision_reasoning_effort`, `model_request_limit_per_turn` (0 means unlimited), `auto_compact`, nullable configured `compaction_reasoning_effort` and `task_selection_reasoning_effort`, plus sorted `mcp_servers` and `mcp_tools` arrays of active IDs and local tool names. Both outcomes report the active values. Wait for the following `input.mode=task` before sending another command. |
 | `input` | `mode` is `task`, `processing` or `paste`. |
 | `assistant_delta` | Append `text` to the assistant's draft. Preserve embedded whitespace. |
 | `sample` | `role`, process-local `request_id` and `state` (`started`, `completed`, `rejected` or `interrupted`). Use the primary sample boundary to mark abandoned draft output. Completion here refers to the Provider stream. |
@@ -30,8 +30,13 @@ The stream is a live display. Read it continuously. Regular output applies pipe 
 
 At a completed idle boundary, `/model reload <absolute config path>` changes
 the configured model while retaining the Session and Agent. The candidate may
-change model composition but not prompts, Agent definition path, runtime or MCP
-settings. Pending images and stopped Turns prevent the change. Running Jobs and
+change model composition, Provider connection/auth, MCP configuration, per-Turn
+request limit, auto compaction and scoped compaction/task-selection efforts, but
+not prompt or Agent definition paths or context budget. Changed MCP servers are
+started and their catalog validated before applying; failure retains the current
+clients. Update prompt content through `/agent reload`. Pending images, stopped
+Turns and cancelled Turns prevent the change. After cancellation, complete a new
+Turn or reopen the Session before reloading. Running Jobs and
 PTYs retain their existing handles and continue through the change.
 The old Provider's volatile continuation is retired; the next request starts a
 fresh ProviderSession. A rejected reload leaves the active model unchanged.

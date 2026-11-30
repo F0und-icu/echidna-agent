@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use crate::domain::context::ProviderSessionRole;
 
-pub(crate) const DEFAULT_MODEL_REQUEST_LIMIT: usize = 32;
+pub(crate) const DEFAULT_MODEL_REQUEST_LIMIT: usize = 0;
 pub(crate) const MAX_MODEL_REQUEST_LIMIT: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, Default)]

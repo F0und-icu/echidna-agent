@@ -1057,6 +1057,16 @@ fn append_v2_compaction_with_progress(
     target: TargetSnapshotId,
     progress: &str,
 ) {
+    append_v2_compaction_with_retained_progress(project, session, target, progress, 0);
+}
+
+fn append_v2_compaction_with_retained_progress(
+    project: &Project,
+    session: &str,
+    target: TargetSnapshotId,
+    progress: &str,
+    retained_items: usize,
+) {
     let research_events = {
         let mut writer = project.open_writer().unwrap();
         let store = writer.open_research(None).unwrap();
@@ -1097,7 +1107,9 @@ fn append_v2_compaction_with_progress(
             .reduce(EventSource::read_events(&store, &stream_id).unwrap())
             .unwrap()
     };
-    let compaction = state.next_compaction(draft, 0, &validation).unwrap();
+    let compaction = state
+        .next_compaction(draft, retained_items, &validation)
+        .unwrap();
 
     let session_id = StreamId::new(session);
     let stream_id = ProjectEventStream::Session(session_id.clone()).stream_id();
@@ -2221,7 +2233,10 @@ fn f2a_secondary_pending_vision_sigint_releases_writer_and_resume_does_not_repla
     let child = spawn_f2a_chat(
         root.path(),
         &config,
-        "/image screen.png\nInspect this image while the Vision response is pending.\n",
+        &format!(
+            "/image screen.png\nInspect this image while the Vision response is pending.\n/model reload {}\n/exit\n",
+            config.display()
+        ),
         &[],
     );
 
@@ -2304,6 +2319,12 @@ fn f2a_secondary_pending_vision_sigint_releases_writer_and_resume_does_not_repla
     assert!(
         String::from_utf8_lossy(&output.stdout)
             .contains("[vision request cancelled; no Primary request was started]")
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Model reload rejected"));
+    assert!(
+        !events_before_resume
+            .iter()
+            .any(|event| event["event_type"] == "session.provider_session_replaced")
     );
 
     let inert_config = write_config(root.path(), "http://127.0.0.1:1/v1");

@@ -115,7 +115,7 @@ fn ctf_r2b_budget_stop_requires_explicit_resume_without_repeating_input_or_tool(
 }
 
 #[test]
-fn unlimited_budget_completes_more_than_32_steps_with_exact_durable_counts() {
+fn default_unlimited_budget_completes_more_than_32_steps_with_exact_durable_counts() {
     let tool_calls = 33usize;
     let root = TemporaryDirectory::new("unlimited-admission-cli");
     let harness = TemporaryDirectory::new("unlimited-admission-config");
@@ -140,7 +140,7 @@ fn unlimited_budget_completes_more_than_32_steps_with_exact_durable_counts() {
     ));
     let server = spawn_scripted_responses_server(responses);
     let config = write_config(harness.path(), &server.base_url);
-    limit_config(&config, Some(0), false);
+    limit_config(&config, None, false);
     let output = wait_child_before_deadline(
         spawn_f2a_chat(
             root.path(),
@@ -185,9 +185,8 @@ fn unlimited_budget_completes_more_than_32_steps_with_exact_durable_counts() {
 }
 
 #[test]
-fn ctf_r2b_default32_and_explicit33_have_no_hidden_primary_cap() {
-    for configured in [Some(2), None, Some(33)] {
-        let count = configured.unwrap_or(32);
+fn ctf_r2b_explicit_limits_have_no_hidden_primary_cap() {
+    for count in [2, 32, 33] {
         let root = TemporaryDirectory::new("ctf-r2b-limit");
         let harness = TemporaryDirectory::new("ctf-r2b-harness");
         initialize_project(root.path());
@@ -213,7 +212,7 @@ fn ctf_r2b_default32_and_explicit33_have_no_hidden_primary_cap() {
         }));
         let server = spawn_scripted_responses_server(responses);
         let config = write_config(harness.path(), &server.base_url);
-        limit_config(&config, configured, false);
+        limit_config(&config, Some(count), false);
         let output = wait_child_before_deadline(
             spawn_f2a_chat(root.path(), &config, "bounded loop\n/exit\n", &[]),
             "R2b long budget fixture",

@@ -218,6 +218,7 @@ fn compaction_preview_includes_each_unclosed_operator_source_once() {
         },
         sample_event_id: None,
         refresh_of: None,
+        fallback: None,
         decision,
         selected_history: Vec::new(),
         selected_excerpts: Vec::new(),

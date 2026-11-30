@@ -79,9 +79,9 @@ route rejects that parameter. Returned summaries are not complete internal reaso
 
 All six templates show the same current budget defaults. `auto_compact` defaults
 false in the runtime; the Codex template explicitly opts in. Other templates show
-false so enabling it is deliberate. `model_request_limit_per_turn = 32` is shared
-by Primary, Vision, RSI, compaction and model retries; use explicit `0` for unlimited
-admission. It is not a context window or Provider usage count.
+false so enabling it is deliberate. `model_request_limit_per_turn = 0` defaults to
+unlimited admission. A positive limit is shared by Primary, Vision, RSI,
+compaction and model retries; it is not a context window or Provider usage count.
 
 Optional `compaction_reasoning_effort = "high"` selects only the same primary
 model's isolated compaction scope. Omission inherits primary. The configured

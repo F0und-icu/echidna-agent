@@ -61,8 +61,8 @@ generation = 1
 
 [runtime]
 # Shared by primary, vision, compaction, RSI and model transport retries.
-# 0 disables the per-Turn request ceiling; the default is 32.
-model_request_limit_per_turn = 32
+# 0 disables the per-Turn request ceiling and is the default.
+model_request_limit_per_turn = 0
 # Opt in to compaction at durable settled-batch/completed-Turn boundaries.
 auto_compact = false
 # Optional: same primary model's isolated compaction scope only.

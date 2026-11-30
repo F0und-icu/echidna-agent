@@ -215,6 +215,15 @@ fn incremental_actual_tool_result_substitution_fails_source_replay() {
 
 #[test]
 fn cancelling_second_semantic_selection_preserves_first_sample_without_adoption() {
+    cancelling_second_selector(false);
+}
+
+#[test]
+fn cancelling_selector_correction_does_not_append_fallback() {
+    cancelling_second_selector(true);
+}
+
+fn cancelling_second_selector(rejected_first: bool) {
     let root = TemporaryDirectory::new("selector-expansion-cancel");
     initialize_project(root.path());
     let agent = definition(root.path(), None);
@@ -249,7 +258,8 @@ fn cancelling_second_semantic_selection_preserves_first_sample_without_adoption(
         sent.send(wire).unwrap();
         let decision = json!({
             "relation":"new", "focus":{"kind":"new_from_input","input_ref":candidates["input"]["ref"]},
-            "related_task_refs":[], "required_context_refs":[], "unresolved_references":["FIRST_OBSERVATION"]
+            "related_task_refs":[], "required_context_refs":if rejected_first { vec!["fabricated-source"] } else { vec![] },
+            "unresolved_references":if rejected_first { vec![] } else { vec!["FIRST_OBSERVATION"] }
         });
         let body = text_response(&decision.to_string(), "first-semantic-selection");
         write!(first, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -285,6 +295,12 @@ fn cancelling_second_semantic_selection_preserves_first_sample_without_adoption(
     release.send(()).unwrap();
     server.join().unwrap();
     let events = session_events(root.path(), &session);
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["event_type"] == "session.task_context_selected"
+                && e["payload"]["fallback"].is_object())
+    );
     assert_eq!(
         events
             .iter()

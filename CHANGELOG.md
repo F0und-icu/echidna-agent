@@ -5,8 +5,25 @@ changes remain available in Git history.
 
 ## Unreleased
 
+### Idle configuration reload
+
+- Reload model and Provider connection settings, MCP servers, request limits,
+  automatic compaction and scoped reasoning effort at a completed idle Turn.
+  Failed MCP candidates retain the old clients; running Jobs and PTYs keep their
+  handles. Stopped Turns require explicit recovery; cancelled Turns require a
+  later completed Turn or reopening the Session before reload.
+
+### Model request admission
+
+- Omitted `runtime.model_request_limit_per_turn` now defaults to `0` (unlimited).
+  Explicit positive per-turn limits remain in effect.
+
 ### Task selection and document revisions
 
+- Correct an invalid completed task selection up to twice. If selection still
+  fails, continue the previous conversation with its retained context, summary
+  and completed tool results; the CLI reports the retry and fallback. Sessions
+  containing these recovery records require an updated reader.
 - Shorten the task selector's instructions and send a History candidate's ID
   once when it also identifies the source event. Each new input still goes
   through model selection. Existing Sessions retain their recorded request

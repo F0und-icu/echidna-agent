@@ -75,6 +75,7 @@ use crate::domain::request_audit::{
 use crate::domain::research_control::{ResearchPhase, ResearchPhaseSelection};
 use crate::domain::session::{SessionError, SessionEvent, SessionLifecycle, SessionState};
 use crate::domain::tools::ToolExecutionOutcome;
+use crate::ports::tool::ToolExecutor;
 use crate::provider_composition::ProviderComposition;
 
 static NEXT_CHAT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -94,7 +95,7 @@ pub(crate) async fn run(
     let debug = active_composition.diagnostic_output_enabled();
     let startup_timing = timing::TurnTiming::new(active_composition.diagnostic_output_enabled());
     let _runtime_lease = project.acquire_chat_runtime_lease()?;
-    let discovered_mcp = active_composition.discover_chat_mcp().await?;
+    let mut discovered_mcp = active_composition.discover_chat_mcp().await?;
     startup_timing.checkpoint("resume_discovery");
     let display = JsonLines::current();
     let terminal_input = display.is_none() && io::stdin().is_terminal();
@@ -241,6 +242,7 @@ pub(crate) async fn run(
         } else {
             recovery::RecoveryState::Ready
         };
+        let mut completed_turn_boundary = true;
         let committed_step = std::cell::RefCell::new(
             None::<(String, EventId, crate::domain::context::ProviderSessionRef)>,
         );
@@ -349,6 +351,11 @@ pub(crate) async fn run(
                         "Model reload requires a completed Turn; resolve the stopped state first."
                             .to_owned(),
                     )
+                } else if !completed_turn_boundary {
+                    Err(
+                        "Model reload requires a completed Turn; the last Turn was cancelled."
+                            .to_owned(),
+                    )
                 } else if !pending_images.is_empty() {
                     Err(
                         "Model reload requires no queued images; submit them or use /image cancel."
@@ -361,7 +368,7 @@ pub(crate) async fn run(
                         .map_err(|error| error.to_string())
                         .and_then(|config| {
                             if !composition.model_reload_compatible(&config) {
-                                return Err("Model reload cannot change non-model configuration.".to_owned());
+                                return Err("Model reload cannot change context budget or prompt/Agent paths.".to_owned());
                             }
                             ProviderComposition::compose_for_project(
                                 config,
@@ -372,8 +379,42 @@ pub(crate) async fn run(
                             ).map_err(|error| error.to_string())
                         })
                 };
+                let candidate = match candidate {
+                    Ok(candidate) if composition.mcp_changed(&candidate) => {
+                        let state = session.durable_state()?;
+                        let preparation = async {
+                            let discovered = candidate
+                                .discover_chat_mcp()
+                                .await
+                                .map_err(|error| error.to_string())?;
+                            let candidate_tools = session
+                                .bound_tools(&discovered, &candidate)
+                                .map_err(|error| error.to_string())?;
+                            session
+                                .binding
+                                .definition()
+                                .validate_for_catalog(&candidate_tools.catalog())
+                                .map_err(|error| error.to_string())?;
+                            session
+                                .preflight_binding(&state, &candidate, &discovered)
+                                .map_err(|error| error.to_string())?;
+                            let prompt = definition::prompt_for_state(
+                                &session.project,
+                                &session.binding,
+                                &state,
+                                session_id.as_str(),
+                            )
+                            .map_err(|error| error.to_string())?;
+                            Ok::<_, String>((discovered, candidate_tools, prompt))
+                        }
+                        .await;
+                        preparation.map(|prepared| (candidate, Some(prepared)))
+                    }
+                    Ok(candidate) => Ok((candidate, None)),
+                    Err(error) => Err(error),
+                };
                 let (status, message) = match candidate {
-                    Ok(candidate) => {
+                    Ok((candidate, prepared_mcp)) => {
                         let window_policy = candidate
                             .runtime()
                             .context_budget
@@ -393,10 +434,15 @@ pub(crate) async fn run(
                             )?,
                             candidate.primary_request_adapter_version().clone(),
                         );
+                        if let Some((discovered, candidate_tools, prompt)) = prepared_mcp {
+                            tools.replace_mcp_from(&candidate_tools);
+                            discovered_mcp = discovered;
+                            agent.queue_prompt_composition(prompt);
+                        }
                         active_composition.install_model_composition(candidate);
                         (
                             "applied",
-                            "Model configuration applied; ProviderSession replaced.",
+                            "Model and runtime configuration applied; ProviderSession replaced.",
                         )
                     }
                     Err(error) => {
@@ -404,6 +450,7 @@ pub(crate) async fn run(
                             display.as_ref(),
                             &session_id,
                             composition,
+                            &tools,
                             "rejected",
                             &error,
                         )?;
@@ -414,6 +461,7 @@ pub(crate) async fn run(
                     display.as_ref(),
                     &session_id,
                     &active_composition,
+                    &tools,
                     status,
                     message,
                 )?;
@@ -561,6 +609,7 @@ pub(crate) async fn run(
                 } else {
                     recovery::RecoveryState::Ready
                 };
+                completed_turn_boundary = true;
                 if recovery_state == recovery::RecoveryState::ContextChangeRequired {
                     console_println!(
                         "ProviderSession rebuilt after source validation. Context exceeds available capacity; use /context, /compact or /exit. No request sent or Tool retried."
@@ -871,6 +920,7 @@ pub(crate) async fn run(
 
             // Show local preparation immediately; a follow-up is only accepted
             // after its current sources and durable Session have been checked.
+            completed_turn_boundary = false;
             lines.prompt(crate::terminal_console::InputMode::Processing)?;
             let timing = timing::TurnTiming::new(composition.diagnostic_output_enabled());
             if research_enabled {
@@ -1339,6 +1389,7 @@ pub(crate) async fn run(
                             }
                         }
                     }
+                    completed_turn_boundary = !signal_cancellation.is_cancelled();
                 }
                 Ok(AgentTurnOutcome::InitialSelectionCancelled { anchor, .. }) => {
                     session.record_initial_selection_cancelled(anchor)?;
@@ -2186,6 +2237,7 @@ fn report_model_reload(
     display: Option<&JsonLines>,
     session_id: &StreamId,
     composition: &ProviderComposition,
+    tools: &crate::adapters::tools::ToolRegistry,
     status: &str,
     message: &str,
 ) -> Result<(), ChatError> {
@@ -2196,6 +2248,12 @@ fn report_model_reload(
         .reasoning_effort
         .as_ref()
         .map(|value| value.as_str());
+    let vision = composition.agent_profile().vision();
+    let vision_model = vision.map(|profile| profile.model().model_id.to_string());
+    let vision_effort = vision
+        .and_then(|profile| profile.capabilities().reasoning_effort.as_ref())
+        .map(|value| value.as_str());
+    let runtime = composition.runtime();
     if let Some(display) = display {
         display.send(DisplayEvent::ModelReload {
             session_id: session_id.as_str(),
@@ -2203,6 +2261,25 @@ fn report_model_reload(
             message,
             model: &model,
             reasoning_effort: effort,
+            vision_mode: composition.agent_profile().vision_mode(),
+            vision_model: vision_model.as_deref(),
+            vision_reasoning_effort: vision_effort,
+            model_request_limit_per_turn: runtime.model_request_limit_per_turn,
+            auto_compact: runtime.auto_compact,
+            compaction_reasoning_effort: runtime
+                .compaction_reasoning_effort
+                .as_ref()
+                .map(|value| value.as_str()),
+            task_selection_reasoning_effort: runtime
+                .task_selection_reasoning_effort
+                .as_ref()
+                .map(|value| value.as_str()),
+            mcp_servers: composition.mcp_server_ids(),
+            mcp_tools: tools
+                .discovered_mcp_specs()
+                .iter()
+                .map(|spec| spec.name.to_string())
+                .collect(),
         })?;
     } else {
         console_println!("Model reload {status}: {message} Model: {model}.");

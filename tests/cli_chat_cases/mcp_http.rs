@@ -218,6 +218,222 @@ fn advertises_remote(request: &Value) -> bool {
 }
 
 #[test]
+fn model_reload_switches_mcp_or_preserves_old_client_when_candidate_fails() {
+    for case in ["success", "missing_tool", "startup_error"] {
+        let accepted = case == "success";
+        let root = TemporaryDirectory::new("mcp-reload");
+        let harness = TemporaryDirectory::new("mcp-reload-config");
+        initialize_project(root.path());
+        let definition = writing_agent(root.path(), "writer");
+        set_remote_exposure(&definition, "deferred");
+        let mut old_responses = vec![(200, catalog_response())];
+        if !accepted {
+            old_responses.push((200, completed_response("2", "old client")));
+        }
+        let old = spawn_responses_server(old_responses);
+        let mut next_responses = vec![match case {
+            "success" => (200, catalog_response()),
+            "missing_tool" => (200, empty_catalog_response()),
+            "startup_error" => (500, "synthetic startup error".to_owned()),
+            _ => unreachable!(),
+        }];
+        if accepted {
+            next_responses.push((200, completed_response("2", "new client")));
+        }
+        let next = spawn_responses_server(next_responses);
+        let mut steps = vec![InitialSelection];
+        steps.extend(
+            scripted_turn("after")
+                .into_iter()
+                .map(|(status, body)| Response(status, body)),
+        );
+        let provider = spawn_scripted_responses_server(steps);
+        let config = mcp_config(harness.path(), &provider.base_url, &old.base_url);
+        let candidate = harness.path().join("next.toml");
+        fs::write(
+            &candidate,
+            fs::read_to_string(&config)
+                .unwrap()
+                .replace(&old.base_url, &next.base_url)
+                .replace("fixture-text-model", "new-model"),
+        )
+        .unwrap();
+        let repeat = if accepted {
+            format!("/model reload {}\n", candidate.display())
+        } else {
+            String::new()
+        };
+        let output = run_chat(
+            root.path(),
+            &config,
+            &format!(
+                "/model reload {}\n{}after\n/exit\n",
+                candidate.display(),
+                repeat
+            ),
+            &[
+                "--agent",
+                definition.to_str().unwrap(),
+                "--output-format",
+                "jsonl",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events: Vec<Value> = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let reload = events
+            .iter()
+            .find(|event| event["type"] == "model_reload")
+            .unwrap();
+        assert_eq!(
+            reload["status"],
+            if accepted { "applied" } else { "rejected" }
+        );
+        assert_eq!(
+            reload["model"],
+            if accepted {
+                "new-model"
+            } else {
+                "fixture-text-model"
+            }
+        );
+        assert_eq!(reload["mcp_servers"], json!(["fixture"]));
+        assert_eq!(reload["mcp_tools"], json!([local_name()]));
+        if accepted {
+            let reloads: Vec<_> = events
+                .iter()
+                .filter(|event| event["type"] == "model_reload")
+                .collect();
+            assert_eq!(reloads.len(), 2);
+            assert_eq!(reloads[1]["status"], "applied");
+        }
+        let old_calls = take_requests(old, if accepted { 1 } else { 2 }, "old reload MCP");
+        let new_calls = take_requests(next, if accepted { 2 } else { 1 }, "new reload MCP");
+        let active_calls = if accepted { &new_calls } else { &old_calls };
+        assert_eq!(active_calls[1]["method"], "tools/call");
+        let wires = take_requests(provider, 4, "reload MCP Provider");
+        assert!(advertises_remote(&wires[2]));
+        assert_eq!(
+            wires[3]["model"],
+            if accepted {
+                "new-model"
+            } else {
+                "fixture-text-model"
+            }
+        );
+    }
+}
+
+#[test]
+fn model_reload_adds_and_removes_unbound_mcp_catalog() {
+    let root = TemporaryDirectory::new("mcp-reload-add-remove");
+    let harness = TemporaryDirectory::new("mcp-reload-add-remove-config");
+    initialize_project(root.path());
+    let definition = writing_agent(root.path(), "writer");
+    let remote = spawn_responses_server(vec![(200, catalog_response())]);
+    let original = write_config(harness.path(), "http://127.0.0.1:1/v1");
+    let candidate = harness.path().join("with-mcp.toml");
+    fs::write(
+        &candidate,
+        format!(
+            "{}\n[mcp_servers.fixture]\nurl = {}\nprotocol_version = \"2026-07-28\"\n",
+            fs::read_to_string(&original).unwrap(),
+            json!(remote.base_url)
+        ),
+    )
+    .unwrap();
+    let output = run_chat(
+        root.path(),
+        &original,
+        &format!(
+            "/model reload {}\n/model reload {}\n/exit\n",
+            candidate.display(),
+            original.display()
+        ),
+        &[
+            "--agent",
+            definition.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events: Vec<Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let reloads: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "model_reload")
+        .collect();
+    assert_eq!(reloads.len(), 2);
+    assert_eq!(reloads[0]["status"], "applied");
+    assert_eq!(reloads[0]["mcp_servers"], json!(["fixture"]));
+    assert_eq!(reloads[0]["mcp_tools"], json!([local_name()]));
+    assert_eq!(reloads[1]["status"], "applied");
+    assert_eq!(reloads[1]["mcp_servers"], json!([]));
+    assert_eq!(reloads[1]["mcp_tools"], json!([]));
+    take_requests(remote, 1, "added MCP catalog");
+}
+
+#[test]
+fn model_reload_rejects_removing_explicit_hidden_mcp_tool() {
+    let root = TemporaryDirectory::new("mcp-reload-hidden");
+    let harness = TemporaryDirectory::new("mcp-reload-hidden-config");
+    initialize_project(root.path());
+    let definition = writing_agent(root.path(), "writer");
+    set_remote_exposure(&definition, "hidden");
+    let remote = spawn_responses_server(vec![(200, catalog_response())]);
+    let config = mcp_config(harness.path(), "http://127.0.0.1:1/v1", &remote.base_url);
+    let candidate = harness.path().join("without-mcp.toml");
+    fs::write(&candidate, provider_config::fixture()).unwrap();
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!("/model reload {}\n/exit\n", candidate.display()),
+        &[
+            "--agent",
+            definition.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events: Vec<Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let reload = events
+        .iter()
+        .find(|event| event["type"] == "model_reload")
+        .unwrap();
+    assert_eq!(reload["status"], "rejected");
+    assert_eq!(reload["mcp_servers"], json!(["fixture"]));
+    assert_eq!(reload["mcp_tools"], json!([local_name()]));
+    take_requests(remote, 1, "hidden MCP reload");
+}
+
+#[test]
 fn agent_inspect_keeps_mcp_offline_by_default_and_exposes_only_exact_declared_names() {
     let root = TemporaryDirectory::new("mcp-agent-inspect");
     let harness = TemporaryDirectory::new("mcp-agent-inspect-config");

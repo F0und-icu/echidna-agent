@@ -88,6 +88,17 @@ pub(crate) trait TaskContextStage {
         &mut self,
         prepared: &TaskContextPrepared,
     ) -> Result<TaskRefreshDecision, AgentLoopError>;
+    fn fallback_decision(
+        &mut self,
+        prepared: &TaskContextPrepared,
+    ) -> Result<
+        (
+            Option<EventId>,
+            crate::domain::task_context::TaskSelectionDecision,
+        ),
+        AgentLoopError,
+    >;
+    fn report_selection(&mut self, message: &str);
     fn commit(&mut self, selection: CompiledTaskSelection) -> Result<(), AgentLoopError>;
 }
 

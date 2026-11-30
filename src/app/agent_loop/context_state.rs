@@ -313,8 +313,10 @@ pub(super) fn selected_summary<'a>(
         None => Ok(None),
         Some(reference) => summary
             .filter(|summary| {
-                summary.selected_task_id().is_some()
-                    && reference == format!("summary:{}", summary.fingerprint())
+                (summary.selected_task_id().is_some()
+                    && reference == format!("summary:{}", summary.fingerprint()))
+                    || (summary.selected_task_id().is_none()
+                        && reference == format!("legacy-summary:{}", summary.fingerprint()))
             })
             .map(Some)
             .ok_or(AgentLoopError::ContextStateMismatch),

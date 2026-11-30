@@ -839,6 +839,7 @@ fn legacy_large_task_progress_is_bounded_and_preserves_original_source() {
         input_time: time(1_793_894_401),
         sample_event_id: None,
         refresh_of: None,
+        fallback: None,
         decision,
         selected_history: vec![],
         selected_excerpts: vec![],
@@ -974,6 +975,31 @@ fn task_source_anchor_closure_preserves_old_policy_and_bounded_original_text() {
     };
     let old = candidates(4);
     let current = candidates(5);
+    let fallback = state
+        .task_selection_candidates_with_capture(
+            "anchor-policy",
+            &input,
+            &common,
+            &[],
+            0,
+            &[],
+            None,
+            true,
+            crate::domain::session::TASK_CANDIDATE_POLICY_VERSION,
+            &crate::app::context_read::history_navigation_excerpt,
+        )
+        .unwrap();
+    let (prior, decision) = state
+        .deterministic_task_fallback(&input, &fallback)
+        .unwrap();
+    assert!(prior.is_none());
+    assert_eq!(fallback.context.len(), 531);
+    assert_eq!(decision.required_context_refs.len(), 531);
+    assert!(
+        decision
+            .required_context_refs
+            .contains(&"clock-2".to_owned())
+    );
     assert_eq!(old.tasks, current.tasks);
     assert_eq!(old.tasks[0].source_ref, "clock-2");
     assert!(!old.context.iter().any(|c| c.reference == "clock-2"));

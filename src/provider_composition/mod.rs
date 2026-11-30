@@ -198,18 +198,38 @@ impl ProviderComposition {
 
     pub(crate) fn model_reload_compatible(&self, candidate: &ValidatedProviderConfig) -> bool {
         let candidate = &candidate.0;
-        self.runtime == candidate.runtime
+        let mut allowed_runtime = self.runtime.clone();
+        allowed_runtime.model_request_limit_per_turn =
+            candidate.runtime.model_request_limit_per_turn;
+        allowed_runtime.auto_compact = candidate.runtime.auto_compact;
+        allowed_runtime.compaction_reasoning_effort =
+            candidate.runtime.compaction_reasoning_effort.clone();
+        allowed_runtime.task_selection_reasoning_effort =
+            candidate.runtime.task_selection_reasoning_effort.clone();
+        allowed_runtime == candidate.runtime
             && self.prompt_sources == candidate.prompts
             && self.agent_definition_path == candidate.agent_definition
-            && self.mcp_config == candidate.mcp_servers
     }
 
-    pub(crate) fn install_model_composition(&mut self, candidate: Self) {
+    pub(crate) fn mcp_changed(&self, candidate: &Self) -> bool {
+        self.mcp_config != candidate.mcp_config
+    }
+
+    pub(crate) fn mcp_server_ids(&self) -> Vec<String> {
+        self.mcp_config.keys().cloned().collect()
+    }
+
+    pub(crate) fn install_model_composition(&mut self, mut candidate: Self) {
+        if self.mcp_changed(&candidate) {
+            std::mem::swap(&mut self.mcp, &mut candidate.mcp);
+            self.mcp_config = candidate.mcp_config.clone();
+        }
         self.agent_profile = candidate.agent_profile;
         self.primary = candidate.primary;
         self.compaction = candidate.compaction;
         self.task_selection = candidate.task_selection;
         self.vision = candidate.vision;
+        self.runtime = candidate.runtime;
         self.primary_request_adapter_version = candidate.primary_request_adapter_version;
         self.vision_request_adapter_version = candidate.vision_request_adapter_version;
     }

@@ -310,9 +310,9 @@ automatic failover after a request fails.
 
 Declarations must match the actual service; setting `image_input = true` cannot give a
 text-only model image support. Set each model's `context_window` to its actual capacity.
-`[runtime].model_request_limit_per_turn` defaults to `32`, a per-turn request limit shared
-by the primary and vision models. Set it explicitly to `0` for unlimited admission;
-`1..=10000` retains a finite limit. Attempts are still counted, and context capacity,
+`[runtime].model_request_limit_per_turn` defaults to `0` for unlimited per-turn
+admission. Set it to `1..=10000` for a finite limit shared by the primary and
+vision models. Attempts are still counted, and context capacity,
 cancellation, deadlines and the per-request retry limit remain unchanged.
 
 Configure proportional allowances under `[runtime.context_budget]`. Integer

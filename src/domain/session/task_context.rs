@@ -20,6 +20,7 @@ fn is_zero(value: &u8) -> bool {
 }
 pub(crate) const TASK_CANDIDATE_POLICY_VERSION: u16 = 6;
 pub(crate) const TASK_REQUEST_PROOF_VERSION: u8 = 10;
+pub(crate) const TASK_FALLBACK_PROOF_VERSION: u8 = 11;
 type PostingReader<'a> =
     dyn Fn(bool, &str, usize, usize) -> Result<(Vec<usize>, bool), SessionError> + 'a;
 type NavigationReader<'a> =
@@ -194,7 +195,22 @@ pub struct TaskSelectionSample {
     pub(crate) input_ref: EventId,
     pub(crate) audit_event_id: EventId,
     pub(crate) provider_session: ProviderSessionRef,
-    pub(crate) decision: TaskSelectionDecision,
+    pub(crate) decision: Option<TaskSelectionDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rejection: Option<TaskSelectionRejection>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TaskSelectionRejection {
+    pub(crate) output: String,
+    pub(crate) reason: String,
+}
+
+impl TaskSelectionSample {
+    pub(crate) fn accepted(&self) -> bool {
+        self.schema_version == 1 || (self.schema_version == 3 && self.rejection.is_none())
+    }
 }
 
 /// A source-bound interpretation adopted before a primary request. It is a
@@ -275,6 +291,8 @@ pub struct TaskContextSelected {
     /// it is not a new semantic sample or an execution retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) refresh_of: Option<EventId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fallback: Option<TaskSelectionFallback>,
     pub(crate) decision: TaskSelectionDecision,
     pub(crate) selected_history: Vec<EventId>,
     pub(crate) selected_excerpts: Vec<SourceRange>,
@@ -293,6 +311,13 @@ pub struct TaskContextSelected {
     pub(crate) binding_digest: String,
     pub(crate) provider_session: ProviderSessionRef,
     pub(crate) planned_context_hash: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TaskSelectionFallback {
+    pub(crate) rejected_sample_event_id: EventId,
+    pub(crate) prior_selection_event_id: Option<EventId>,
 }
 
 impl TaskContextSelected {
@@ -1399,6 +1424,13 @@ impl SessionState {
             .map(|(id, selection)| (id, selection))
     }
 
+    pub(crate) fn fallback_legacy_summary(&self) -> Option<String> {
+        self.latest_compaction()
+            .map(|compaction| compaction.summary())
+            .filter(|summary| summary.selected_task_id().is_none())
+            .map(|summary| format!("legacy-summary:{}", summary.fingerprint()))
+    }
+
     /// A selected task Summary retains the Research dependencies of the
     /// verified source selection; rebind their identities to the current
     /// Project prefix and resolve them through the original Research owner.
@@ -1458,6 +1490,55 @@ impl SessionState {
         )
     }
 
+    fn task_fallback_history(
+        &self,
+        prior_id: &EventId,
+        previous: &TaskContextSelected,
+        input: &EventId,
+    ) -> Result<Vec<EventId>, SessionError> {
+        let (selected, _) = self.task_refresh_projection(prior_id, previous, true);
+        let mut retained = selected
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let start = self
+            .history_event_ids
+            .iter()
+            .position(|id| id == &previous.input_ref)
+            .ok_or_else(|| invalid("fallback previous input is absent"))?;
+        let end = self
+            .history_event_ids
+            .iter()
+            .position(|id| id == input)
+            .ok_or_else(|| invalid("fallback current input is absent"))?;
+        if start >= end {
+            return Err(invalid("fallback previous input is not earlier"));
+        }
+        let compaction = self
+            .task_compacted_selection
+            .as_ref()
+            .filter(|(id, _, _)| id == prior_id)
+            .map(|_| {
+                self.latest_compaction()
+                    .ok_or_else(|| invalid("fallback Compaction is absent"))
+            })
+            .transpose()?;
+        let retention = compaction
+            .map(|value| value.task_history_retention())
+            .transpose()?;
+        let cancelled = self.cancelled_initial_inputs();
+        for id in &self.history_event_ids[start..end] {
+            if !cancelled.contains(id)
+                && retention
+                    .as_ref()
+                    .is_none_or(|value| value.retains(std::slice::from_ref(id)))
+            {
+                retained.insert(id.clone());
+            }
+        }
+        Ok(retained.into_iter().collect())
+    }
+
     /// Preserve an adopted task interpretation while rebinding only its
     /// already selected dependencies to the current captured source.
     pub(crate) fn deterministic_task_refresh(
@@ -1467,10 +1548,69 @@ impl SessionState {
         current_compaction: bool,
         proof_version: u8,
     ) -> Result<(EventId, TaskSelectionDecision), SessionError> {
+        self.deterministic_task_carryover(
+            input,
+            candidates,
+            current_compaction,
+            proof_version,
+            false,
+        )
+    }
+
+    pub(crate) fn deterministic_task_fallback(
+        &self,
+        input: &EventId,
+        candidates: &SelectionCandidates,
+    ) -> Result<(Option<EventId>, TaskSelectionDecision), SessionError> {
+        if self.latest_task_context_selection().is_some() {
+            let (id, decision) = self.deterministic_task_carryover(
+                input,
+                candidates,
+                true,
+                TASK_FALLBACK_PROOF_VERSION,
+                true,
+            )?;
+            return Ok((Some(id), decision));
+        }
+        use crate::domain::task_context::{TaskFocus, TaskRelation};
+        let decision = TaskSelectionDecision {
+            relation: TaskRelation::New,
+            focus: TaskFocus::NewFromInput {
+                input_ref: input.to_string(),
+            },
+            related_task_refs: Vec::new(),
+            required_context_refs: candidates
+                .context
+                .iter()
+                .filter(|candidate| {
+                    candidate.source_event_ref.is_some() && candidate.constraint_range.is_none()
+                })
+                .map(|candidate| candidate.reference.clone())
+                .collect(),
+            unresolved_references: Vec::new(),
+            new_objectives: Vec::new(),
+            scope_classifications: Vec::new(),
+            constraint_updates: Vec::new(),
+            source_ranges: Vec::new(),
+        };
+        candidates
+            .validate_decision(&decision)
+            .map_err(|_| invalid("initial fallback dependencies are invalid"))?;
+        Ok((None, decision))
+    }
+
+    fn deterministic_task_carryover(
+        &self,
+        input: &EventId,
+        candidates: &SelectionCandidates,
+        current_compaction: bool,
+        proof_version: u8,
+        fallback: bool,
+    ) -> Result<(EventId, TaskSelectionDecision), SessionError> {
         use crate::domain::task_context::{SourceRangeSelection, TaskFocus, TaskRelation};
         let (event_id, previous) = self
             .latest_task_context_selection()
-            .filter(|(_, previous)| &previous.input_ref == input)
+            .filter(|(_, previous)| fallback || &previous.input_ref == input)
             .ok_or_else(|| invalid("source refresh has no adopted current-Turn task"))?;
         let focus = previous
             .task_revisions
@@ -1488,7 +1628,10 @@ impl SessionState {
         let (selected_history, selected_summary) =
             self.task_refresh_projection(event_id, previous, current_compaction);
         let mut required = std::collections::BTreeSet::new();
-        for id in selected_history {
+        let fallback_history = fallback
+            .then(|| self.task_fallback_history(event_id, previous, input))
+            .transpose()?;
+        for id in fallback_history.as_deref().unwrap_or(selected_history) {
             let candidate = candidates
                 .context
                 .iter()
@@ -1708,21 +1851,19 @@ impl SessionState {
             .or_else(|| (!input_text.trim().is_empty()).then_some(input_text))
             .unwrap_or(input.as_str());
         let refresh_hint = if source_refresh && expansion.is_none() {
-            self.latest_task_context_selection()
-                .filter(|(_, selection)| &selection.input_ref == input)
-                .map(|(_, selection)| {
-                    let mut hint = selection.decision.clone();
-                    hint.required_context_refs = selection
-                        .selected_research
-                        .iter()
-                        .filter_map(|reference| {
-                            reference
-                                .rsplit_once(':')
-                                .map(|(identity, _)| format!("{identity}:{source_hash}"))
-                        })
-                        .collect();
-                    hint
-                })
+            self.latest_task_context_selection().map(|(_, selection)| {
+                let mut hint = selection.decision.clone();
+                hint.required_context_refs = selection
+                    .selected_research
+                    .iter()
+                    .filter_map(|reference| {
+                        reference
+                            .rsplit_once(':')
+                            .map(|(identity, _)| format!("{identity}:{source_hash}"))
+                    })
+                    .collect();
+                hint
+            })
         } else {
             None
         };
@@ -2215,7 +2356,7 @@ impl SessionState {
         if let Some(expansion) = expansion
             && self
                 .latest_task_selection_sample(input_ref)
-                .is_none_or(|sample| &sample.decision != expansion)
+                .is_none_or(|sample| sample.decision.as_ref() != Some(expansion))
         {
             return Err(invalid(
                 "candidate expansion does not match the prior selection sample",
@@ -2246,6 +2387,17 @@ impl SessionState {
                 metadata,
             )?
         };
+        if !source_refresh
+            && expansion.is_none()
+            && let Some(sample) = self.latest_task_selection_sample(input_ref)
+            && sample.decision.is_none()
+            && let Some(rejection) = &sample.rejection
+        {
+            candidates.previous_rejection = Some(format!(
+                "{}; return one complete JSON decision with the required fields",
+                rejection.reason
+            ));
+        }
         for constraint in self.active_task_constraints()?.into_values() {
             let item = self
                 .history_items_with_event_ids()
@@ -3059,10 +3211,7 @@ impl SessionState {
         {
             pinned.insert(task_ref.clone());
         }
-        if source_refresh
-            && let Some((_, previous)) = self.latest_task_context_selection()
-            && &previous.input_ref == input_ref
-        {
+        if source_refresh && let Some((_, previous)) = self.latest_task_context_selection() {
             pinned.extend(
                 previous
                     .task_revisions
@@ -3174,26 +3323,50 @@ impl SessionState {
         tasks.extend(task_cards);
         let mut navigation = std::collections::BTreeMap::new();
         let selected = if direct_refresh {
-            let (id, previous) = self
-                .latest_task_context_selection()
-                .ok_or_else(|| invalid("source refresh has no adopted task"))?;
-            let (history, _) = self.task_refresh_projection(id, previous, true);
-            let required = history
-                .iter()
-                .chain(
-                    previous
-                        .selected_excerpts
-                        .iter()
-                        .map(|range| &range.source_event_id),
+            if let Some((id, previous)) = self.latest_task_context_selection() {
+                let (history, _) = self.task_refresh_projection(id, previous, true);
+                let fallback_history = (&previous.input_ref != input_ref)
+                    .then(|| self.task_fallback_history(id, previous, input_ref))
+                    .transpose()?;
+                let required = fallback_history
+                    .as_deref()
+                    .unwrap_or(history)
+                    .iter()
+                    .chain(
+                        previous
+                            .selected_excerpts
+                            .iter()
+                            .map(|range| &range.source_event_id),
+                    )
+                    .map(|id| {
+                        history_ids
+                            .iter()
+                            .position(|value| value == id)
+                            .ok_or_else(|| invalid("source refresh dependency is absent"))
+                    })
+                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+                Some(required)
+            } else {
+                let normalized = self.full_normalized_history()?;
+                let active = self.normalized_history_items()?;
+                let offset = normalized
+                    .len()
+                    .checked_sub(active.len())
+                    .ok_or_else(|| invalid("active History is not a normalized suffix"))?;
+                if normalized[offset..] != active {
+                    return Err(invalid("active History is not a normalized suffix"));
+                }
+                let ids = self.normalized_history_event_ids()?;
+                let retained = ids[offset..]
+                    .iter()
+                    .flatten()
+                    .collect::<std::collections::BTreeSet<_>>();
+                Some(
+                    (0..input_index)
+                        .filter(|index| retained.contains(&history_ids[*index]))
+                        .collect(),
                 )
-                .map(|id| {
-                    history_ids
-                        .iter()
-                        .position(|value| value == id)
-                        .ok_or_else(|| invalid("source refresh dependency is absent"))
-                })
-                .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-            Some(required)
+            }
         } else if input_index > MAX_CONTEXT_UNITS {
             let mut related = expansion
                 .map(|decision| decision.related_task_refs.clone())
@@ -3365,7 +3538,6 @@ impl SessionState {
             if source_refresh
                 && let Some(end) = self
                     .latest_task_context_selection()
-                    .filter(|(_, selection)| &selection.input_ref == input_ref)
                     .into_iter()
                     .flat_map(|(_, selection)| &selection.selected_excerpts)
                     .filter(|range| &range.source_event_id == id)
@@ -3440,6 +3612,7 @@ impl SessionState {
             expansion_references: expansion
                 .map(|decision| decision.unresolved_references.clone())
                 .unwrap_or_default(),
+            previous_rejection: None,
         })
     }
 
@@ -4034,6 +4207,7 @@ impl SessionState {
                 input_time,
                 sample_event_id,
                 refresh_of: None,
+                fallback: None,
                 unresolved_gaps,
                 live_processes,
                 decision,
@@ -4115,7 +4289,16 @@ pub(super) fn apply_sample(
             .iter()
             .filter(|(_, previous)| previous.input_ref == sample.input_ref)
             .count()
-            >= 2
+            >= 3
+        || match sample.schema_version {
+            1 | 2 => sample.decision.is_none() || sample.rejection.is_some(),
+            3 => {
+                sample.rejection.as_ref().is_none_or(|rejection| {
+                    rejection.reason.is_empty() || rejection.output.len() > 64 * 1024
+                }) && (sample.rejection.is_some() || sample.decision.is_none())
+            }
+            _ => true,
+        }
     {
         return Err(invalid(
             "selection sample does not match its isolated audited source",
@@ -4160,65 +4343,92 @@ pub(super) fn apply_selection(
             "task selection source, binding or policy is invalid",
         ));
     }
-    match (&selection.sample_event_id, &selection.refresh_of) {
-        (Some(sample_id), None) => {
-            let sample = state
-                .task_selection_samples
-                .iter()
-                .find(|(id, _)| id == sample_id)
-                .map(|(_, sample)| sample)
-                .ok_or_else(|| invalid("selection sample is absent"))?;
-            if sample.schema_version != 1
-                || sample.source != selection.source
-                || sample.capture_event_id != selection.capture_event_id
-                || sample.capture_blob != selection.capture_blob
-                || sample.input_ref != selection.input_ref
-                || sample.decision != selection.decision
-            {
-                return Err(invalid("selection differs from its accepted sample"));
-            }
+    if let Some(fallback) = &selection.fallback {
+        let last = state
+            .task_selection_samples
+            .iter()
+            .rev()
+            .find(|(_, sample)| sample.input_ref == selection.input_ref)
+            .ok_or_else(|| invalid("fallback has no rejected sample"))?;
+        let prior = state.latest_task_context_selection().map(|(id, _)| id);
+        if selection.request_proof_version != TASK_FALLBACK_PROOF_VERSION
+            || selection.sample_event_id.is_some()
+            || selection.refresh_of.is_some()
+            || last.0 != fallback.rejected_sample_event_id
+            || last.1.accepted()
+            || prior != fallback.prior_selection_event_id.as_ref()
+        {
+            return Err(invalid(
+                "fallback does not match its rejected sample and prior task",
+            ));
         }
-        (None, Some(prior_id)) => {
-            let (id, previous) = state
-                .latest_task_context_selection()
-                .ok_or_else(|| invalid("source refresh has no prior task"))?;
-            let (selected_history, selected_summary) =
-                state.task_refresh_projection(id, previous, selection.has_complete_request_proof());
-            if id != prior_id
-                || previous.input_ref != selection.input_ref
-                || previous.task_revisions != selection.task_revisions
-                || selected_history != selection.selected_history
-                || previous.selected_excerpts != selection.selected_excerpts
-                || previous.selected_constraints != selection.selected_constraints
-                || selected_summary != selection.selected_summary.as_ref()
-                || !selection.constraint_revisions.is_empty()
-                || selection.decision.relation
-                    != crate::domain::task_context::TaskRelation::Continue
-                || !matches!(&selection.decision.focus, crate::domain::task_context::TaskFocus::Existing { task_ref } if previous.task_revisions.first().is_some_and(|revision| &revision.task_id == task_ref))
-            {
-                return Err(invalid(
-                    "source refresh changed the adopted task interpretation",
-                ));
-            }
+    } else {
+        if selection.request_proof_version == TASK_FALLBACK_PROOF_VERSION {
+            return Err(invalid("fallback proof requires a fallback marker"));
         }
-        (None, None) => {
-            if selection.request_proof_version >= 5
-                || state.history_event_ids.first() != Some(&selection.input_ref)
-                || !state.task_context_selections.is_empty()
-                || selection.decision.relation != crate::domain::task_context::TaskRelation::New
-                || !matches!(&selection.decision.focus,
+        match (&selection.sample_event_id, &selection.refresh_of) {
+            (Some(sample_id), None) => {
+                let sample = state
+                    .task_selection_samples
+                    .iter()
+                    .find(|(id, _)| id == sample_id)
+                    .map(|(_, sample)| sample)
+                    .ok_or_else(|| invalid("selection sample is absent"))?;
+                if !sample.accepted()
+                    || sample.source != selection.source
+                    || sample.capture_event_id != selection.capture_event_id
+                    || sample.capture_blob != selection.capture_blob
+                    || sample.input_ref != selection.input_ref
+                    || sample.decision.as_ref() != Some(&selection.decision)
+                {
+                    return Err(invalid("selection differs from its accepted sample"));
+                }
+            }
+            (None, Some(prior_id)) => {
+                let (id, previous) = state
+                    .latest_task_context_selection()
+                    .ok_or_else(|| invalid("source refresh has no prior task"))?;
+                let (selected_history, selected_summary) = state.task_refresh_projection(
+                    id,
+                    previous,
+                    selection.has_complete_request_proof(),
+                );
+                if id != prior_id
+                    || previous.input_ref != selection.input_ref
+                    || previous.task_revisions != selection.task_revisions
+                    || selected_history != selection.selected_history
+                    || previous.selected_excerpts != selection.selected_excerpts
+                    || previous.selected_constraints != selection.selected_constraints
+                    || selected_summary != selection.selected_summary.as_ref()
+                    || !selection.constraint_revisions.is_empty()
+                    || selection.decision.relation
+                        != crate::domain::task_context::TaskRelation::Continue
+                    || !matches!(&selection.decision.focus, crate::domain::task_context::TaskFocus::Existing { task_ref } if previous.task_revisions.first().is_some_and(|revision| &revision.task_id == task_ref))
+                {
+                    return Err(invalid(
+                        "source refresh changed the adopted task interpretation",
+                    ));
+                }
+            }
+            (None, None) => {
+                if selection.request_proof_version >= 5
+                    || state.history_event_ids.first() != Some(&selection.input_ref)
+                    || !state.task_context_selections.is_empty()
+                    || selection.decision.relation != crate::domain::task_context::TaskRelation::New
+                    || !matches!(&selection.decision.focus,
                     crate::domain::task_context::TaskFocus::NewFromInput { input_ref }
                     if input_ref == selection.input_ref.as_str())
-                || !selection.decision.related_task_refs.is_empty()
-                || !selection.decision.required_context_refs.is_empty()
-            {
-                return Err(invalid(
-                    "only an empty initial task may omit a selection sample",
-                ));
+                    || !selection.decision.related_task_refs.is_empty()
+                    || !selection.decision.required_context_refs.is_empty()
+                {
+                    return Err(invalid(
+                        "only an empty initial task may omit a selection sample",
+                    ));
+                }
             }
-        }
-        (Some(_), Some(_)) => {
-            return Err(invalid("source refresh cannot claim a selection sample"));
+            (Some(_), Some(_)) => {
+                return Err(invalid("source refresh cannot claim a selection sample"));
+            }
         }
     }
     let source = state

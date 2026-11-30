@@ -505,6 +505,56 @@ mod mcp_stdio_regression {
         );
     }
 
+    #[tokio::test]
+    async fn stdio_reload_candidate_failure_keeps_old_client_and_success_reaps_old_group() {
+        let old_dir = TemporaryDirectory::new("stdio-reload-old");
+        let bad_dir = TemporaryDirectory::new("stdio-reload-bad");
+        let new_dir = TemporaryDirectory::new("stdio-reload-new");
+        let mut active = composition(&old_dir, "normal", 3000);
+        let tools = discover_chat_tools(&active, old_dir.path()).await.unwrap();
+        let name = tools
+            .catalog()
+            .into_iter()
+            .find(|spec| spec.name.as_str().starts_with("mcp__"))
+            .unwrap()
+            .name;
+
+        let bad = composition(&bad_dir, "bad_catalog", 3000);
+        assert!(bad.discover_chat_mcp().await.is_err());
+        drop(bad);
+        assert_reaped_and_group_stopped(&bad_dir);
+        let call = |id: &str| ToolCall::new(ToolCallId::new(id), name.clone(), json!({}));
+        let first = tools
+            .execute(tools.plan(ExecutionId::new("old"), call("old")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(first.result.status, ToolResultStatus::Succeeded);
+        assert!(
+            requests(&old_dir)
+                .iter()
+                .any(|request| request["method"] == "tools/call")
+        );
+
+        let next = composition(&new_dir, "normal", 3000);
+        let next_tools = discover_chat_tools(&next, old_dir.path()).await.unwrap();
+        assert!(active.mcp_changed(&next));
+        tools.replace_mcp_from(&next_tools);
+        active.install_model_composition(next);
+        assert_reaped_and_group_stopped(&old_dir);
+        let second = tools
+            .execute(tools.plan(ExecutionId::new("new"), call("new")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(second.result.status, ToolResultStatus::Succeeded);
+        assert!(
+            requests(&new_dir)
+                .iter()
+                .any(|request| request["method"] == "tools/call")
+        );
+        drop(active);
+        assert_reaped_and_group_stopped(&new_dir);
+    }
+
     #[test]
     fn stdio_cleanup_is_synchronous_after_tokio_runtime_has_ended() {
         let directory = TemporaryDirectory::new("stdio-ended-runtime");

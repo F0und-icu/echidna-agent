@@ -26,10 +26,12 @@ fn model_reload_preserves_session_and_uses_new_provider_epoch() {
     let next = root.path().join("next.toml");
     fs::write(
         &next,
-        fs::read_to_string(&config)
-            .unwrap()
-            .replace("fixture-text-model", "fixture-next-model")
-            .replace("context_window = 32768", "context_window = 272000"),
+        format!("{}\n[runtime]\nmodel_request_limit_per_turn = 3\ncompaction_reasoning_effort = \"medium\"\ntask_selection_reasoning_effort = \"low\"\n",
+            fs::read_to_string(&config)
+                .unwrap()
+                .replace("fixture-text-model", "fixture-next-model")
+                .replace("fixture-vision-model", "fixture-next-vision")
+                .replace("context_window = 32768", "context_window = 272000")),
     )
     .unwrap();
     let output = run_chat(
@@ -54,6 +56,12 @@ fn model_reload_preserves_session_and_uses_new_provider_epoch() {
         .unwrap();
     assert_eq!(events[index]["status"], "applied");
     assert_eq!(events[index]["model"], "fixture-next-model");
+    assert_eq!(events[index]["vision_model"], "fixture-next-vision");
+    assert_eq!(events[index]["vision_mode"], "secondary_tool");
+    assert_eq!(events[index]["model_request_limit_per_turn"], 3);
+    assert_eq!(events[index]["auto_compact"], false);
+    assert_eq!(events[index]["compaction_reasoning_effort"], "medium");
+    assert_eq!(events[index]["task_selection_reasoning_effort"], "low");
     assert_eq!(events[index]["session_id"], session_id(root.path()));
     assert_eq!(events[index + 1]["type"], "input");
     assert_eq!(events[index + 1]["mode"], "task");
@@ -63,6 +71,8 @@ fn model_reload_preserves_session_and_uses_new_provider_epoch() {
     server.join();
     assert_eq!(wires[1]["model"], "fixture-text-model");
     assert_eq!(wires[3]["model"], "fixture-next-model");
+    assert_eq!(wires[2]["reasoning"]["effort"], "low");
+    assert!(wires[3]["reasoning"].is_null());
     assert!(wires[3].get("previous_response_id").is_none());
     assert!(!wires[3].to_string().contains("OLD_PROVIDER_REASONING"));
     let readback_limit = |wire: &Value| {
@@ -113,7 +123,7 @@ fn model_reload_rejects_non_model_configuration_without_replacing_session() {
     fs::write(
         &next,
         format!(
-            "{}\n[runtime]\nauto_compact = true\n",
+            "{}\n[runtime]\nauto_compact = true\nmodel_request_limit_per_turn = 4\n[runtime.context_budget]\npressure_bps = 7500\n",
             fs::read_to_string(&config).unwrap()
         ),
     )
@@ -136,6 +146,8 @@ fn model_reload_rejects_non_model_configuration_without_replacing_session() {
         .unwrap();
     assert_eq!(events[index]["status"], "rejected");
     assert_eq!(events[index]["model"], "fixture-text-model");
+    assert_eq!(events[index]["model_request_limit_per_turn"], 0);
+    assert_eq!(events[index]["auto_compact"], false);
     assert_eq!(events[index + 1]["mode"], "task");
     let session = session_id(root.path());
     assert!(
@@ -156,10 +168,26 @@ fn model_reload_does_not_resume_a_stopped_turn() {
     ].iter().map(|event| format!("data: {event}\n\n")).collect();
     let server = spawn_scripted_responses_server(vec![InitialSelection, Response(200, body)]);
     let config = write_config(root.path(), &server.base_url);
+    let next = root.path().join("stopped-next.toml");
+    let mcp_directory = root.path().join("stopped-mcp");
+    fs::create_dir(&mcp_directory).unwrap();
+    let mcp_fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_stdio/server.py");
+    fs::write(
+        &next,
+        format!(
+            "{}\n[runtime]\nauto_compact = true\nmodel_request_limit_per_turn = 4\n[mcp_servers.stop]\ncommand = \"python3\"\nargs = [{}, \"normal\", {}]\nprotocol_version = \"2025-11-25\"\n",
+            fs::read_to_string(&config)
+                .unwrap()
+                .replace("fixture-text-model", "stopped-new-model"),
+            json!(mcp_fixture.to_str().unwrap()), json!(mcp_directory.to_str().unwrap())
+        ),
+    )
+    .unwrap();
     let output = run_chat(
         root.path(),
         &config,
-        &format!("FIRST_TASK\n/model reload {}\n/exit\n", config.display()),
+        &format!("FIRST_TASK\n/model reload {}\n/exit\n", next.display()),
         &["--output-format", "jsonl"],
     );
     server.join();
@@ -171,6 +199,10 @@ fn model_reload_does_not_resume_a_stopped_turn() {
         .unwrap();
     assert_eq!(reload["status"], "rejected");
     assert_eq!(reload["model"], "fixture-text-model");
+    assert_eq!(reload["model_request_limit_per_turn"], 0);
+    assert_eq!(reload["auto_compact"], false);
+    assert_eq!(reload["mcp_servers"], json!([]));
+    assert!(!mcp_directory.join("launch.json").exists());
     let session = session_id(root.path());
     assert!(
         !session_events(root.path(), &session)
@@ -180,6 +212,392 @@ fn model_reload_does_not_resume_a_stopped_turn() {
                     || event["event_type"] == "session.resumed"
             )
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn model_reload_rejects_cancelled_selection_and_primary_without_starting_mcp() {
+    for initial_selection in [false, true] {
+        let root = TemporaryDirectory::new("reload-cancelled");
+        initialize_project(root.path());
+        let server = spawn_pending_responses_server(initial_selection);
+        let config = write_config(root.path(), &server.base_url);
+        let candidate = root.path().join("cancelled-next.toml");
+        let mcp_directory = root.path().join("cancelled-mcp");
+        fs::create_dir(&mcp_directory).unwrap();
+        let mcp_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/mcp_stdio/server.py");
+        fs::write(&candidate, format!("{}\n[runtime]\nmodel_request_limit_per_turn = 4\nauto_compact = true\n[mcp_servers.cancelled]\ncommand = \"python3\"\nargs = [{}, \"normal\", {}]\nprotocol_version = \"2025-11-25\"\n", fs::read_to_string(&config).unwrap().replace("fixture-text-model", "cancelled-next-model"), json!(mcp_fixture.to_str().unwrap()), json!(mcp_directory.to_str().unwrap()))).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_echidna"))
+            .current_dir(root.path())
+            .args([
+                "chat",
+                "--config",
+                config.to_str().unwrap(),
+                "--output-format",
+                "jsonl",
+            ])
+            .env("CYBER_AGENT_PRIMARY_API_KEY", "loopback-primary-secret")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"cancel this task\n").unwrap();
+        for _ in 0..if initial_selection { 2 } else { 1 } {
+            server.requests.recv_timeout(F2A_WAIT).unwrap();
+        }
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-INT", &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        write!(stdin, "/model reload {}\n/exit\n", candidate.display()).unwrap();
+        drop(stdin);
+        let output = wait_child_before_deadline(child, "cancelled reload", Duration::from_secs(30));
+        server.join();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events = records(&output.stdout);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "turn" && event["state"] == "cancelled")
+        );
+        let reload = events
+            .iter()
+            .find(|event| event["type"] == "model_reload")
+            .unwrap();
+        assert_eq!(reload["status"], "rejected");
+        assert_eq!(reload["model"], "fixture-text-model");
+        assert_eq!(reload["model_request_limit_per_turn"], 0);
+        assert_eq!(reload["auto_compact"], false);
+        assert_eq!(reload["mcp_servers"], json!([]));
+        assert!(!mcp_directory.join("launch.json").exists());
+        assert!(
+            !session_events(root.path(), &session_id(root.path()))
+                .iter()
+                .any(|event| event["event_type"] == "session.provider_session_replaced")
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn model_reload_is_available_after_a_later_completed_turn() {
+    let root = TemporaryDirectory::new("reload-after-cancelled-turn");
+    initialize_project(root.path());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, received) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut pending = f3_context::accept_before_deadline(&listener, "cancelled selection");
+        pending.set_nonblocking(false).unwrap();
+        sender.send(read_http_request(&mut pending)).unwrap();
+        for index in 0..2 {
+            let mut socket = f3_context::accept_before_deadline(&listener, "later completed Turn");
+            socket.set_nonblocking(false).unwrap();
+            let request = read_http_request(&mut socket);
+            let response = if index == 0 {
+                task_context::initial_selection_response(
+                    &request_body(&request),
+                    "after-cancel-selection",
+                )
+            } else {
+                text_response("LATER-COMPLETE", "after-cancel-answer")
+            };
+            f3_context::write_sse_response(&mut socket, &response);
+        }
+        drop(pending);
+    });
+    let config = write_config(root.path(), &format!("http://{address}/v1"));
+    let candidate = root.path().join("next-after-cancel.toml");
+    fs::write(
+        &candidate,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace("fixture-text-model", "later-model"),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .args([
+            "chat",
+            "--config",
+            config.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+        ])
+        .env("CYBER_AGENT_PRIMARY_API_KEY", "loopback-primary-secret")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"cancel first task\n").unwrap();
+    received.recv_timeout(F2A_WAIT).unwrap();
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    write!(
+        stdin,
+        "later task\n/model reload {}\n/exit\n",
+        candidate.display()
+    )
+    .unwrap();
+    drop(stdin);
+    let output = wait_child_before_deadline(
+        child,
+        "completed turn after cancellation",
+        Duration::from_secs(30),
+    );
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = records(&output.stdout);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "turn" && event["state"] == "cancelled")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "turn" && event["state"] == "completed")
+    );
+    let reload = events
+        .iter()
+        .find(|event| event["type"] == "model_reload")
+        .unwrap();
+    assert_eq!(reload["status"], "applied");
+    assert_eq!(reload["model"], "later-model");
+}
+
+#[test]
+fn model_reload_applies_request_limit_to_next_turn() {
+    use super::task_context::ScriptedResponse::ContinueSelection;
+    for limit in [0, 1] {
+        let root = TemporaryDirectory::new("reload-next-turn-limit");
+        initialize_project(root.path());
+        let mut responses = vec![
+            InitialSelection,
+            Response(200, text_response("FIRST", "limit-first")),
+        ];
+        if limit == 0 {
+            responses.push(ContinueSelection { usage: None });
+            responses.push(Response(200, text_response("SECOND", "limit-second")));
+        }
+        let server = spawn_scripted_responses_server(responses);
+        let config = write_config(root.path(), &server.base_url);
+        let source = format!(
+            "{}\n[runtime]\nmodel_request_limit_per_turn = 2\n",
+            fs::read_to_string(&config).unwrap()
+        );
+        fs::write(&config, &source).unwrap();
+        let next = root.path().join("limit-next.toml");
+        fs::write(
+            &next,
+            source.replace(
+                "model_request_limit_per_turn = 2",
+                &format!("model_request_limit_per_turn = {limit}"),
+            ),
+        )
+        .unwrap();
+        let commands = format!(
+            "FIRST\n/model reload {}\nContinue FIRST\n{}\n/exit\n",
+            next.display(),
+            if limit == 1 { "/resume" } else { "" }
+        );
+        let output = run_chat(
+            root.path(),
+            &config,
+            &commands,
+            &["--output-format", "jsonl"],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events = records(&output.stdout);
+        let reload = events
+            .iter()
+            .find(|event| event["type"] == "model_reload")
+            .unwrap();
+        assert_eq!(reload["status"], "applied");
+        assert_eq!(reload["model_request_limit_per_turn"], limit);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "turn" && event["state"] == "stopped")
+                .count(),
+            usize::from(limit == 1)
+        );
+        let requests = server.requests.try_iter().collect::<Vec<_>>();
+        assert_eq!(
+            requests.len(),
+            if limit == 0 { 4 } else { 2 },
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        server.join();
+    }
+}
+
+#[test]
+fn model_reload_uses_new_dedicated_vision_model_and_effort() {
+    let root = TemporaryDirectory::new("reload-vision");
+    initialize_project(root.path());
+    append_research_snapshot(&Project::discover(root.path()).unwrap(), "current");
+    fs::write(root.path().join("screen.png"), png_bytes(8, 8)).unwrap();
+    let vision = spawn_responses_server(vec![(
+        200,
+        vision_response("image observation", "reload-vision"),
+    )]);
+    let primary = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(200, text_response("seen", "reload-image-answer")),
+    ]);
+    let config = write_dual_config(root.path(), &primary.base_url, &vision.base_url);
+    let next = root.path().join("vision-next.toml");
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("fixture-vision-model", "next-vision-model")
+        .replace(
+            "[capability_mappings.vision-v1]",
+            "[capability_mappings.vision-v1]\nreasoning_effort = \"low\"",
+        );
+    fs::write(&next, text).unwrap();
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!(
+            "/model reload {}\n/image screen.png\nExplain the image.\n/exit\n",
+            next.display()
+        ),
+        &["--output-format", "jsonl"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = records(&output.stdout);
+    let reload = events
+        .iter()
+        .find(|event| event["type"] == "model_reload")
+        .unwrap();
+    assert_eq!(reload["status"], "applied");
+    assert_eq!(reload["vision_model"], "next-vision-model");
+    assert_eq!(reload["vision_reasoning_effort"], "low");
+    let request = vision.requests.try_recv().unwrap_or_else(|error| {
+        panic!(
+            "missing vision request: {error}; stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let wire = request_body(&request);
+    assert_eq!(wire["model"], "next-vision-model");
+    assert_eq!(wire["reasoning"]["effort"], "low");
+    f2a_request_body(&primary.requests, "reloaded image selector");
+    f2a_request_body(&primary.requests, "reloaded image primary");
+    vision.join();
+    primary.join();
+}
+
+#[test]
+fn model_reload_uses_new_provider_endpoint_and_credential() {
+    use super::task_context::ScriptedResponse::ContinueSelection;
+    let root = TemporaryDirectory::new("reload-provider-connection");
+    initialize_project(root.path());
+    let old = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(200, text_response("first", "old-provider")),
+    ]);
+    let next = spawn_scripted_responses_server(vec![
+        ContinueSelection { usage: None },
+        Response(200, text_response("second", "new-provider")),
+    ]);
+    let config = write_config(root.path(), &old.base_url);
+    let source = fs::read_to_string(&config).unwrap().replacen(
+        "context_window = 32768",
+        "context_window = 32768\nreasoning_effort = \"high\"",
+        1,
+    );
+    fs::write(&config, &source).unwrap();
+    let candidate = root.path().join("provider-next.toml");
+    fs::write(
+        &candidate,
+        source.replacen(&old.base_url, &next.base_url, 1).replacen(
+            "credential_ref = \"CYBER_AGENT_PRIMARY_API_KEY\"",
+            "api_key = \"candidate-loopback-key\"",
+            1,
+        ),
+    )
+    .unwrap();
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!(
+            "First task\n/model reload {}\nContinue first task\n/exit\n",
+            candidate.display()
+        ),
+        &["--output-format", "jsonl"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = records(&output.stdout);
+    let reload = events
+        .iter()
+        .find(|event| event["type"] == "model_reload")
+        .unwrap();
+    assert_eq!(reload["status"], "applied");
+    assert_eq!(reload["model"], "fixture-text-model");
+    assert_eq!(reload["reasoning_effort"], "high");
+    for _ in 0..2 {
+        let request = old.requests.recv_timeout(F2A_WAIT).unwrap();
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer loopback-primary-secret")
+        );
+        assert_eq!(request_body(&request)["reasoning"]["effort"], "high");
+    }
+    for _ in 0..2 {
+        let request = next.requests.recv_timeout(F2A_WAIT).unwrap();
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer candidate-loopback-key")
+        );
+        let wire = request_body(&request);
+        assert_eq!(wire["model"], "fixture-text-model");
+        assert_eq!(wire["reasoning"]["effort"], "high");
+    }
+    old.join();
+    next.join();
 }
 
 fn records(bytes: &[u8]) -> Vec<Value> {

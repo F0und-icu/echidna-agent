@@ -745,10 +745,17 @@ fn task_source_event(event: &EventEnvelope<serde_json::Value>) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_task_context_selection<Store: crate::ports::artifact::ArtifactStore>(
-    state: &SessionState,
-    selection: &crate::domain::session::TaskContextSelected,
+struct TaskCaptureReference<'a> {
+    source: &'a crate::domain::session::SessionSourceIdentity,
+    capture_event_id: &'a EventId,
+    capture_blob: &'a crate::domain::artifacts::BlobId,
+    input_ref: &'a EventId,
+    request_proof_version: u8,
+    source_refresh: bool,
+}
+
+fn verify_task_context_capture<Store: crate::ports::artifact::ArtifactStore>(
+    captured: TaskCaptureReference<'_>,
     events: &[EventEnvelope<serde_json::Value>],
     project_events: &[EventEnvelope<serde_json::Value>],
     research_references: &crate::domain::research::ResearchReferenceCatalog,
@@ -757,11 +764,9 @@ fn verify_task_context_selection<Store: crate::ports::artifact::ArtifactStore>(
     checkpoint: Option<(&SessionState, &str, &str)>,
 ) -> Result<
     (
-        crate::domain::context::ContextPlan,
-        bool,
+        crate::domain::session::SessionSourceIdentity,
         SessionState,
         crate::domain::session::TaskContextCapture,
-        Vec<crate::domain::task_context_research::ResearchTaskUnit>,
     ),
     SessionError,
 >
@@ -770,9 +775,9 @@ where
 {
     use crate::domain::session::{SessionEvent, SessionSourceIdentity, TaskContextCapture};
     let invalid = |message: String| SessionError::TaskContext { message };
-    let end = events.partition_point(|event| event.sequence <= selection.source.watermark());
+    let end = events.partition_point(|event| event.sequence <= captured.source.watermark());
     let project_end = project_events.partition_point(|event| {
-        event.sequence.get() <= selection.source.project_stream_watermark()
+        event.sequence.get() <= captured.source.project_stream_watermark()
     });
     let capture_event = events
         .get(
@@ -780,46 +785,43 @@ where
                 .ok_or_else(|| invalid("task source is empty".to_owned()))?,
         )
         .ok_or_else(|| invalid("task context capture is absent".to_owned()))?;
-    if capture_event.event_id != selection.capture_event_id
+    if &capture_event.event_id != captured.capture_event_id
         || !matches!(SessionEvent::decode(&capture_event.event_type, capture_event.payload.clone())?,
-            SessionEvent::TaskContextCaptured { blob_id } if blob_id == selection.capture_blob)
+            SessionEvent::TaskContextCaptured { blob_id } if &blob_id == captured.capture_blob)
     {
         return Err(invalid(
             "task context capture does not match its source prefix".to_owned(),
         ));
     }
     let bytes = blobs
-        .read_blob(&selection.capture_blob)
+        .read_blob(captured.capture_blob)
         .map_err(|error| invalid(format!("task context capture read failed: {error:?}")))?;
     let capture: TaskContextCapture = serde_json::from_slice(&bytes)
         .map_err(|error| invalid(format!("task context capture is invalid: {error}")))?;
-    let owned_source_state;
     let (source, source_state) =
         if let Some((source_state, session_hash, project_hash)) = checkpoint {
             let project_watermark = project_events[..project_end]
                 .last()
                 .map_or(0, |event| event.sequence.get());
-            if selection.source.project_id() != project_id
-                || source_state.stream_id() != Some(selection.source.stream_id())
-                || capture_event.sequence != selection.source.watermark()
-                || &capture_event.stream_id != selection.source.stream_id()
-                || session_hash != selection.source.stream_hash()
-                || project_watermark != selection.source.project_stream_watermark()
-                || project_hash != selection.source.project_stream_hash()
+            if captured.source.project_id() != project_id
+                || source_state.stream_id() != Some(captured.source.stream_id())
+                || capture_event.sequence != captured.source.watermark()
+                || &capture_event.stream_id != captured.source.stream_id()
+                || session_hash != captured.source.stream_hash()
+                || project_watermark != captured.source.project_stream_watermark()
+                || project_hash != captured.source.project_stream_hash()
             {
                 return Err(invalid("task context source prefix changed".to_owned()));
             }
-            (selection.source.clone(), source_state)
+            (captured.source.clone(), source_state.clone())
         } else {
             // Older accepted streams can reference a prior capture. Rebuild that
             // exact prefix rather than treating the latest checkpoint as its source.
-            let (source, state) = SessionSourceIdentity::from_events(
-                selection.source.project_id().clone(),
+            SessionSourceIdentity::from_events(
+                captured.source.project_id().clone(),
                 &events[..end],
                 &project_events[..project_end],
-            )?;
-            owned_source_state = state;
-            (source, &owned_source_state)
+            )?
         };
     if capture.compile.research_enabled
         != source_state
@@ -832,7 +834,7 @@ where
     }
     let (research_candidates, research_omitted) = source_state.task_research_candidates(
         source.project_id().as_str(),
-        &selection.input_ref,
+        captured.input_ref,
         source.project_stream_hash(),
         &capture.compile,
         &project_events[..project_end],
@@ -849,7 +851,7 @@ where
     }
     let mut expected_candidates = source_state.task_selection_candidates_with_capture(
         source.project_id().as_str(),
-        &selection.input_ref,
+        captured.input_ref,
         &capture.common,
         &capture.research_candidates,
         capture.research_omitted,
@@ -859,29 +861,30 @@ where
         capture.candidate_policy_version,
         &crate::app::context_read::history_navigation_excerpt,
     )?;
-    if selection.request_proof_version >= 5 {
+    if captured.request_proof_version >= 5 {
         source_state
-            .append_current_visual_candidates(&selection.input_ref, &mut expected_candidates)?;
+            .append_current_visual_candidates(captured.input_ref, &mut expected_candidates)?;
     }
-    if (selection.request_proof_version >= 4 && capture.schema_version != 2)
-        || (selection.request_proof_version < 4 && capture.schema_version != 1)
+    if (captured.request_proof_version >= 4 && capture.schema_version != 2)
+        || (captured.request_proof_version < 4 && capture.schema_version != 1)
         || capture.candidate_policy_version
-            != if selection.request_proof_version >= 10 {
+            != if captured.request_proof_version >= 10 {
                 6
-            } else if selection.request_proof_version >= 9 {
+            } else if captured.request_proof_version >= 9 {
                 5
-            } else if selection.request_proof_version >= 7 {
+            } else if captured.request_proof_version >= 7 {
                 4
-            } else if selection.request_proof_version >= 6 {
+            } else if captured.request_proof_version >= 6 {
                 3
-            } else if selection.request_proof_version >= 5 {
+            } else if captured.request_proof_version >= 5 {
                 2
             } else {
                 1
             }
-        || capture.source_refresh != selection.refresh_of.is_some()
+        || capture.source_refresh != captured.source_refresh
         || (capture.source_refresh && capture.expansion.is_some())
-        || source != selection.source
+        || &source != captured.source
+        || source.project_id() != project_id
         || expected_candidates != capture.candidates
     {
         return Err(invalid(
@@ -940,6 +943,94 @@ where
             "legacy task capture contains a new Project Snapshot source".to_owned(),
         ));
     }
+    Ok((source, source_state, capture))
+}
+
+fn verify_task_selector_request<Store: crate::ports::artifact::ArtifactStore>(
+    state: &SessionState,
+    sample: &crate::domain::session::TaskSelectionSample,
+    source: &crate::domain::session::SessionSourceIdentity,
+    capture: &crate::domain::session::TaskContextCapture,
+    blobs: &Store,
+) -> Result<(), SessionError>
+where
+    Store::Error: std::fmt::Debug,
+{
+    let invalid = |message: String| SessionError::TaskContext { message };
+    let audit = state
+        .request_audits()
+        .iter()
+        .find(|audit| audit.audit_event_id() == &sample.audit_event_id)
+        .ok_or_else(|| invalid("selection audit is absent".to_owned()))?;
+    let planner =
+        crate::domain::context::ContextPlanner::current().with_budget_policy(capture.common.policy);
+    let plan = crate::app::agent_loop::compile_selection(
+        &planner,
+        &capture
+            .compile
+            .selection_capabilities(&capture.common.capabilities),
+        source,
+        &capture.candidates,
+        capture.compile.selection_prompt_version,
+        capture.expansion.as_ref(),
+    )
+    .map_err(|error| invalid(format!("selection source compilation failed: {error}")))?;
+    let actual = audit
+        .reconstruct_full_logical(|id| blobs.read_blob(id))
+        .map_err(|error| invalid(format!("selection audit read failed: {error:?}")))?
+        .ok_or_else(|| invalid("selection audit has no full logical input".to_owned()))?;
+    if actual.input() != &plan.model_input() || actual.delivery_map() != plan.delivery_map() {
+        return Err(invalid(
+            "selection audit differs from independently compiled source".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_task_context_selection<Store: crate::ports::artifact::ArtifactStore>(
+    state: &SessionState,
+    selection: &crate::domain::session::TaskContextSelected,
+    events: &[EventEnvelope<serde_json::Value>],
+    project_events: &[EventEnvelope<serde_json::Value>],
+    research_references: &crate::domain::research::ResearchReferenceCatalog,
+    blobs: &Store,
+    project_id: &crate::domain::project::ProjectId,
+    checkpoint: Option<(&SessionState, &str, &str)>,
+) -> Result<
+    (
+        crate::domain::context::ContextPlan,
+        bool,
+        SessionState,
+        crate::domain::session::TaskContextCapture,
+        Vec<crate::domain::task_context_research::ResearchTaskUnit>,
+    ),
+    SessionError,
+>
+where
+    Store::Error: std::fmt::Debug,
+{
+    let invalid = |message: String| SessionError::TaskContext { message };
+    let (source, owned_source_state, capture) = verify_task_context_capture(
+        TaskCaptureReference {
+            source: &selection.source,
+            capture_event_id: &selection.capture_event_id,
+            capture_blob: &selection.capture_blob,
+            input_ref: &selection.input_ref,
+            request_proof_version: selection.request_proof_version,
+            source_refresh: selection.refresh_of.is_some() || selection.fallback.is_some(),
+        },
+        events,
+        project_events,
+        research_references,
+        blobs,
+        project_id,
+        checkpoint,
+    )?;
+    let source_state = &owned_source_state;
+    let end = events.partition_point(|event| event.sequence <= source.watermark());
+    let project_end = project_events
+        .partition_point(|event| event.sequence.get() <= source.project_stream_watermark());
     let mut selected_research = capture
         .candidates
         .context
@@ -981,6 +1072,82 @@ where
         &capture.compile.live_processes,
         selection.decision.clone(),
     )?;
+    if let Some(fallback) = &selection.fallback {
+        let rejected = source_state
+            .task_selection_sample(&fallback.rejected_sample_event_id)
+            .ok_or_else(|| invalid("fallback rejection sample is absent".to_owned()))?;
+        if rejected.input_ref != selection.input_ref {
+            return Err(invalid(
+                "fallback rejection belongs to a different input".to_owned(),
+            ));
+        }
+        let (rejected_source, _, rejected_capture) = verify_task_context_capture(
+            TaskCaptureReference {
+                source: &rejected.source,
+                capture_event_id: &rejected.capture_event_id,
+                capture_blob: &rejected.capture_blob,
+                input_ref: &rejected.input_ref,
+                request_proof_version: selection.request_proof_version,
+                source_refresh: false,
+            },
+            events,
+            project_events,
+            research_references,
+            blobs,
+            project_id,
+            None,
+        )?;
+        verify_task_selector_request(
+            source_state,
+            rejected,
+            &rejected_source,
+            &rejected_capture,
+            blobs,
+        )?;
+        match (&rejected.decision, &rejected.rejection) {
+            (Some(decision), rejection) => {
+                let reason = rejected_capture
+                    .candidates
+                    .validate_decision(decision)
+                    .err()
+                    .ok_or_else(|| invalid("fallback sample contains a valid decision".to_owned()))?
+                    .to_string();
+                if let Some(rejection) = rejection {
+                    let parsed: crate::domain::task_context::TaskSelectionDecision =
+                        serde_json::from_str(&rejection.output).map_err(|error| {
+                            invalid(format!("fallback decision output is invalid: {error}"))
+                        })?;
+                    if &parsed != decision || rejection.reason != reason {
+                        return Err(invalid(
+                            "fallback rejection differs from its decision output".to_owned(),
+                        ));
+                    }
+                }
+            }
+            (None, Some(rejection)) => {
+                let error = serde_json::from_str::<
+                    crate::domain::task_context::TaskSelectionDecision,
+                >(&rejection.output)
+                .err()
+                .ok_or_else(|| invalid("fallback rejected output is valid".to_owned()))?;
+                if rejection.reason != format!("invalid selection JSON ({:?})", error.classify()) {
+                    return Err(invalid("fallback JSON rejection reason differs".to_owned()));
+                }
+            }
+            (None, None) => return Err(invalid("fallback rejection has no output".to_owned())),
+        }
+        let (prior, decision) =
+            source_state.deterministic_task_fallback(&selection.input_ref, &capture.candidates)?;
+        if prior != fallback.prior_selection_event_id || decision != selection.decision {
+            return Err(invalid(
+                "fallback differs from independently derived prior conversation".to_owned(),
+            ));
+        }
+        if prior.is_none() {
+            expected.selected_summary = source_state.fallback_legacy_summary();
+        }
+        expected.fallback = Some(fallback.clone());
+    }
     if let Some(refresh_of) = &selection.refresh_of {
         let (id, decision) = source_state.deterministic_task_refresh(
             &selection.input_ref,
@@ -1014,33 +1181,7 @@ where
         let sample = state
             .task_selection_sample(sample_id)
             .ok_or_else(|| invalid("selection sample is absent".to_owned()))?;
-        let audit = state
-            .request_audits()
-            .iter()
-            .find(|audit| audit.audit_event_id() == &sample.audit_event_id)
-            .ok_or_else(|| invalid("selection audit is absent".to_owned()))?;
-        let planner = crate::domain::context::ContextPlanner::current()
-            .with_budget_policy(capture.common.policy);
-        let plan = crate::app::agent_loop::compile_selection(
-            &planner,
-            &capture
-                .compile
-                .selection_capabilities(&capture.common.capabilities),
-            &source,
-            &capture.candidates,
-            capture.compile.selection_prompt_version,
-            capture.expansion.as_ref(),
-        )
-        .map_err(|error| invalid(format!("selection source compilation failed: {error}")))?;
-        let actual = audit
-            .reconstruct_full_logical(|id| blobs.read_blob(id))
-            .map_err(|error| invalid(format!("selection audit read failed: {error:?}")))?
-            .ok_or_else(|| invalid("selection audit has no full logical input".to_owned()))?;
-        if actual.input() != &plan.model_input() || actual.delivery_map() != plan.delivery_map() {
-            return Err(invalid(
-                "selection audit differs from independently compiled source".to_owned(),
-            ));
-        }
+        verify_task_selector_request(state, sample, &source, &capture, blobs)?;
     }
     let requires_full = source_state.primary_provider_session()
         != Some(&selection.provider_session)
@@ -1056,7 +1197,7 @@ where
     Ok((
         plan,
         requires_full,
-        source_state.clone(),
+        owned_source_state,
         capture,
         research_units,
     ))

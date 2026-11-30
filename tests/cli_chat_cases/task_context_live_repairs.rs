@@ -518,6 +518,10 @@ fn repeated_known_constraint_scopes_are_idempotent_and_conflicts_fail() {
         "same_task_duplicate",
         "new_task_current",
     ] {
+        let valid = matches!(
+            mode,
+            "valid" | "duplicate" | "same_task" | "same_task_duplicate"
+        );
         let root = TemporaryDirectory::new("task-live-scope");
         initialize_project(root.path());
         let agent = definition(root.path(), None);
@@ -534,7 +538,7 @@ fn repeated_known_constraint_scopes_are_idempotent_and_conflicts_fail() {
                 (response_with_usage(&first.to_string(), "select-1"), false)
             }
             1 => (text_response("First done.", "main-1"), false),
-            2 => {
+            2..=4 if step == 2 || !valid => {
                 let candidates = selector_candidates(wire);
                 let constraints = candidates["context"]
                     .as_array()
@@ -586,13 +590,11 @@ fn repeated_known_constraint_scopes_are_idempotent_and_conflicts_fail() {
                 selected["scope_classifications"] = json!(classifications);
                 (
                     response_with_usage(&selected.to_string(), "select-2"),
-                    !matches!(
-                        mode,
-                        "valid" | "duplicate" | "same_task" | "same_task_duplicate"
-                    ),
+                    false,
                 )
             }
-            3 => (text_response("Second done.", "main-2"), true),
+            3 if valid => (text_response("Second done.", "main-2"), true),
+            5 if !valid => (text_response("Second done.", "main-2"), true),
             _ => unreachable!(),
         });
         let config = write_context_window_config(root.path(), &server.base_url, 272_000);
@@ -602,12 +604,8 @@ fn repeated_known_constraint_scopes_are_idempotent_and_conflicts_fail() {
             "ALPHA BETA GAMMA synthetic task.\nAnother synthetic task.\n/exit\n",
             &["--agent", agent.to_str().unwrap()],
         );
-        assert_eq!(
+        assert!(
             output.status.success(),
-            matches!(
-                mode,
-                "valid" | "duplicate" | "same_task" | "same_task_duplicate"
-            ),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -618,38 +616,57 @@ fn repeated_known_constraint_scopes_are_idempotent_and_conflicts_fail() {
             .iter()
             .filter(|e| e["event_type"] == "session.task_selection_usage_recorded")
             .collect::<Vec<_>>();
-        assert_eq!(usage.len(), 2);
-        assert_eq!(
-            usage[1]["payload"]["usage"],
-            json!({"input_tokens":120,"output_tokens":30,"cached_input_tokens":10,"reasoning_output_tokens":20})
-        );
+        assert_eq!(usage.len(), if valid { 2 } else { 4 });
+        for entry in &usage[1..] {
+            assert_eq!(
+                entry["payload"]["usage"],
+                json!({"input_tokens":120,"output_tokens":30,"cached_input_tokens":10,"reasoning_output_tokens":20})
+            );
+        }
         assert_eq!(
             events
                 .iter()
                 .filter(|e| e["event_type"] == "session.task_selection_sample_recorded")
                 .count(),
-            if matches!(
-                mode,
-                "valid" | "duplicate" | "same_task" | "same_task_duplicate"
-            ) {
-                2
-            } else {
-                1
-            }
+            if valid { 2 } else { 4 }
         );
-        let state = reduced_session(&Project::discover(root.path()).unwrap(), &id);
-        assert_eq!(state.execution_receipt_count(), 0);
-        if matches!(
-            mode,
-            "valid" | "duplicate" | "same_task" | "same_task_duplicate"
-        ) {
-            let resumed = run_chat(root.path(), &config, "/exit\n", &["--resume", "latest"]);
+        if !valid {
+            let sample = events
+                .iter()
+                .rev()
+                .find(|e| e["event_type"] == "session.task_selection_sample_recorded")
+                .unwrap();
             assert!(
-                resumed.status.success(),
-                "{}",
-                String::from_utf8_lossy(&resumed.stderr)
+                sample["payload"]["rejection"]["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("context scope classification"))
+            );
+            let selection = events
+                .iter()
+                .rev()
+                .find(|e| e["event_type"] == "session.task_context_selected")
+                .unwrap();
+            assert!(selection["payload"]["fallback"].is_object());
+            assert!(
+                selection["payload"]["constraint_revisions"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                selection["payload"]["decision"]["scope_classifications"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
             );
         }
+        let state = reduced_session(&Project::discover(root.path()).unwrap(), &id);
+        assert_eq!(state.execution_receipt_count(), 0);
+        let resumed = run_chat(root.path(), &config, "/exit\n", &["--resume", "latest"]);
+        assert!(
+            resumed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&resumed.stderr)
+        );
     }
 }
 
@@ -658,7 +675,11 @@ fn malformed_completed_selector_preserves_usage_without_acceptance_or_execution(
     let root = TemporaryDirectory::new("task-live-invalid-usage");
     initialize_project(root.path());
     let agent = definition(root.path(), None);
-    let server = paged_server(|_, _| (response_with_usage("{bad", "invalid"), true));
+    let server = paged_server(|step, _| match step {
+        0..=2 => (response_with_usage("{bad", "invalid"), false),
+        3 => (text_response("MALFORMED-FALLBACK", "fallback-main"), true),
+        _ => panic!("selector exceeded correction limit"),
+    });
     let config = write_context_window_config(root.path(), &server.base_url, 272_000);
     let output = run_chat(
         root.path(),
@@ -666,22 +687,37 @@ fn malformed_completed_selector_preserves_usage_without_acceptance_or_execution(
         "Synthetic input.\n/exit\n",
         &["--agent", agent.to_str().unwrap()],
     );
-    assert!(!output.status.success());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     server.join();
     let events = session_events(root.path(), &session_id(root.path()));
     let usage = events
         .iter()
         .filter(|e| e["event_type"] == "session.task_selection_usage_recorded")
         .collect::<Vec<_>>();
-    assert_eq!(usage.len(), 1);
+    assert_eq!(usage.len(), 3);
     assert!(events.iter().any(
         |e| e["event_id"] == usage[0]["payload"]["request_audit_event_id"]
             && e["payload"]["provider_session"] == usage[0]["payload"]["provider_session"]
     ));
-    assert!(
-        !events
+    assert_eq!(
+        events
             .iter()
-            .any(|e| e["event_type"] == "session.task_selection_sample_recorded")
+            .filter(
+                |e| e["event_type"] == "session.task_selection_sample_recorded"
+                    && e["payload"]["rejection"]["output"] == "{bad"
+            )
+            .count(),
+        3
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event_type"] == "session.task_context_selected"
+                && e["payload"]["fallback"].is_object())
     );
     assert!(
         !events
@@ -705,12 +741,14 @@ fn malformed_completed_selector_preserves_usage_without_acceptance_or_execution(
             .iter()
             .filter(|event| event["event_type"] == "session.task_selection_usage_recorded")
             .count(),
-        1
+        3
     );
-    assert!(
-        !resumed_events
+    assert_eq!(
+        resumed_events
             .iter()
-            .any(|event| event["event_type"] == "session.task_selection_sample_recorded")
+            .filter(|event| event["event_type"] == "session.task_selection_sample_recorded")
+            .count(),
+        3
     );
 
     use echidna::domain::events::EventEnvelope;

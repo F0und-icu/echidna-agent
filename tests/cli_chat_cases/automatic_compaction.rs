@@ -1154,6 +1154,60 @@ fn completed_reasoning_delivery_alone_can_trigger_opted_in_compaction() {
 }
 
 #[test]
+fn reload_enables_automatic_compaction_with_scoped_efforts() {
+    let root = TemporaryDirectory::new("reload-auto-compaction");
+    initialize_project(root.path());
+    let definition = definition(root.path(), false, None);
+    let first = format!(
+        "data: {}\n\n{}",
+        json!({"type":"response.output_item.done", "item":{"type":"reasoning", "content":[{"type":"reasoning_text", "text":"retained-reasoning ".repeat(18_000)}]}}),
+        text_response("SHORT-FINAL", "reload-large-reasoning")
+    );
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::InitialSelection,
+        ScriptedResponse::Response(200, first),
+        ScriptedResponse::Response(
+            200,
+            compaction_summary_response("The task finished.", "reload-handoff"),
+        ),
+    ]);
+    let config = config(root.path(), &server.base_url, Some(false));
+    fs::write(
+        &config,
+        fs::read_to_string(&config).unwrap().replace(
+            "context_window = 32768",
+            "context_window = 1048576\nreasoning_effort = \"high\"",
+        ),
+    )
+    .unwrap();
+    pressure_policy(&config, 1000, 500);
+    let next = root.path().join("reload-config.toml");
+    fs::write(&next, fs::read_to_string(&config).unwrap().replace("auto_compact = false", "auto_compact = true\ncompaction_reasoning_effort = \"low\"\ntask_selection_reasoning_effort = \"medium\"")).unwrap();
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!("/model reload {}\nfirst task\n/exit\n", next.display()),
+        &["--agent", definition.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Model reload applied"));
+    let selector = f2a_request_body(&server.requests, "reloaded selector");
+    let primary = f2a_request_body(&server.requests, "reloaded primary");
+    let handoff = f2a_request_body(&server.requests, "reloaded compaction");
+    assert_eq!(selector["reasoning"]["effort"], "medium");
+    assert_eq!(primary["reasoning"]["effort"], "high");
+    assert_eq!(handoff["reasoning"]["effort"], "low");
+    assert_handoff_request(&handoff);
+    assert_eq!(compactions(root.path()).len(), 1);
+    assert!(server.requests.try_recv().is_err());
+    server.join();
+}
+
+#[test]
 #[cfg(debug_assertions)]
 fn settled_batch_pressure_uses_core_written_by_short_command() {
     // The 204k-token usable input has a 20.4k trigger; 156k Core
