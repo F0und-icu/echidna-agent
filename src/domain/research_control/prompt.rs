@@ -27,6 +27,8 @@ pub struct PromptComposition {
     legacy_replay_instructions: Option<String>,
     #[serde(skip)]
     evolution_session: Option<(String, String)>,
+    #[serde(skip)]
+    host_context: Option<(crate::domain::events::EventId, String)>,
 }
 
 impl Default for PromptComposition {
@@ -46,6 +48,7 @@ impl PromptComposition {
             binding: None,
             legacy_replay_instructions: None,
             evolution_session: None,
+            host_context: None,
         }
     }
 
@@ -117,6 +120,14 @@ impl PromptComposition {
         self
     }
 
+    pub(crate) fn with_host_context(
+        mut self,
+        host: Option<(&crate::domain::events::EventId, &str)>,
+    ) -> Self {
+        self.host_context = host.map(|(event, text)| (event.clone(), text.to_owned()));
+        self
+    }
+
     pub const fn with_research_phase(mut self, phase: ResearchPhase) -> Self {
         self.phase = phase;
         self
@@ -185,7 +196,9 @@ impl PromptComposition {
             )?]);
         }
         if let Some(binding) = &self.binding {
-            return self.bound_fragments(binding);
+            let mut fragments = self.bound_fragments(binding)?;
+            self.add_host_context(&mut fragments)?;
+            return Ok(fragments);
         }
         let mut fragments = vec![instruction_fragment(
             &format!(
@@ -233,7 +246,41 @@ impl PromptComposition {
             ContextFragmentPriority::High,
             self.phase.prompt(),
         )?);
+        self.add_host_context(&mut fragments)?;
         Ok(fragments)
+    }
+
+    fn add_host_context(
+        &self,
+        fragments: &mut Vec<ContextFragment>,
+    ) -> Result<(), ResearchControlError> {
+        use crate::domain::context::{
+            AuthorityLevel, ContextOrigin, ContextProvenance, ContextReferences, ContextSlot,
+            FreshnessIdentity, RetentionClass, SemanticClass,
+        };
+        if let Some((event, text)) = &self.host_context {
+            let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+            let provenance = ContextProvenance::new(
+                ContextSlot::BaseInstructions,
+                ContextOrigin::SessionProjection,
+                SemanticClass::Instruction,
+                AuthorityLevel::OperatorAssertion,
+                RetentionClass::Stable,
+                FreshnessIdentity::new(&hash)?.with_producer_version("host-context:1"),
+                ContextReferences::new(Vec::new(), Vec::new(), Vec::new(), vec![event.clone()])?,
+            )?;
+            fragments.push(
+                ContextFragment::new(
+                    ContextFragmentId::new(format!("prompt:host:1:{hash}"))?,
+                    ContextFragmentSource::BasePrompt,
+                    ContextFragmentPriority::Required,
+                    FragmentCachePolicy::DoNotCache,
+                    ContextFragmentContent::Instructions { text: text.clone() },
+                )?
+                .with_provenance(provenance)?,
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn applicable_improvement(

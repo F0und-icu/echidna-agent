@@ -142,7 +142,8 @@ pub(super) fn prompt_for_state(
                     session_id
                 )
             ),
-        );
+        )
+        .with_host_context(state.host_context());
     if binding.definition().research().is_some() {
         if let Some(selection) = state.domain_profile_selection() {
             prompt = prompt.with_domain_profile(selection.profile());

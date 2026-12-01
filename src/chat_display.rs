@@ -19,6 +19,29 @@ pub(crate) enum Event<'a> {
         session_id: &'a str,
         disposition: &'a str,
     },
+    ResumeHistoryStart {
+        session_id: &'a str,
+    },
+    ResumeHistoryItem {
+        session_id: &'a str,
+        index: usize,
+        item: &'a crate::domain::model::ContentItem,
+    },
+    ResumeHistoryEnd {
+        session_id: &'a str,
+        count: usize,
+    },
+    SessionRelease {
+        session_id: &'a str,
+        status: &'a str,
+        message: &'a str,
+    },
+    HostContext {
+        session_id: &'a str,
+        status: &'a str,
+        message: &'a str,
+        revision: Option<&'a str>,
+    },
     ModelReload {
         session_id: &'a str,
         status: &'a str,

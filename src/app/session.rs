@@ -46,6 +46,7 @@ pub struct SessionProjection {
     compaction_source: Option<crate::domain::session::TaskCompactionValidationFacts>,
     current_source: Option<crate::domain::session::SessionSourceIdentity>,
     resume_source: Option<(crate::domain::session::SessionSourceIdentity, SessionState)>,
+    resume_events: Option<Vec<EventEnvelope<serde_json::Value>>>,
     source_hash: crate::domain::canonical_json::CanonicalArrayHasher,
     task_source_events: Vec<std::sync::Arc<EventEnvelope<serde_json::Value>>>,
 }
@@ -408,6 +409,7 @@ impl SessionProjection {
             } else {
                 None
             },
+            resume_events: None,
             source_hash: prefix_hash,
             task_source_events: events
                 .iter()
@@ -466,8 +468,10 @@ impl SessionProjection {
         let mut state = self.state.clone();
         let mut source_hash = self.source_hash.clone();
         let mut source_events = Vec::new();
+        let mut resume_suffix = self.resume_events.as_ref().map(|_| Vec::new());
         for event in events {
             let retained = task_source_event(&event).then(|| std::sync::Arc::new(event.clone()));
+            let resume_event = resume_suffix.as_ref().map(|_| event.clone());
             let mut next_hash = source_hash.clone();
             next_hash
                 .push(&event)
@@ -477,11 +481,17 @@ impl SessionProjection {
             {
                 source_hash = next_hash;
                 source_events.extend(retained);
+                if let (Some(suffix), Some(event)) = (&mut resume_suffix, resume_event) {
+                    suffix.push(event);
+                }
             }
         }
         self.state = state;
         self.source_hash = source_hash;
         self.task_source_events.extend(source_events);
+        if let (Some(events), Some(suffix)) = (&mut self.resume_events, resume_suffix) {
+            events.extend(suffix);
+        }
         self.current_source = None;
         Ok(())
     }
@@ -619,6 +629,7 @@ impl SessionProjection {
             compaction_source: None,
             current_source: None,
             resume_source: None,
+            resume_events: None,
             source_hash,
             task_source_events: events
                 .into_iter()
@@ -655,6 +666,18 @@ impl SessionProjection {
         &mut self,
     ) -> Option<(crate::domain::session::SessionSourceIdentity, SessionState)> {
         self.resume_source.take()
+    }
+
+    pub(crate) fn retain_resume_events(&mut self, events: Vec<EventEnvelope<serde_json::Value>>) {
+        self.resume_events = Some(events);
+    }
+
+    pub(crate) fn take_resume_events(&mut self) -> Option<Vec<EventEnvelope<serde_json::Value>>> {
+        self.resume_events.take()
+    }
+
+    pub(crate) fn event_hash(&self) -> String {
+        self.source_hash.finish()
     }
 
     pub(crate) fn compaction_source_for(
@@ -711,11 +734,15 @@ impl SessionProjection {
             AppendAfterDurableError::Session(source_encoding_error(&event, error))
         })?;
         let retained = task_source_event(&event).then(|| std::sync::Arc::new(event.clone()));
+        let resume_event = self.resume_events.as_ref().map(|_| event.clone());
         let outcome = append_after_durable(&self.reducer, &mut self.state, sink, event)?;
         if outcome != ApplyOutcome::DuplicateIgnored {
             self.current_source = None;
             self.source_hash = source_hash;
             self.task_source_events.extend(retained);
+            if let (Some(events), Some(event)) = (&mut self.resume_events, resume_event) {
+                events.push(event);
+            }
         }
         Ok(outcome)
     }

@@ -19,18 +19,20 @@ impl CachedSessionProjection {
         let (store, events) = writer.open_session_projection(session_id.clone(), None)?;
         let project_events =
             crate::adapters::project_event_store::read_existing_research_events(project)?;
+        let mut projection = SessionProjection::replay_for_resume(
+            project.project_id().clone(),
+            &events,
+            &project_events,
+            || {
+                crate::adapters::research_projection::load_reference_catalog(project).map_err(
+                    |message| crate::domain::session::SessionError::TaskContext { message },
+                )
+            },
+            &crate::adapters::artifact_store::LocalArtifactStore::for_project(project),
+        )?;
+        projection.retain_resume_events(events);
         Ok(Self {
-            projection: SessionProjection::replay_for_resume(
-                project.project_id().clone(),
-                &events,
-                &project_events,
-                || {
-                    crate::adapters::research_projection::load_reference_catalog(project).map_err(
-                        |message| crate::domain::session::SessionError::TaskContext { message },
-                    )
-                },
-                &crate::adapters::artifact_store::LocalArtifactStore::for_project(project),
-            )?,
+            projection,
             cursor: store.projection_cursor(),
         })
     }
@@ -100,6 +102,7 @@ impl DurableChatSession {
         let mut projection = match previous.take() {
             Some(mut cached) => {
                 if cached.projection.suffix_requires_project_replay(&events)? {
+                    let retain_resume_events = cached.projection.take_resume_events().is_some();
                     let all_events =
                         crate::adapters::project_event_store::read_existing_session_events(
                             &self.project,
@@ -109,7 +112,7 @@ impl DurableChatSession {
                         crate::adapters::project_event_store::read_existing_research_events(
                             &self.project,
                         )?;
-                    SessionProjection::replay_for_resume(
+                    let mut projection = SessionProjection::replay_for_resume(
                         self.project.project_id().clone(),
                         &all_events,
                         &project_events,
@@ -122,7 +125,11 @@ impl DurableChatSession {
                             })
                         },
                         &self.artifacts,
-                    )?
+                    )?;
+                    if retain_resume_events {
+                        projection.retain_resume_events(all_events);
+                    }
+                    projection
                 } else {
                     cached
                         .projection

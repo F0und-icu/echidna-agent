@@ -331,7 +331,7 @@ fn build_export<'state>(
             vision: "derived model observations; not Finding evidence",
             narrative: "lossy non-authoritative continuation text",
         },
-        transcript: state.history().items(),
+        transcript: export_transcript(state),
         execution_receipts: state
             .execution_receipts()
             .iter()
@@ -345,6 +345,10 @@ fn build_export<'state>(
         vision_failures: state.vision_failures(),
         latest_compaction: state.latest_compaction(),
     }
+}
+
+pub(crate) fn export_transcript(state: &SessionState) -> &[ContentItem] {
+    state.history().items()
 }
 
 fn render_markdown(export: &SessionExport<'_>) -> Result<String, CliError> {

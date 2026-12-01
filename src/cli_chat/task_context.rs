@@ -86,14 +86,19 @@ impl TaskContextRuntime<'_> {
     ) -> Result<(), ChatError> {
         let restored = self.session.with_projection(|projection, _, _| {
             let validated_source = projection.take_resume_source();
+            let retained_events = projection.take_resume_events();
+            let current_hash = projection.event_hash();
             let state = projection.state();
             let Some((selection_event, selection)) = state.latest_task_context_selection() else {
                 return Ok(None);
             };
-            let events = crate::adapters::project_event_store::read_existing_session_events(
-                &self.session.project,
-                &self.session.session_id,
-            )?;
+            let events = match retained_events {
+                Some(events) => events,
+                None => crate::adapters::project_event_store::read_existing_session_events(
+                    &self.session.project,
+                    &self.session.session_id,
+                )?,
+            };
             let project_events =
                 crate::adapters::project_event_store::read_existing_research_events(
                     &self.session.project,
@@ -169,10 +174,6 @@ impl TaskContextRuntime<'_> {
                 fragment.source()
                     == crate::domain::context::ContextFragmentSource::ProjectMemoryCore
             });
-            let current_hash = crate::domain::canonical_json::canonical_array_hash(&events)
-                .map_err(|error| ChatError::CompactionSummarySource {
-                    message: error.to_string(),
-                })?;
             Ok(Some((
                 TaskResumeMaterial {
                     selection: selection.clone(),

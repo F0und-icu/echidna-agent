@@ -277,7 +277,7 @@ fn repeated_active_constraints_keep_exact_scope_range_and_single_revision() {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(capture["compile"]["selection_prompt_version"], 3);
+        assert_eq!(capture["compile"]["selection_prompt_version"], 4);
         if valid {
             let revisions = selections[1]["constraint_revisions"].as_array().unwrap();
             assert_eq!(revisions.len(), usize::from(mode == "partial"));
@@ -952,7 +952,16 @@ fn partial_excerpt_retains_complete_protected_constraint_and_resumes() {
                     .unwrap();
                 let end = match mode {
                     "full" => 200,
-                    "invalid_range" => source["excerpt"].as_str().unwrap().len() + 1,
+                    "invalid_range" => {
+                        let excerpt = match source["excerpt"].as_str() {
+                            Some(excerpt) => excerpt,
+                            None => {
+                                assert_eq!(source["excerpt_from_task_ref"], task["ref"]);
+                                task["goal"].as_str().unwrap()
+                            }
+                        };
+                        excerpt.len() + 1
+                    }
                     _ => 94,
                 };
                 let source_ref = if mode == "unknown_source" {

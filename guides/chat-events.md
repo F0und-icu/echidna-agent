@@ -8,9 +8,27 @@ echidna --config provider.toml chat --output-format jsonl
 
 Every line is one flushed JSON object with `v: 1` and a `type`. Newlines inside strings are JSON escapes. Consumers can ignore unfamiliar event types and fields within v1. Supply ordinary Chat lines and commands on stdin. JSONL uses sequential line input even on a TTY. After `input.mode=task` the child can accept the next line. During processing, a line waits for the next input read. Send SIGINT to request interruption of the running turn. On `input.mode=paste`, finish a multiline input with `/end` on its own line. Process exit ends the stream. Keep stderr separate for command-line errors and process diagnostics, and check the exit code.
 
+Before sending `/session release`, inspect the JSON object in the `message.text`
+response to `/agent`. Only `session_release: true` advertises support; an absent
+or different value means unsupported. Older versions can treat an unknown command
+as a model input, so do not probe by sending the command itself.
+
+The same `/agent` response advertises `host_context: true` when `/host context`
+is supported. At a task input boundary send `/host context {"text":"..."}`
+with a non-empty JSON string. Wait for an applied `host_context` record and the
+following task input before submitting the user text. A changed context requires
+a completed Turn; an identical context is an acknowledged no-op. A stopped
+state rejects the command. Pending images remain queued. Older binaries must
+not be probed with the unknown command. A changed context writes a
+`session.host_context_applied` Event; older binaries cannot resume a Session
+containing it and need a compatible newer binary.
+
 | Type | Fields and meaning |
 | --- | --- |
 | `session` | `session_id`, `disposition` (`started` or `resumed`). A session switch emits a new record. |
+| `resume_history_start`, `resume_history_item`, `resume_history_end` | On successful JSONL startup with `--resume`, after `session` and before the first task input, one complete ordered batch reuses the Session export transcript. Each record has `session_id`; item records carry zero-based `index` and an export-shaped `item`; end has `count`. The batch may be empty. Check identity, contiguous indices and end count before using it. A missing end is an incomplete batch, not an empty transcript. Older binaries emit no batch. A same-process `/resume` does not emit a batch or replace live presentation. |
+| `session_release` | `session_id`, `status` (`released` or `rejected`) and `message`. Send `/session release` at `input.mode=task`. A rejection retains the process; wait for the next task input. A release acknowledges the boundary; wait for the process to exit successfully before treating resources as released. Running or stopping Jobs/PTYs, queued images, and incomplete or recovery-required Turns reject release. |
+| `host_context` | `session_id`, `status` (`applied` or `rejected`), `message` and `revision` (BLAKE3 of the applied UTF-8 text or null on rejection). Applied includes unchanged text. The Session event records changes, while user History and model admission remain unchanged by this control. |
 | `model_reload` | `session_id`, `status` (`applied` or `rejected`), `message`, active primary `model` and nullable `reasoning_effort`, `vision_mode`, nullable dedicated `vision_model` and `vision_reasoning_effort`, `model_request_limit_per_turn` (0 means unlimited), `auto_compact`, nullable configured `compaction_reasoning_effort` and `task_selection_reasoning_effort`, plus sorted `mcp_servers` and `mcp_tools` arrays of active IDs and local tool names. Both outcomes report the active values. Wait for the following `input.mode=task` before sending another command. |
 | `input` | `mode` is `task`, `processing` or `paste`. |
 | `assistant_delta` | Append `text` to the assistant's draft. Preserve embedded whitespace. |

@@ -14,6 +14,149 @@ use crate::ports::artifact::ArtifactStore;
 use crate::support::TemporaryDirectory;
 
 #[test]
+fn selector_long_history_presentation_measurement() {
+    use crate::domain::model::ContentItem;
+    use crate::domain::session::{SessionSourceIdentity, TaskContextCapture};
+    use crate::domain::task_context::{SourceRange, TaskCandidate};
+    use std::time::Instant;
+
+    let blobs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/task_context_proof_v5_compaction/blobs");
+    let capture_id = "204549b14032d96cc3fb284269ec599760e484197b2d97208c3326c07fe13f99";
+    let capture: TaskContextCapture =
+        serde_json::from_slice(&fs::read(blobs.join(capture_id)).unwrap()).unwrap();
+    let events = fs::read_to_string(
+        blobs.join("ef7d3b1e1b6b3eeb97f41ee991bc0e108da243ebcf0aada8e89fb0d811f2bde4"),
+    )
+    .unwrap();
+    let event = events
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| {
+            event["event_type"] == "session.task_context_selected"
+                && event["payload"]["capture_blob"] == capture_id
+        })
+        .unwrap();
+    let source: SessionSourceIdentity =
+        serde_json::from_value(event["payload"]["source"].clone()).unwrap();
+    let mut candidates = capture.candidates.clone();
+    let template = candidates
+        .context
+        .iter()
+        .find(|item| item.source_event_ref.is_some())
+        .unwrap()
+        .clone();
+    candidates.tasks.clear();
+    candidates.context.clear();
+    for i in 0..512 {
+        let reference = format!("synthetic-history-{i:04}");
+        let body = format!(
+            "任务 {i:04}: {}",
+            "specific source text with explicit conditions ".repeat(16)
+        );
+        let mut item = template.clone();
+        item.reference = reference.clone();
+        item.source_event_ref = Some(reference.clone());
+        item.task_ref = Some(format!("synthetic-task-{i:04}"));
+        item.excerpt = body.clone();
+        item.truncated = false;
+        item.constraint_range = None;
+        item.core_range = None;
+        candidates.context.push(item);
+        candidates.tasks.push(TaskCandidate {
+            reference: format!("synthetic-task-{i:04}"),
+            goal: body,
+            source_ref: reference,
+        });
+    }
+    // These controls cannot use an alias even though their bodies match a card.
+    candidates.context[0].constraint_range = Some(SourceRange {
+        source_event_id: crate::domain::events::EventId::new("synthetic-history-0000"),
+        start_byte: 0,
+        end_byte: 1,
+        content_hash: "synthetic".into(),
+    });
+    candidates.context[1].source_event_ref = Some("distinct-source".into());
+    candidates.context[2].excerpt.push('!');
+    let planner =
+        crate::domain::context::ContextPlanner::current().with_budget_policy(capture.common.policy);
+    let render = |version, candidates: &crate::domain::task_context::SelectionCandidates| {
+        let start = Instant::now();
+        let mut result = None;
+        for _ in 0..10 {
+            let plan = crate::app::agent_loop::compile_selection(
+                &planner,
+                &capture.common.capabilities,
+                &source,
+                candidates,
+                Some(version),
+                None,
+            )
+            .unwrap();
+            let [ContentItem::Text { text, .. }] = plan.input_items() else {
+                panic!("selector input")
+            };
+            result = Some((plan.base_instructions().to_owned(), text.clone()));
+        }
+        let (prompt, text) = result.unwrap();
+        let bytes = prompt.len() + text.len();
+        eprintln!(
+            "synthetic selector generation={version} cards={} context={} input_bytes={bytes} 10_compile_ms={}",
+            candidates.tasks.len(),
+            candidates.context.len(),
+            start.elapsed().as_millis()
+        );
+        (bytes, text)
+    };
+    let (baseline_bytes, _) = render(3, &candidates);
+    let (compact_bytes, compact_text) = render(4, &candidates);
+    assert!(baseline_bytes > 700_000 && compact_bytes < baseline_bytes * 3 / 4);
+    let mut compact: Value = serde_json::from_str(
+        compact_text
+            .strip_prefix(crate::domain::task_context::SELECTION_INPUT_MARKER)
+            .unwrap(),
+    )
+    .unwrap();
+    let goals = candidates
+        .tasks
+        .iter()
+        .map(|task| (task.reference.as_str(), task.goal.as_str()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for (index, entry) in compact["context"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        if let Some(task_ref) = entry.get("excerpt_from_task_ref").and_then(Value::as_str) {
+            assert!(index >= 3);
+            let excerpt = goals[task_ref].to_owned();
+            entry
+                .as_object_mut()
+                .unwrap()
+                .remove("excerpt_from_task_ref");
+            entry["excerpt"] = excerpt.into();
+        } else {
+            assert!(index < 3);
+        }
+        if entry.get("source_event_ref").is_none() {
+            entry["source_event_ref"] = entry["ref"].clone();
+        }
+    }
+    assert_eq!(compact, serde_json::to_value(&candidates).unwrap());
+
+    // A sparse-card case shows the limit of this exact-duplicate optimization.
+    let mut sparse = candidates.clone();
+    sparse.tasks.truncate(32);
+    for item in &mut sparse.context[32..] {
+        item.task_ref = None;
+    }
+    let (sparse_baseline, _) = render(3, &sparse);
+    let (sparse_compact, _) = render(4, &sparse);
+    assert!(sparse_compact < sparse_baseline);
+}
+
+#[test]
 fn compact_selector_preserves_candidate_material_and_old_request_bytes() {
     use crate::domain::model::ContentItem;
     use crate::domain::session::{SessionSourceIdentity, TaskContextCapture};

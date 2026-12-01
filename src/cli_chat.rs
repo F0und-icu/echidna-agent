@@ -207,6 +207,23 @@ pub(crate) async fn run(
                     SessionDisposition::Resumed => "resumed",
                 },
             })?;
+            if explicit_resume && chat_input.is_none() {
+                let items = crate::cli_session::export_transcript(&session_state);
+                display.send(DisplayEvent::ResumeHistoryStart {
+                    session_id: session_id.as_str(),
+                })?;
+                for (index, item) in items.iter().enumerate() {
+                    display.send(DisplayEvent::ResumeHistoryItem {
+                        session_id: session_id.as_str(),
+                        index,
+                        item,
+                    })?;
+                }
+                display.send(DisplayEvent::ResumeHistoryEnd {
+                    session_id: session_id.as_str(),
+                    count: items.len(),
+                })?;
+            }
         } else {
             theme.welcome();
             if research_enabled {
@@ -338,6 +355,126 @@ pub(crate) async fn run(
                     session_id.as_str()
                 );
                 return recovery::exit_status(recovery_state);
+            }
+            if line == "/session release" {
+                let rejection = if recovery_state != recovery::RecoveryState::Ready {
+                    Some("Session release requires resolving the stopped state first.")
+                } else if !completed_turn_boundary {
+                    Some("Session release requires a completed Turn; the last Turn was cancelled.")
+                } else if !pending_images.is_empty() {
+                    Some(
+                        "Session release requires no queued images; submit them or use /image cancel.",
+                    )
+                } else if tools.has_active_processes() {
+                    Some("Session release requires all running or stopping Jobs/PTYs to finish.")
+                } else {
+                    None
+                };
+                let (status, message) = match rejection {
+                    Some(message) => ("rejected", message),
+                    None => (
+                        "released",
+                        "Session release accepted; durable Session remains available for resume.",
+                    ),
+                };
+                if let Some(display) = &display {
+                    display.send(DisplayEvent::SessionRelease {
+                        session_id: session_id.as_str(),
+                        status,
+                        message,
+                    })?;
+                } else {
+                    console_println!("{message}");
+                }
+                if rejection.is_none() {
+                    return Ok(());
+                }
+                continue;
+            }
+            if line == "/host context" || line.starts_with("/host context ") {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct HostContextInput {
+                    text: String,
+                }
+                let input = line
+                    .strip_prefix("/host context ")
+                    .and_then(|value| serde_json::from_str::<HostContextInput>(value).ok())
+                    .filter(|value| !value.text.trim().is_empty());
+                let (status, message, revision) =
+                    if recovery_state != recovery::RecoveryState::Ready {
+                        (
+                            "rejected",
+                            "Host context requires resolving the stopped state first.",
+                            None,
+                        )
+                    } else if let Some(input) = input {
+                        let revision = blake3::hash(input.text.as_bytes()).to_hex().to_string();
+                        let result = session.with_projection(|projection, store, stream_id| {
+                            if projection
+                                .state()
+                                .host_context()
+                                .is_some_and(|(_, text)| text == input.text)
+                            {
+                                return Ok(Ok(None));
+                            }
+                            if !completed_turn_boundary {
+                                return Ok(Err("Host context changes require a completed Turn."));
+                            }
+                            let sequence = store.next_sequence()?;
+                            let event = SessionEvent::HostContextApplied { text: input.text }
+                                .into_envelope(
+                                    event_id(
+                                        session.project.project_id(),
+                                        &session_id,
+                                        sequence.get(),
+                                        "host-context",
+                                    ),
+                                    stream_id,
+                                    sequence,
+                                    occurred_at(),
+                                )?;
+                            projection
+                                .append(store, event)
+                                .map_err(ChatError::from_session_append)?;
+                            Ok(Ok(Some(projection.state().clone())))
+                        })?;
+                        match result {
+                            Ok(state) => {
+                                if let Some(state) = state {
+                                    agent.queue_prompt_composition(definition::prompt_for_state(
+                                        &session.project,
+                                        &session.binding,
+                                        &state,
+                                        session_id.as_str(),
+                                    )?);
+                                }
+                                (
+                                    "applied",
+                                    "Host context is applied for future Turns.",
+                                    Some(revision),
+                                )
+                            }
+                            Err(message) => ("rejected", message, None),
+                        }
+                    } else {
+                        (
+                            "rejected",
+                            "Host context requires a JSON object with non-empty text.",
+                            None,
+                        )
+                    };
+                if let Some(display) = &display {
+                    display.send(DisplayEvent::HostContext {
+                        session_id: session_id.as_str(),
+                        status,
+                        message,
+                        revision: revision.as_deref(),
+                    })?;
+                } else {
+                    console_println!("{message}");
+                }
+                continue;
             }
             if line == "/model reload" || line.starts_with("/model reload ") {
                 let path = line
@@ -570,6 +707,8 @@ pub(crate) async fn run(
                         "memory": session.binding.definition().context().memory(),
                         "research_enabled": research_enabled,
                         "session_id": session_id.as_str(),
+                        "session_release": true,
+                        "host_context": true,
                     })
                 );
                 continue;

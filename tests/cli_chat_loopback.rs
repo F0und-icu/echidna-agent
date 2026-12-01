@@ -46,6 +46,8 @@ mod f4_output;
 mod f5_output;
 #[path = "cli_chat_cases/f6a_geometry.rs"]
 mod f6a_geometry;
+#[path = "cli_chat_cases/host_context.rs"]
+mod host_context;
 #[path = "cli_chat_cases/jsonl_display.rs"]
 mod jsonl_display;
 #[path = "cli_chat_cases/mcp_http.rs"]
@@ -58,6 +60,8 @@ mod output_budget;
 mod provider_config;
 #[path = "cli_chat_cases/provider_usage.rs"]
 mod provider_usage;
+#[path = "cli_chat_cases/resume_stream.rs"]
+mod resume_stream;
 #[path = "cli_chat_cases/reused_results.rs"]
 mod reused_results;
 mod support;

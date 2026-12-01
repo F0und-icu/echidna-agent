@@ -92,19 +92,23 @@ pub(crate) fn compile_selection(
             historical_instructions()
         ),
         Some(3) => include_str!("task_selection_v3.txt").trim_end().to_owned(),
+        Some(4) => format!(
+            "{}\n\nIf a context candidate has excerpt_from_task_ref instead of excerpt, its exact excerpt is the goal of the task with that ref. Use the same UTF-8 byte offsets in that goal for source_ranges and constraint_updates.",
+            include_str!("task_selection_v3.txt").trim_end()
+        ),
         Some(version) => {
             return Err(AgentLoopError::TaskSelectionRejected {
                 reason: format!("unsupported selector prompt version {version}"),
             });
         }
     };
-    let text = if matches!(prompt_version, Some(2 | 3)) {
+    let text = if matches!(prompt_version, Some(2..=4)) {
         let mut candidate_payload = serde_json::to_value(candidates).map_err(|error| {
             AgentLoopError::TaskSelectionRejected {
                 reason: error.to_string(),
             }
         })?;
-        if prompt_version == Some(3) {
+        if matches!(prompt_version, Some(3 | 4)) {
             // Only omit exact aliases in the wire view. A null source remains
             // distinct from a History event; stored candidates keep both fields.
             for entry in candidate_payload["context"]
@@ -116,6 +120,34 @@ pub(crate) fn compile_selection(
                         .as_object_mut()
                         .expect("typed context candidate")
                         .remove("source_event_ref");
+                }
+            }
+        }
+        if prompt_version == Some(4) {
+            let mut task_excerpts = BTreeMap::new();
+            for task in &candidates.tasks {
+                task_excerpts
+                    .entry((task.source_ref.as_str(), task.goal.as_str()))
+                    .or_insert(task.reference.as_str());
+            }
+            for (candidate, entry) in candidates.context.iter().zip(
+                candidate_payload["context"]
+                    .as_array_mut()
+                    .expect("typed context list"),
+            ) {
+                if candidate.constraint_range.is_some()
+                    || candidate.core_range.is_some()
+                    || candidate.source_event_ref.as_deref() != Some(candidate.reference.as_str())
+                {
+                    continue;
+                }
+                if let Some(task_ref) =
+                    task_excerpts.get(&(candidate.reference.as_str(), candidate.excerpt.as_str()))
+                    && candidate.excerpt.len() > task_ref.len() + 32
+                {
+                    let entry = entry.as_object_mut().expect("typed context candidate");
+                    entry.remove("excerpt");
+                    entry.insert("excerpt_from_task_ref".to_owned(), (*task_ref).into());
                 }
             }
         }
@@ -269,8 +301,9 @@ pub(crate) fn compile_captured_task_context<'a>(
             session_id
         )
     );
-    let mut prompt =
-        PromptComposition::from_binding(binding)?.with_evolution_session(session_id, pending);
+    let mut prompt = PromptComposition::from_binding(binding)?
+        .with_evolution_session(session_id, pending)
+        .with_host_context(state.host_context());
     if prompt.research_enabled() {
         if let Some(domain) = state.domain_profile_selection() {
             prompt = prompt.with_domain_profile(domain.profile());
@@ -552,8 +585,9 @@ pub(crate) fn compile_following_task_context(
             session_id
         )
     );
-    let mut prompt =
-        PromptComposition::from_binding(binding)?.with_evolution_session(session_id, pending);
+    let mut prompt = PromptComposition::from_binding(binding)?
+        .with_evolution_session(session_id, pending)
+        .with_host_context(current.host_context());
     if prompt.research_enabled() {
         if let Some(domain) = current.domain_profile_selection() {
             prompt = prompt.with_domain_profile(domain.profile());
@@ -913,7 +947,7 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
                 .protected_input
                 .all_without_active(boundary.input_provenance, self.history.items())?;
             let compile = crate::domain::session::TaskCompileCapture {
-                selection_prompt_version: Some(3),
+                selection_prompt_version: Some(4),
                 selection_reasoning_effort: actual_selection_capabilities.as_ref().and_then(
                     |capabilities| {
                         capabilities

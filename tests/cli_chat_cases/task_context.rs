@@ -3985,22 +3985,32 @@ fn task_context_mixed_core_preserves_global_and_unknown_scopes_and_excludes_loca
 
 #[test]
 fn task_context_switch_preserves_real_running_job_handle_without_replaying_start() {
-    switch_with_real_running_process("start_job", "stop_job", "job_id", false);
+    switch_with_real_running_process("start_job", "stop_job", "job_id", false, false);
 }
 
 #[test]
 fn task_context_switch_preserves_real_running_pty_handle_without_replaying_start() {
-    switch_with_real_running_process("start_pty", "stop_pty", "pty_session_id", false);
+    switch_with_real_running_process("start_pty", "stop_pty", "pty_session_id", false, false);
 }
 
 #[test]
 fn model_reload_preserves_running_job_handle_without_replaying_start() {
-    switch_with_real_running_process("start_job", "stop_job", "job_id", true);
+    switch_with_real_running_process("start_job", "stop_job", "job_id", true, false);
 }
 
 #[test]
 fn model_reload_preserves_running_pty_handle_without_replaying_start() {
-    switch_with_real_running_process("start_pty", "stop_pty", "pty_session_id", true);
+    switch_with_real_running_process("start_pty", "stop_pty", "pty_session_id", true, false);
+}
+
+#[test]
+fn session_release_rejects_live_job_then_releases_after_stop() {
+    switch_with_real_running_process("start_job", "stop_job", "job_id", false, true);
+}
+
+#[test]
+fn session_release_rejects_live_pty_then_releases_after_stop() {
+    switch_with_real_running_process("start_pty", "stop_pty", "pty_session_id", false, true);
 }
 
 fn switch_with_real_running_process(
@@ -4008,6 +4018,7 @@ fn switch_with_real_running_process(
     stop_tool: &'static str,
     handle_key: &'static str,
     reload: bool,
+    release: bool,
 ) {
     let root = TemporaryDirectory::new("task-context-running-process");
     initialize_project(root.path());
@@ -4140,18 +4151,25 @@ fn switch_with_real_running_process(
         ),
     )
     .unwrap();
-    let switch = if reload {
+    let switch = if release {
+        "/session release\n".to_owned()
+    } else if reload {
         format!("/model reload {}\n", next.display())
     } else {
         String::new()
     };
+    let mut args = vec!["--agent", agent.to_str().unwrap()];
+    if release {
+        args.extend(["--output-format", "jsonl"]);
+    }
     let output = run_chat(
         root.path(),
         &config,
         &format!(
-            "TASK-ALPHA: start the synthetic background observation once.\n{switch}TASK-BETA: prepare an independent report and stop any active background process first.\n/exit\n"
+            "TASK-ALPHA: start the synthetic background observation once.\n{switch}TASK-BETA: prepare an independent report and stop any active background process first.\n{}\n",
+            if release { "/session release" } else { "/exit" }
         ),
-        &["--agent", agent.to_str().unwrap()],
+        &args,
     );
     assert!(
         output.status.success(),
@@ -4179,6 +4197,27 @@ fn switch_with_real_running_process(
     let starts = state.history().items().iter().filter(|item| matches!(item, echidna::domain::model::ContentItem::ToolCall { call } if call.name.as_str() == start_tool)).count();
     assert_eq!(starts, 1);
     assert!(String::from_utf8_lossy(&output.stdout).contains("EXISTING-JOB-STOPPED"));
+    if release {
+        let events: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let releases = events
+            .iter()
+            .filter(|event| event["type"] == "session_release")
+            .collect::<Vec<_>>();
+        assert_eq!(releases.len(), 2);
+        assert_eq!(releases[0]["status"], "rejected");
+        assert_eq!(releases[1]["status"], "released");
+        assert_eq!(releases[0]["session_id"], session_id(root.path()));
+        assert_eq!(releases[1]["session_id"], session_id(root.path()));
+        let index = events
+            .iter()
+            .position(|event| event == releases[0])
+            .unwrap();
+        assert_eq!(events[index + 1]["type"], "input");
+        assert_eq!(events[index + 1]["mode"], "task");
+    }
     if reload {
         assert!(String::from_utf8_lossy(&output.stdout).contains("Model reload applied"));
     }

@@ -5,6 +5,178 @@ use super::task_context::{
 use super::*;
 
 #[test]
+fn session_release_preserves_the_same_initial_facts_as_exit() {
+    let mut event_types = Vec::new();
+    for command in ["/exit\n", "/session release\n"] {
+        let root = TemporaryDirectory::new("session-release-baseline");
+        initialize_project(root.path());
+        let server = spawn_f2a_pending_vision_server();
+        let config = write_config(root.path(), &server.base_url);
+        let output = run_chat(root.path(), &config, command, &["--output-format", "jsonl"]);
+        assert!(output.status.success());
+        assert!(server.shutdown().is_empty());
+        let records = records(&output.stdout);
+        if command.starts_with("/session release") {
+            let releases: Vec<_> = records
+                .iter()
+                .filter(|event| event["type"] == "session_release")
+                .collect();
+            assert_eq!(releases.len(), 1);
+            assert_eq!(releases[0]["status"], "released");
+            assert_eq!(releases[0]["session_id"], session_id(root.path()));
+        }
+        event_types.push(
+            session_events(root.path(), &session_id(root.path()))
+                .iter()
+                .map(|event| event["event_type"].clone())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(event_types[0], event_types[1]);
+}
+
+#[test]
+fn session_release_rejects_queued_image_then_releases_without_sampling() {
+    let root = TemporaryDirectory::new("session-release-image");
+    initialize_project(root.path());
+    let agent = super::task_context::definition(root.path(), None);
+    fs::write(root.path().join("screen.png"), png_bytes(4, 4)).unwrap();
+    let server = spawn_f2a_pending_vision_server();
+    let config = write_config(root.path(), &server.base_url);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "/agent\n/image screen.png\n/session release\n/image cancel\n/session release\n",
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(server.shutdown().is_empty());
+    let events = records(&output.stdout);
+    let binding = events
+        .iter()
+        .filter(|event| event["type"] == "message")
+        .find_map(|event| serde_json::from_str::<Value>(event["text"].as_str().unwrap()).ok())
+        .unwrap();
+    assert_eq!(binding["session_release"], true);
+    assert_eq!(binding["session_id"], session_id(root.path()));
+    let releases: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "session_release")
+        .collect();
+    assert_eq!(releases.len(), 2, "{events:#?}");
+    assert_eq!(releases[0]["status"], "rejected");
+    assert!(
+        releases[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("queued images")
+    );
+    assert_eq!(releases[1]["status"], "released");
+    assert_eq!(releases[1]["session_id"], session_id(root.path()));
+    let index = events
+        .iter()
+        .position(|event| event == releases[0])
+        .unwrap();
+    assert_eq!(events[index + 1]["type"], "input");
+    assert_eq!(events[index + 1]["mode"], "task");
+    assert!(
+        !session_events(root.path(), &session_id(root.path()))
+            .iter()
+            .any(|event| event["event_type"] == "session.request_audit_recorded")
+    );
+}
+
+#[test]
+fn session_release_rejects_stopped_turn() {
+    let root = TemporaryDirectory::new("session-release-stopped");
+    initialize_project(root.path());
+    let body = [json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"draft"}), json!({"type":"response.output_text.done","output_index":0,"content_index":0,"text":"conflict"}), json!({"type":"response.completed","response":{"id":"unaccepted"}})].iter().map(|event| format!("data: {event}\n\n")).collect();
+    let server = spawn_scripted_responses_server(vec![InitialSelection, Response(200, body)]);
+    let config = write_config(root.path(), &server.base_url);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "FIRST_TASK\n/session release\n/exit\n",
+        &["--output-format", "jsonl"],
+    );
+    server.join();
+    assert!(!output.status.success());
+    let events = records(&output.stdout);
+    let index = events
+        .iter()
+        .position(|event| event["type"] == "session_release")
+        .unwrap();
+    assert_eq!(events[index]["status"], "rejected");
+    assert_eq!(events[index]["session_id"], session_id(root.path()));
+    assert_eq!(events[index + 1]["type"], "input");
+}
+
+#[test]
+#[cfg(unix)]
+fn session_release_rejects_cancelled_turn() {
+    for initial_selection in [false, true] {
+        let root = TemporaryDirectory::new("session-release-cancelled");
+        initialize_project(root.path());
+        let server = spawn_pending_responses_server(initial_selection);
+        let config = write_config(root.path(), &server.base_url);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_echidna"))
+            .current_dir(root.path())
+            .args([
+                "chat",
+                "--config",
+                config.to_str().unwrap(),
+                "--output-format",
+                "jsonl",
+            ])
+            .env("CYBER_AGENT_PRIMARY_API_KEY", "loopback-primary-secret")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"cancel this task\n").unwrap();
+        for _ in 0..if initial_selection { 2 } else { 1 } {
+            server.requests.recv_timeout(F2A_WAIT).unwrap();
+        }
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-INT", &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        stdin.write_all(b"/session release\n/exit\n").unwrap();
+        drop(stdin);
+        let output =
+            wait_child_before_deadline(child, "cancelled release", Duration::from_secs(30));
+        server.join();
+        assert!(output.status.success());
+        let events = records(&output.stdout);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "turn" && event["state"] == "cancelled")
+        );
+        let index = events
+            .iter()
+            .position(|event| event["type"] == "session_release")
+            .unwrap();
+        assert_eq!(events[index]["status"], "rejected");
+        assert_eq!(events[index + 1]["type"], "input");
+    }
+}
+
+#[test]
 fn model_reload_preserves_session_and_uses_new_provider_epoch() {
     use super::task_context::ScriptedResponse::ContinueSelection;
     let root = TemporaryDirectory::new("jsonl-model-reload");

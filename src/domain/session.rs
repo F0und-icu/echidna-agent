@@ -46,6 +46,7 @@ const SESSION_STREAM_PREFIX: &str = "session:";
 const SESSION_STARTED_EVENT_TYPE: &str = "session.started";
 const SESSION_STARTED_WITH_AGENT_EVENT_TYPE: &str = "session.started_with_agent";
 const AGENT_DEFINITION_APPLIED_EVENT_TYPE: &str = "session.agent_definition_applied";
+const HOST_CONTEXT_APPLIED_EVENT_TYPE: &str = "session.host_context_applied";
 const SESSION_RESUMED_EVENT_TYPE: &str = "session.resumed";
 const SESSION_ENDED_EVENT_TYPE: &str = "session.ended";
 const RECEIPT_RECORDED_EVENT_TYPE: &str = "tool.execution_receipt_recorded";
@@ -71,6 +72,13 @@ pub(super) const CURRENT_SESSION_PAYLOAD_SCHEMA_VERSION: u16 = 1;
 struct ContextCapturedPayload {
     schema_version: u16,
     blob_id: crate::domain::artifacts::BlobId,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostContextPayload {
+    schema_version: u16,
+    text: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,6 +153,9 @@ pub enum SessionLifecycle {
 /// the Tool domain's `ExecutionReceipt` rather than defining a Session copy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionEvent {
+    HostContextApplied {
+        text: String,
+    },
     TaskContextCaptured {
         blob_id: crate::domain::artifacts::BlobId,
     },
@@ -301,6 +312,7 @@ impl SessionEvent {
 
     fn event_type(&self) -> EventType {
         match self {
+            Self::HostContextApplied { .. } => EventType::new(HOST_CONTEXT_APPLIED_EVENT_TYPE),
             Self::TaskContextCaptured { .. } => EventType::new("session.task_context_captured"),
             Self::TaskSelectionSampleRecorded { .. } => {
                 EventType::new("session.task_selection_sample_recorded")
@@ -375,6 +387,10 @@ impl SessionEvent {
 
     fn encode_payload(&self, event_type: &EventType) -> Result<Value, SessionError> {
         let payload = match self {
+            Self::HostContextApplied { text } => serde_json::to_value(HostContextPayload {
+                schema_version: CURRENT_SESSION_PAYLOAD_SCHEMA_VERSION,
+                text: text.clone(),
+            }),
             Self::TaskContextCaptured { blob_id } => serde_json::to_value(ContextCapturedPayload {
                 schema_version: 1,
                 blob_id: blob_id.clone(),
@@ -606,6 +622,17 @@ impl SessionEvent {
                 let activity: ImprovementActivity = decode_strict_payload(event_type, payload)?;
                 activity.validate_schema()?;
                 Ok(Self::ImprovementActivityRecorded { activity })
+            }
+            HOST_CONTEXT_APPLIED_EVENT_TYPE => {
+                let payload: HostContextPayload = decode_strict_payload(event_type, payload)?;
+                require_current_payload_schema(event_type, payload.schema_version)?;
+                if payload.text.trim().is_empty() {
+                    return Err(SessionError::MalformedPayload {
+                        event_type: event_type.clone(),
+                        message: "host context text must not be empty".to_owned(),
+                    });
+                }
+                Ok(Self::HostContextApplied { text: payload.text })
             }
             SESSION_STARTED_WITH_AGENT_EVENT_TYPE | AGENT_DEFINITION_APPLIED_EVENT_TYPE => {
                 let payload: AgentDefinitionPayload = decode_strict_payload(event_type, payload)?;
@@ -863,6 +890,7 @@ impl SessionEvent {
 /// The pure Session state reconstructed from one ordered Session stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionState {
+    host_context: Option<(EventId, String)>,
     task_context_captures: Vec<(EventId, EventSequence, crate::domain::artifacts::BlobId)>,
     task_selection_samples: Vec<(EventId, TaskSelectionSample)>,
     task_context_selections: Vec<(EventId, TaskContextSelected)>,
@@ -912,6 +940,7 @@ pub struct SessionState {
 impl Default for SessionState {
     fn default() -> Self {
         Self {
+            host_context: None,
             task_context_captures: Vec::new(),
             task_selection_samples: Vec::new(),
             task_context_selections: Vec::new(),
@@ -961,6 +990,11 @@ impl Default for SessionState {
 }
 
 impl SessionState {
+    pub(crate) fn host_context(&self) -> Option<(&EventId, &str)> {
+        self.host_context
+            .as_ref()
+            .map(|(id, text)| (id, text.as_str()))
+    }
     pub(crate) fn compaction_samples(&self) -> &[(EventId, EventSequence, CompactionModelSample)] {
         &self.compaction_samples
     }
@@ -1666,6 +1700,15 @@ fn apply_session_event(
         }
         SessionEvent::ImprovementActivityRecorded { activity } => {
             improvement::apply(state, activity, event_id)?
+        }
+        SessionEvent::HostContextApplied { text } => {
+            require_transition(
+                state.lifecycle,
+                HOST_CONTEXT_APPLIED_EVENT_TYPE,
+                SessionLifecycle::Active,
+            )?;
+            state.ensure_completed_history()?;
+            state.host_context = Some((event_id.clone(), text));
         }
         SessionEvent::StartedWithAgent {
             primary_provider_session,
