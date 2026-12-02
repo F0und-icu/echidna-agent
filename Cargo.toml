@@ -32,6 +32,9 @@ unicode-width = "=0.2.2"
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.189"
 
+[target.'cfg(windows)'.dependencies]
+crossterm = { version = "=0.29.0", default-features = false, features = ["windows"] }
+
 [dev-dependencies]
 vt100 = "=0.16.2"
 tokio = { version = "1.49.0", features = ["io-util", "macros", "net", "rt-multi-thread", "sync"] }
