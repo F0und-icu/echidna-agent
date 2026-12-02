@@ -7,6 +7,8 @@ mod support;
 
 #[path = "private_cases/api_model_catalog.rs"]
 mod api_model_catalog;
+#[path = "private_cases/canonical_hash_equivalence.rs"]
+mod canonical_hash_equivalence;
 #[path = "private_cases/core_memory_opaque_continuation.rs"]
 mod core_memory_opaque_continuation;
 #[path = "private_cases/failed_request_capture.rs"]
@@ -64,6 +66,8 @@ mod argument_correction_checkpoint;
 
 #[path = "private_cases/runtime_integrity.rs"]
 mod runtime_integrity;
+#[path = "private_cases/session_delete_references.rs"]
+mod session_delete_references;
 #[path = "private_cases/session_read_reuse.rs"]
 mod session_read_reuse;
 #[path = "private_cases/task_cli_subscription_delivery.rs"]

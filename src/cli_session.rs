@@ -1,5 +1,20 @@
 //! Read-only Session administration and the one explicit lifecycle close.
 
+#[cfg(unix)]
+mod delete;
+#[cfg(unix)]
+mod delete_fs;
+
+#[cfg(unix)]
+pub(crate) use delete::delete;
+
+#[cfg(not(unix))]
+pub(crate) fn delete(_requested: &str, _check: bool) -> Result<(), CliError> {
+    Err(session_error(
+        "Session deletion requires Unix directory-descriptor support".to_owned(),
+    ))
+}
+
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;

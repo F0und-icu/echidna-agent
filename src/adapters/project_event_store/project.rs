@@ -25,6 +25,10 @@ pub struct Project {
     root: PathBuf,
     project_id: ProjectId,
     control_directory_name: &'static str,
+    #[cfg(unix)]
+    root_identity: (u64, u64),
+    #[cfg(unix)]
+    control_identity: (u64, u64),
 }
 
 /// An advisory, process-scoped Chat runtime lease. It does not own Event
@@ -57,18 +61,24 @@ impl Project {
         let control_directory = root.join(CONTROL_DIRECTORY);
         let project_file = control_directory.join(PROJECT_FILE);
 
-        let project = Self {
-            project_id: project_id_for(&root),
-            root,
-            control_directory_name: CONTROL_DIRECTORY,
-        };
+        let project_id = project_id_for(&root);
         let encoded = toml::to_string_pretty(&ProjectToml {
-            project_id: project.project_id.clone(),
-            canonical_root: project.root.clone(),
+            project_id: project_id.clone(),
+            canonical_root: root.clone(),
         })
         .map_err(ProjectEventStoreError::ProjectTomlEncode)?;
-
         create_directory(&control_directory)?;
+        #[cfg(unix)]
+        let root_identity = path_identity(&root)?;
+        let project = Self {
+            project_id,
+            root,
+            control_directory_name: CONTROL_DIRECTORY,
+            #[cfg(unix)]
+            root_identity,
+            #[cfg(unix)]
+            control_identity: path_identity(&control_directory)?,
+        };
         create_directory(&control_directory.join(SESSIONS_DIRECTORY))?;
         create_directory(&control_directory.join(RECOVERY_DIRECTORY))?;
         create_empty_new(&control_directory.join(RESEARCH_FILE))?;
@@ -99,6 +109,11 @@ impl Project {
             };
             let control_directory = candidate.join(name);
             let project_file = control_directory.join(PROJECT_FILE);
+            #[cfg(unix)]
+            let identities = (
+                path_identity(&candidate)?,
+                path_identity(&control_directory)?,
+            );
             if !project_file.is_file() {
                 return Err(ProjectEventStoreError::IncompleteInitialization { control_directory });
             }
@@ -131,10 +146,27 @@ impl Project {
                 });
             }
 
+            #[cfg(unix)]
+            if identities
+                != (
+                    path_identity(&candidate)?,
+                    path_identity(&control_directory)?,
+                )
+            {
+                return Err(ProjectEventStoreError::Io {
+                    operation: "inspect stable Project identity",
+                    path: candidate,
+                    source: io::Error::other("Project directory changed during discovery"),
+                });
+            }
             return Ok(Self {
                 root: configured_root,
                 project_id: expected_project_id,
                 control_directory_name: name,
+                #[cfg(unix)]
+                root_identity: identities.0,
+                #[cfg(unix)]
+                control_identity: identities.1,
             });
         }
 
@@ -153,6 +185,132 @@ impl Project {
         &self.project_id
     }
 
+    #[cfg(unix)]
+    pub(crate) fn verify_pinned_directories(
+        &self,
+        root: &File,
+        control: &File,
+    ) -> Result<(), ProjectEventStoreError> {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |file: &File| -> io::Result<(u64, u64)> {
+            let metadata = file.metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        };
+        let actual = (identity(root), identity(control));
+        match actual {
+            (Ok(root), Ok(control))
+                if (root, control) == (self.root_identity, self.control_identity) =>
+            {
+                Ok(())
+            }
+            (Err(source), _) | (_, Err(source)) => Err(ProjectEventStoreError::Io {
+                operation: "inspect pinned Project identity",
+                path: self.root.clone(),
+                source,
+            }),
+            _ => Err(ProjectEventStoreError::Io {
+                operation: "inspect pinned Project identity",
+                path: self.root.clone(),
+                source: io::Error::other("Project directory changed during deletion setup"),
+            }),
+        }
+    }
+
+    /// Pins the canonical Project and control directories without following
+    /// replacement symlinks, then checks the identity captured at discovery.
+    #[cfg(unix)]
+    pub(crate) fn pin_deletion_control(&self) -> Result<(File, File), ProjectEventStoreError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let pinned = (|| -> io::Result<(File, File)> {
+            let mut directory = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open("/")?;
+            for component in self.root.components() {
+                match component {
+                    std::path::Component::RootDir => {}
+                    std::path::Component::Normal(value) => {
+                        directory = open_directory_at(&directory, value)?
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Project root is not canonical",
+                        ));
+                    }
+                }
+            }
+            let control = open_directory_at(
+                &directory,
+                std::ffi::OsStr::new(self.control_directory_name),
+            )?;
+            Ok((directory, control))
+        })()
+        .map_err(|source| ProjectEventStoreError::Io {
+            operation: "pin Project directories",
+            path: self.root.clone(),
+            source,
+        })?;
+        self.verify_pinned_directories(&pinned.0, &pinned.1)?;
+        Ok(pinned)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn open_sessions_in(&self, control: &File) -> Result<File, ProjectEventStoreError> {
+        open_directory_at(control, std::ffi::OsStr::new(SESSIONS_DIRECTORY)).map_err(|source| {
+            ProjectEventStoreError::Io {
+                operation: "open pinned Session directory",
+                path: self.control_directory().join(SESSIONS_DIRECTORY),
+                source,
+            }
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn read_research_in(
+        &self,
+        control: &File,
+    ) -> Result<Vec<crate::domain::events::EventEnvelope<serde_json::Value>>, ProjectEventStoreError>
+    {
+        let path = self.control_directory().join(RESEARCH_FILE);
+        let file =
+            open_regular_at(control, std::ffi::OsStr::new(RESEARCH_FILE)).map_err(|source| {
+                ProjectEventStoreError::Io {
+                    operation: "open pinned Project Event stream",
+                    path: path.clone(),
+                    source,
+                }
+            })?;
+        super::jsonl::read_events_file(file, &path, &ProjectEventStream::Research.stream_id())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn read_session_in(
+        &self,
+        sessions: &File,
+        session_id: &StreamId,
+    ) -> Result<Vec<crate::domain::events::EventEnvelope<serde_json::Value>>, ProjectEventStoreError>
+    {
+        let segment = session_path_segment(session_id)?;
+        let path = self.stream_path(&ProjectEventStream::Session(session_id.clone()))?;
+        let directory =
+            open_directory_at(sessions, std::ffi::OsStr::new(segment)).map_err(|source| {
+                ProjectEventStoreError::Io {
+                    operation: "open pinned Session directory",
+                    path: path.clone(),
+                    source,
+                }
+            })?;
+        let file = open_regular_at(&directory, std::ffi::OsStr::new("events.jsonl")).map_err(
+            |source| ProjectEventStoreError::Io {
+                operation: "open pinned Session Event stream",
+                path: path.clone(),
+                source,
+            },
+        )?;
+        super::jsonl::read_session_events_file(file, &path, session_id)
+    }
+
     /// Opens the one project-level OS advisory Event Writer lock.
     pub fn open_writer(&self) -> Result<ProjectWriter, ProjectEventStoreError> {
         let lock_path = self.control_directory().join(WRITER_LOCK_FILE);
@@ -167,6 +325,14 @@ impl Project {
                 path: lock_path.clone(),
                 source,
             })?;
+        self.lock_writer_file(lock_file, lock_path)
+    }
+
+    fn lock_writer_file(
+        &self,
+        lock_file: File,
+        lock_path: PathBuf,
+    ) -> Result<ProjectWriter, ProjectEventStoreError> {
         match lock_file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -209,6 +375,14 @@ impl Project {
                 path: lock_path.clone(),
                 source,
             })?;
+        self.lock_chat_runtime_file(lock_file, lock_path)
+    }
+
+    fn lock_chat_runtime_file(
+        &self,
+        lock_file: File,
+        lock_path: PathBuf,
+    ) -> Result<ProjectChatRuntimeLease, ProjectEventStoreError> {
         match lock_file.try_lock() {
             Ok(()) => Ok(ProjectChatRuntimeLease {
                 _lock_file: lock_file,
@@ -225,6 +399,38 @@ impl Project {
                 source,
             }),
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn open_writer_in(
+        &self,
+        control: &File,
+    ) -> Result<ProjectWriter, ProjectEventStoreError> {
+        let path = self.control_directory().join(WRITER_LOCK_FILE);
+        let file = open_lock_at(control, WRITER_LOCK_FILE).map_err(|source| {
+            ProjectEventStoreError::Io {
+                operation: "open project writer lock",
+                path: path.clone(),
+                source,
+            }
+        })?;
+        self.lock_writer_file(file, path)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn acquire_chat_runtime_lease_in(
+        &self,
+        control: &File,
+    ) -> Result<ProjectChatRuntimeLease, ProjectEventStoreError> {
+        let path = self.control_directory().join(CHAT_RUNTIME_LEASE_FILE);
+        let file = open_lock_at(control, CHAT_RUNTIME_LEASE_FILE).map_err(|source| {
+            ProjectEventStoreError::Io {
+                operation: "open Chat runtime lease",
+                path: path.clone(),
+                source,
+            }
+        })?;
+        self.lock_chat_runtime_file(file, path)
     }
 
     pub(crate) fn control_directory(&self) -> PathBuf {
@@ -367,6 +573,83 @@ impl Project {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn path_identity(path: &Path) -> Result<(u64, u64), ProjectEventStoreError> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path).map_err(|source| ProjectEventStoreError::Io {
+        operation: "inspect Project directory identity",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(unix)]
+fn open_regular_at(parent: &File, value: &std::ffi::OsStr) -> io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let value = std::ffi::CString::new(value.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in source name"))?;
+    // The source name is opened relative to the pinned directory without following symlinks.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            value.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "source is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_directory_at(parent: &File, value: &std::ffi::OsStr) -> io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let value = std::ffi::CString::new(value.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in Project path"))?;
+    // Every Project path component is opened relative to the retained parent.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            value.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn open_lock_at(control: &File, lock_name: &str) -> io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let name = std::ffi::CString::new(lock_name).expect("fixed lock name has no NUL");
+    // The fixed lock file belongs to the retained Project control directory.
+    let fd = unsafe {
+        libc::openat(
+            control.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 fn existing_control_directory(root: &Path) -> Result<Option<&'static str>, ProjectEventStoreError> {

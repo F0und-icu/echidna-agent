@@ -71,6 +71,7 @@ pub(crate) struct SessionReceiptCatalogCache {
     sessions: BTreeMap<crate::domain::events::StreamId, CachedSessionReceipts>,
     research: Option<CachedResearchProjection>,
     research_references_changed: bool,
+    generic_receipt_dependency: Option<(FileRevision, bool)>,
 }
 
 #[derive(Clone)]
@@ -217,9 +218,9 @@ pub(crate) struct ProjectReadContext {
     pub(crate) project_hash: String,
     pub(crate) cursor: crate::adapters::project_event_store::SessionStreamCursor,
     pub(crate) events: std::sync::Arc<Vec<EventEnvelope<serde_json::Value>>>,
-    pub(crate) references: ResearchReferenceCatalog,
+    references: Option<ResearchReferenceCatalog>,
     pub(crate) research_digest: String,
-    pub(crate) receipt_digest: String,
+    receipt_digest: Option<String>,
     research: std::sync::Arc<ResearchState>,
     memory: Result<std::sync::Arc<crate::domain::memory::MemoryState>, String>,
 }
@@ -233,6 +234,56 @@ pub(crate) enum ProjectProjectionError {
 }
 
 impl ProjectReadContext {
+    /// New non-Research Chat sampling needs a strictly validated Project
+    /// stream, but not a catalog of unrelated Session receipts. The typed
+    /// Research owner identifies whether that stream actually refers to one.
+    pub(crate) fn load_for_new_generic(
+        project: &Project,
+        cache: &mut SessionReceiptCatalogCache,
+        current: Option<(&StreamId, &SessionState)>,
+    ) -> Result<Self, String> {
+        let path = project
+            .research_stream_path_existing()
+            .map_err(|error| error.to_string())?;
+        let before = source_revision(&path)?;
+        let requires = match &cache.generic_receipt_dependency {
+            Some((revision, requires)) if revision == &before => *requires,
+            _ => {
+                let events =
+                    read_existing_research_events(project).map_err(|error| error.to_string())?;
+                let mut requires = false;
+                for event in events {
+                    if event.event_type.as_str() != "StreamRecovered" {
+                        let decoded = crate::domain::research::ResearchEvent::decode(
+                            event.event_type.as_str(),
+                            event.payload,
+                        )
+                        .map_err(|error| error.to_string())?;
+                        requires |= decoded.requires_execution_receipts();
+                    }
+                }
+                if source_revision(&path)? != before {
+                    return Err(
+                        "Project stream changed while inspecting its receipt dependencies"
+                            .to_owned(),
+                    );
+                }
+                cache.generic_receipt_dependency = Some((before.clone(), requires));
+                requires
+            }
+        };
+        if requires {
+            return Self::load(project, cache, current);
+        }
+        let result = Self::load_inner(project, cache, None, None);
+        if source_revision(&path)? != before {
+            return Err(
+                "Project stream changed while validating its receipt dependencies".to_owned(),
+            );
+        }
+        result.map_err(|error| error.to_string())
+    }
+
     pub(crate) fn load(
         project: &Project,
         cache: &mut SessionReceiptCatalogCache,
@@ -249,6 +300,17 @@ impl ProjectReadContext {
         references: ResearchReferenceCatalog,
         receipt_digest: String,
     ) -> Result<Self, ProjectProjectionError> {
+        Self::load_inner(project, cache, Some(references), Some(receipt_digest))
+    }
+
+    fn load_inner(
+        project: &Project,
+        cache: &mut SessionReceiptCatalogCache,
+        references: Option<ResearchReferenceCatalog>,
+        receipt_digest: Option<String>,
+    ) -> Result<Self, ProjectProjectionError> {
+        let empty = ResearchReferenceCatalog::default();
+        let validation_references = references.as_ref().unwrap_or(&empty);
         let path = project
             .research_stream_path_existing()
             .map_err(|error| ProjectProjectionError::Stream(error.to_string()))?;
@@ -308,7 +370,7 @@ impl ProjectReadContext {
                 .apply(
                     std::sync::Arc::make_mut(&mut state),
                     event.clone(),
-                    &references,
+                    validation_references,
                 )
                 .map_err(|error| ProjectProjectionError::State(error.to_string()))?;
             if !duplicate
@@ -340,7 +402,7 @@ impl ProjectReadContext {
         if !unchanged_receipts {
             state = std::sync::Arc::new(
                 ProjectStreamReducer
-                    .reduce(events.iter().cloned(), &references)
+                    .reduce(events.iter().cloned(), validation_references)
                     .map_err(|error| ProjectProjectionError::State(error.to_string()))?,
             );
         }
@@ -375,6 +437,18 @@ impl ProjectReadContext {
         &self.research
     }
 
+    pub(crate) fn references(&self) -> &ResearchReferenceCatalog {
+        self.references
+            .as_ref()
+            .expect("receipt consumer requires a complete catalog")
+    }
+
+    pub(crate) fn receipt_digest(&self) -> &str {
+        self.receipt_digest
+            .as_deref()
+            .expect("Research context requires a complete catalog")
+    }
+
     pub(crate) fn event_prefix(&self, watermark: u64) -> &[EventEnvelope<serde_json::Value>] {
         &self.events[..self
             .events
@@ -387,7 +461,7 @@ impl ProjectReadContext {
         watermark: Option<u64>,
     ) -> Result<CompactionValidationFacts, CompactionValidationFactsError> {
         let events = watermark.map_or(self.events.as_slice(), |value| self.event_prefix(value));
-        compaction_facts_from_events(project_id, events, self.references.clone())
+        compaction_facts_from_events(project_id, events, self.references().clone())
     }
 
     pub(crate) fn historical_compaction_facts(

@@ -45,6 +45,32 @@ sandbox or execution confirmation layer.
 
 ## Quick start
 
+### Install the Harness and Web workbench
+
+The [source installer](scripts/install-workbench.sh) downloads both repositories,
+builds them and installs `echidna` plus `echidna-web` on macOS/Linux. It requires
+Git, Rust/rustup, Node.js 22.16+, npm and a C toolchain (macOS Command
+Line Tools or Linux build tools). Downloading the public sources requires no
+GitHub login.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/F0und-icu/echidna-agent/main/scripts/install-workbench.sh -o install-echidna.sh &&
+bash install-echidna.sh
+"$HOME/.local/bin/echidna-web" --demo
+```
+
+Open [the local workbench](http://127.0.0.1:8765). `--demo` explicitly selects an
+offline example. For your own project, run
+`echidna-web --project /path/to/project --config /path/to/provider.toml`.
+The default installation is `~/.local/share/echidna-workbench` (respecting
+`XDG_DATA_HOME`), with commands in `~/.local/bin`. Rerun the installer to update
+both components; previous versions, project data and running services remain.
+Use `--harness-ref` / `--web-ref` to select source revisions and `--prefix` /
+`--bin-dir` to choose directories. This builds from source, so the first install
+takes compilation time; it does not install system prerequisites automatically.
+
+### Build only the CLI
+
 The current setup primarily targets macOS. Install Git and Rust/rustup;
 the [toolchain](rust-toolchain.toml) pins Rust 1.93.1. Use the same terminal throughout.
 

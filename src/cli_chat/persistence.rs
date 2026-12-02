@@ -43,6 +43,26 @@ impl CachedSessionProjection {
 }
 
 impl DurableChatSession {
+    pub(super) fn project_read_for_sampling(
+        &self,
+        state: &crate::domain::session::SessionState,
+    ) -> Result<crate::adapters::research_projection::ProjectReadContext, ChatError> {
+        if !self.new_generic_sampling || self.binding.definition().research().is_some() {
+            return self.project_read(state);
+        }
+        let mut receipts = self
+            .receipt_cache
+            .lock()
+            .map_err(|_| std::io::Error::other("Receipt projection lock poisoned"))?;
+        let current = state.stream_id().map(|_| (&self.session_id, state));
+        crate::adapters::research_projection::ProjectReadContext::load_for_new_generic(
+            &self.project,
+            &mut receipts,
+            current,
+        )
+        .map_err(ChatError::ResearchProjection)
+    }
+
     pub(super) fn project_read(
         &self,
         state: &crate::domain::session::SessionState,
@@ -66,7 +86,7 @@ impl DurableChatSession {
         tools: &crate::adapters::tools::ToolRegistry,
     ) -> Result<crate::app::agent_loop::CurrentContextState, ChatError> {
         self.with_projection(|projection, _, _| {
-            let read = self.project_read(projection.state())?;
+            let read = self.project_read_for_sampling(projection.state())?;
             cache
                 .refresh_from_read_context(
                     &self.project,

@@ -31,6 +31,168 @@ pub(super) fn definition(root: &std::path::Path, context_read: Option<&str>) -> 
 }
 
 #[test]
+fn new_generic_chat_samples_two_tasks_without_reading_unrelated_peer() {
+    let root = TemporaryDirectory::new("generic-start-unrelated-peer");
+    initialize_project(root.path());
+    let peer = root.path().join(".echidna/sessions/unrelated/events.jsonl");
+    fs::create_dir_all(peer.parent().unwrap()).unwrap();
+    fs::write(&peer, b"invalid peer JSON\n").unwrap();
+    let agent = definition(root.path(), None);
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::InitialSelection,
+        ScriptedResponse::Response(200, text_response("FIRST-DONE", "generic-first")),
+        ScriptedResponse::NewSelection,
+        ScriptedResponse::Response(200, text_response("SECOND-DONE", "generic-second")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "First synthetic task.\nSecond synthetic task.\n/exit\n",
+        &["--agent", agent.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for _ in 0..4 {
+        f2a_request_body(&server.requests, "generic task");
+    }
+    assert!(server.requests.try_recv().is_err());
+    server.join();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("FIRST-DONE") && stdout.contains("SECOND-DONE"));
+    assert_eq!(fs::read(peer).unwrap(), b"invalid peer JSON\n");
+}
+
+#[test]
+fn resumed_new_generic_chat_revalidates_peer_before_next_task() {
+    use echidna::domain::context::{ProviderSessionId, ProviderSessionRef, ProviderSessionRole};
+
+    let root = TemporaryDirectory::new("generic-resume-peer-validation");
+    initialize_project(root.path());
+    let project = Project::discover(root.path()).unwrap();
+    let peer = StreamId::new("unrelated");
+    let mut writer = project.open_writer().unwrap();
+    let mut store = writer.open_session(peer.clone(), None).unwrap();
+    let started = SessionEvent::Started {
+        primary_provider_session: ProviderSessionRef {
+            id: ProviderSessionId::new("peer-provider"),
+            role: ProviderSessionRole::Primary,
+            generation: 1,
+        },
+    }
+    .into_envelope(
+        EventId::new("peer-start"),
+        ProjectEventStream::Session(peer).stream_id(),
+        store.next_sequence().unwrap(),
+        OccurredAt::new("2026-10-26T00:00:00Z"),
+    )
+    .unwrap();
+    EventSink::append_event(&mut store, &started).unwrap();
+    drop(store);
+    drop(writer);
+    let peer_path = root.path().join(".echidna/sessions/unrelated/events.jsonl");
+    let agent = definition(root.path(), None);
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::InitialSelection,
+        ScriptedResponse::Response(
+            400,
+            "{\"error\":{\"message\":\"fixture rejection\"}}".to_owned(),
+        ),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .args([
+            "chat",
+            "--config",
+            config.to_str().unwrap(),
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+        ])
+        .env("CYBER_AGENT_PRIMARY_API_KEY", "loopback-primary-secret")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut read_prompt = || {
+        let mut records = Vec::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(
+                output.read_line(&mut line).unwrap(),
+                0,
+                "unexpected EOF: {records:?}"
+            );
+            let event: Value = serde_json::from_str(&line).unwrap();
+            let prompt = event["type"] == "input" && event["mode"] == "task";
+            records.push(event);
+            if prompt {
+                return records;
+            }
+        }
+    };
+    read_prompt();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"First synthetic task.\n")
+        .unwrap();
+    let stopped = read_prompt();
+    assert!(
+        stopped
+            .iter()
+            .any(|event| event["type"] == "turn" && event["state"] == "stopped"),
+        "{stopped:?}"
+    );
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"/resume\n")
+        .unwrap();
+    let resumed = read_prompt();
+    assert!(
+        resumed.iter().any(|event| event["type"] == "message"
+            && event["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("ProviderSession rebuilt"))),
+        "{resumed:?}"
+    );
+    fs::write(&peer_path, b"invalid peer JSON\n").unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"Second synthetic task.\n")
+        .unwrap();
+    drop(child.stdin.take());
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        !result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("unrelated"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for _ in 0..2 {
+        f2a_request_body(&server.requests, "generic resume");
+    }
+    assert!(server.requests.try_recv().is_err());
+    server.join();
+}
+
+#[test]
 fn task_context_first_input_and_tool_loop_preserve_exact_input_and_execute_once() {
     for explicit_exposure in [None, Some("hidden")] {
         let root = TemporaryDirectory::new("task-context-first-tool-loop");

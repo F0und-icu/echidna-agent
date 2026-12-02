@@ -80,26 +80,22 @@ impl ChatContextCache {
         read: &ProjectReadContext,
         research: bool,
     ) -> Result<Option<ResearchWorldState>, ChatContextRefreshError> {
+        if !research {
+            return Ok(None);
+        }
         let revision = ResearchProjectionRevision {
             research_digest: read.research_digest.clone(),
-            receipt_catalog_digest: read.receipt_digest.clone(),
+            receipt_catalog_digest: read.receipt_digest().to_owned(),
         };
         if self.research_revision.as_ref() == Some(&revision) {
-            return if research {
-                self.world_state
-                    .clone()
-                    .map(Some)
-                    .ok_or(ChatContextRefreshError::MissingCachedWorldState)
-            } else {
-                Ok(None)
-            };
+            return self
+                .world_state
+                .clone()
+                .map(Some)
+                .ok_or(ChatContextRefreshError::MissingCachedWorldState);
         }
         let state = read.research_state();
-        let world = if research {
-            Some(ResearchWorldState::from_research_state(state)?)
-        } else {
-            None
-        };
+        let world = Some(ResearchWorldState::from_research_state(state)?);
         self.research_revision = Some(revision);
         self.world_state = world.clone();
         Ok(world)

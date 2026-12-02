@@ -228,7 +228,7 @@ pub(crate) fn load_session_compaction_facts_from_read(
     let session_id = session_id(source.stream_id())?;
     let catalog = ProjectArtifactCatalog::from_events_with_references(
         read.events.iter().cloned(),
-        &read.references,
+        read.references(),
     )?;
     let task = TaskCompactionValidationFacts::current_projection(
         source,
@@ -298,7 +298,7 @@ fn load_summary_facts(
             let project_events = read.event_prefix(source.project_stream_watermark());
             source.validate_project_prefix(project_events).map_err(|error| error.to_string())?;
             let catalog = ProjectArtifactCatalog::from_events_with_references(
-                project_events.iter().cloned(), &read.references,
+                project_events.iter().cloned(), read.references(),
             )?;
             if let Some(cached) = cached.filter(|value| value.source() == source) {
                 return Ok(cached.clone().with_artifacts(catalog.session_artifact_ids(&session_id).cloned().collect()));

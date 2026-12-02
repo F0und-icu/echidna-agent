@@ -22,8 +22,9 @@ pub(crate) fn canonical_json(value: &Value) -> Value {
 }
 
 pub(crate) fn canonical_blake3_hash(value: &impl Serialize) -> Result<String, serde_json::Error> {
-    let value = serde_json::to_value(value)?;
-    let bytes = serde_json::to_vec(&canonical_json(&value))?;
+    let mut value = serde_json::to_value(value)?;
+    value.sort_all_objects();
+    let bytes = serde_json::to_vec(&value)?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
@@ -52,9 +53,9 @@ impl CanonicalArrayHasher {
         if self.len != 0 {
             self.hasher.update(b",");
         }
-        let value = serde_json::to_value(value)?;
-        self.hasher
-            .update(&serde_json::to_vec(&canonical_json(&value))?);
+        let mut value = serde_json::to_value(value)?;
+        value.sort_all_objects();
+        self.hasher.update(&serde_json::to_vec(&value)?);
         self.len += 1;
         Ok(())
     }

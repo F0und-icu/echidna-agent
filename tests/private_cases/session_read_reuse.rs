@@ -80,6 +80,261 @@ fn receipt(id: &str) -> SessionEvent {
 }
 
 #[test]
+fn receipt_dependency_detects_every_reference_bearing_research_event() {
+    use crate::domain::research::{
+        EvidenceLink, EvidenceRef, EvidenceRelation, ExecutionReceiptId, ExperimentCapsuleRecord,
+        ExperimentRecord, FindingId, FindingRecord, FindingUpdate, HypothesisId, HypothesisRecord,
+        HypothesisUpdate, ResearchEvent,
+    };
+    let hypothesis: HypothesisRecord = serde_json::from_value(json!({
+        "id":"h", "title":"h", "target_id":"t", "attack_surface":"s",
+        "vulnerability_class":"v", "entry_point":"e", "sensitive_sink":"s",
+        "dedup_key":"d", "rationale":"r", "status":"active", "priority":1
+    }))
+    .unwrap();
+    let finding: FindingRecord = serde_json::from_value(json!({
+        "id":"f", "title":"f", "status":"candidate", "target_id":"t",
+        "target_version":"1", "vulnerability_class":"v", "entry_point":"e",
+        "sensitive_sink":"s", "dedup_key":"d", "impact":"i"
+    }))
+    .unwrap();
+    let experiment: ExperimentRecord = serde_json::from_value(json!({
+        "id":"e", "hypothesis_id":"h", "target_snapshot_id":"s", "capsule_id":"c",
+        "goal":"g", "action_fingerprint":"a", "result":"pending"
+    }))
+    .unwrap();
+    let capsule: ExperimentCapsuleRecord = serde_json::from_value(json!({
+        "id":"c", "experiment_id":"e", "target_snapshot_id":"s", "normalized_action":"a",
+        "tool_version":"v", "toolchain_fingerprint":"t"
+    }))
+    .unwrap();
+    let receipt = EvidenceLink {
+        relation: EvidenceRelation::Supports,
+        evidence: EvidenceRef::ExecutionReceipt(ExecutionReceiptId::new("receipt")),
+    };
+    for (links, expected) in [
+        (Vec::new(), false),
+        (
+            vec![EvidenceLink {
+                relation: EvidenceRelation::Supports,
+                evidence: EvidenceRef::Artifact(crate::domain::artifacts::ArtifactId::new(
+                    "artifact",
+                )),
+            }],
+            false,
+        ),
+        (vec![receipt], true),
+    ] {
+        let mut hypothesis = hypothesis.clone();
+        hypothesis.evidence_links = links.clone();
+        let mut finding = finding.clone();
+        finding.evidence_links = links.clone();
+        let events = [
+            ResearchEvent::HypothesisRecorded {
+                record: hypothesis,
+                keep_independent: false,
+            },
+            ResearchEvent::HypothesisUpdated(HypothesisUpdate {
+                id: HypothesisId::new("h"),
+                status: None,
+                evidence_links_add: links.clone(),
+                last_action: None,
+                next_action: None,
+            }),
+            ResearchEvent::FindingRecorded {
+                record: finding,
+                keep_independent: false,
+            },
+            ResearchEvent::FindingUpdated(FindingUpdate {
+                id: FindingId::new("f"),
+                status: None,
+                target_snapshot_ids_add: vec![],
+                prerequisites_add: vec![],
+                evidence_links_add: links,
+                impact: None,
+            }),
+        ];
+        for event in events {
+            assert_eq!(event.requires_execution_receipts(), expected);
+        }
+        let mut capsule = capsule.clone();
+        if expected {
+            capsule
+                .execution_receipt_ids
+                .push(ExecutionReceiptId::new("receipt"));
+        }
+        assert_eq!(
+            ResearchEvent::ExperimentRecorded {
+                experiment: experiment.clone(),
+                capsule: Box::new(capsule),
+                rerun_reason: None
+            }
+            .requires_execution_receipts(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn new_generic_read_defers_peer_validation_until_receipts_are_referenced() {
+    use crate::domain::events::EventType;
+    use crate::domain::research::{
+        CapsuleId, EvidenceLink, EvidenceRef, EvidenceRelation, ExecutionReceiptId,
+        ExperimentCapsuleDraft, ExperimentDraft, ExperimentId, ExperimentRecord, ExperimentResult,
+        HypothesisDraft, HypothesisId, HypothesisRecord, HypothesisStatus, HypothesisUpdate,
+        ResearchEvent, TargetKind, TargetSnapshotDraft, TargetSnapshotId, TargetSnapshotRecord,
+    };
+
+    let root = TemporaryDirectory::new("new-generic-receipt-dependency");
+    let project = Project::initialize(root.path()).unwrap();
+    let mut peer = Vec::new();
+    push(
+        &mut peer,
+        "peer",
+        SessionEvent::Started {
+            primary_provider_session: provider("peer"),
+        },
+    );
+    push(&mut peer, "peer", receipt("peer"));
+    persist(&project, "peer", &peer);
+    let peer_path = project
+        .session_stream_path_existing(&StreamId::new("peer"))
+        .unwrap();
+    let valid_peer = fs::read(&peer_path).unwrap();
+    let mut cache = SessionReceiptCatalogCache::default();
+    ProjectReadContext::load(&project, &mut cache, None).unwrap();
+
+    let hypothesis = HypothesisRecord::from_draft(HypothesisDraft {
+        id: HypothesisId::new("hypothesis"),
+        title: "Fixture hypothesis".into(),
+        target_id: "fixture.target".into(),
+        attack_surface: "surface".into(),
+        vulnerability_class: "class".into(),
+        entry_point: "entry".into(),
+        sensitive_sink: "sink".into(),
+        rationale: "fixture".into(),
+        status: HypothesisStatus::Active,
+        priority: 1,
+        evidence_links: Vec::new(),
+        last_action: None,
+        next_action: None,
+    })
+    .unwrap();
+    let append = |event: ResearchEvent, id: &str| {
+        let mut writer = project.open_writer().unwrap();
+        let mut store = writer.open_research(None).unwrap();
+        let envelope = EventEnvelope::current(
+            EventId::new(id),
+            ProjectEventStream::Research.stream_id(),
+            store.next_sequence().unwrap(),
+            OccurredAt::new("2026-10-26T00:00:00Z"),
+            EventType::new(event.event_type().as_str()),
+            event.encode_payload().unwrap(),
+        );
+        store.append_event(&envelope).unwrap();
+    };
+    let snapshot = TargetSnapshotRecord::from_draft(TargetSnapshotDraft {
+        id: TargetSnapshotId::new("snapshot"),
+        target_id: "fixture.target".into(),
+        kind: TargetKind::Source,
+        locator: "fixture".into(),
+        version: "1".into(),
+        build_id: "build".into(),
+        target_artifact_ids: vec![],
+        environment_fingerprint: "env".into(),
+        device_fingerprint: "device".into(),
+        captured_at: "2026-10-26T00:00:00Z".into(),
+        notes: String::new(),
+    })
+    .unwrap();
+    append(
+        ResearchEvent::TargetSnapshotRecorded(snapshot),
+        "snapshot-event",
+    );
+    append(
+        ResearchEvent::HypothesisRecorded {
+            record: hypothesis,
+            keep_independent: false,
+        },
+        "hypothesis-event",
+    );
+    fs::write(&peer_path, b"invalid peer JSON\n").unwrap();
+    let generic = ProjectReadContext::load_for_new_generic(&project, &mut cache, None).unwrap();
+    assert_eq!(generic.research_state().applied_event_count(), 2);
+    assert!(ProjectReadContext::load(&project, &mut cache, None).is_err());
+    fs::write(&peer_path, &valid_peer).unwrap();
+    let full = ProjectReadContext::load(&project, &mut cache, None).unwrap();
+    assert_eq!(full.references().execution_receipts().count(), 1);
+    fs::write(&peer_path, b"invalid peer JSON\n").unwrap();
+
+    let (experiment, capsule) = ExperimentRecord::from_drafts(
+        ExperimentDraft {
+            id: ExperimentId::new("experiment"),
+            hypothesis_id: HypothesisId::new("hypothesis"),
+            target_snapshot_id: TargetSnapshotId::new("snapshot"),
+            capsule_id: CapsuleId::new("capsule"),
+            goal: "bind receipt".into(),
+            result: ExperimentResult::Pending,
+            artifact_refs: vec![],
+            notes: String::new(),
+        },
+        ExperimentCapsuleDraft {
+            id: CapsuleId::new("capsule"),
+            experiment_id: ExperimentId::new("experiment"),
+            target_snapshot_id: TargetSnapshotId::new("snapshot"),
+            action: "run fixture".into(),
+            arguments: json!({}),
+            tool_version: "v1".into(),
+            execution_ids: vec![ExecutionId::new("execution-peer")],
+            input_artifact_ids: vec![],
+            environment_delta: String::new(),
+            account_prerequisites: vec![],
+            toolchain_fingerprint: "toolchain".into(),
+            execution_receipt_ids: vec![ExecutionReceiptId::new("peer-2")],
+            output_artifact_ids: vec![],
+        },
+    )
+    .unwrap();
+    append(
+        ResearchEvent::ExperimentRecorded {
+            experiment,
+            capsule: Box::new(capsule),
+            rerun_reason: None,
+        },
+        "experiment-event",
+    );
+    append(
+        ResearchEvent::HypothesisUpdated(HypothesisUpdate {
+            id: HypothesisId::new("hypothesis"),
+            status: None,
+            evidence_links_add: vec![EvidenceLink {
+                relation: EvidenceRelation::Supports,
+                evidence: EvidenceRef::ExecutionReceipt(ExecutionReceiptId::new("peer-2")),
+            }],
+            last_action: None,
+            next_action: None,
+        }),
+        "hypothesis-receipt-event",
+    );
+    assert!(ProjectReadContext::load_for_new_generic(&project, &mut cache, None).is_err());
+    fs::write(&peer_path, &valid_peer).unwrap();
+    let generic = ProjectReadContext::load_for_new_generic(&project, &mut cache, None).unwrap();
+    let strict = ProjectReadContext::load(&project, &mut cache, None).unwrap();
+    assert_eq!(generic.references().execution_receipts().count(), 1);
+    assert_eq!(generic.research_state().applied_event_count(), 4);
+    assert_eq!(
+        serde_json::to_value(generic.research_state()).unwrap(),
+        serde_json::to_value(strict.research_state()).unwrap()
+    );
+
+    let path = project.research_stream_path_existing().unwrap();
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, b"invalid project JSON\n").unwrap();
+    assert!(ProjectReadContext::load_for_new_generic(&project, &mut cache, None).is_err());
+    fs::write(path, original).unwrap();
+}
+
+#[test]
 fn project_research_cache_reuses_exact_prefix_and_rejects_rewritten_history() {
     use crate::domain::artifacts::BlobId;
     use crate::domain::events::EventType;
@@ -324,8 +579,8 @@ fn locked_current_reuse_and_warm_peer_cache_preserve_strict_byte_validation() {
         );
         let warm =
             ProjectReadContext::load(&project, &mut cache, Some((&current_id, &current))).unwrap();
-        assert_eq!(warm.receipt_digest, original_digest);
-        assert_eq!(warm.references.execution_receipts().count(), 2);
+        assert_eq!(warm.receipt_digest(), original_digest);
+        assert_eq!(warm.references().execution_receipts().count(), 2);
 
         if change.ends_with("append") {
             push(
@@ -368,13 +623,13 @@ fn locked_current_reuse_and_warm_peer_cache_preserve_strict_byte_validation() {
             "receipt_rewrite" | "append" => {
                 let strict = strict.unwrap();
                 let reused = reused.unwrap();
-                assert_ne!(reused.receipt_digest, original_digest, "{change}");
+                assert_ne!(reused.receipt_digest(), original_digest, "{change}");
                 assert_eq!(
-                    reused.references.execution_receipts().collect::<Vec<_>>(),
+                    reused.references().execution_receipts().collect::<Vec<_>>(),
                     strict.execution_receipts().collect::<Vec<_>>()
                 );
                 assert_eq!(
-                    reused.references.execution_receipts().count(),
+                    reused.references().execution_receipts().count(),
                     if change == "append" { 3 } else { 2 }
                 );
             }

@@ -42,6 +42,28 @@ Echidna 是面向个人使用的本地优先 Agent，以 Rust 实现，通过交
 
 ## 快速开始
 
+### 安装 Harness + Web 工作台
+
+面向 macOS / Linux 的[源码安装器](scripts/install-workbench.sh)会自动下载两个仓库，
+构建并安装 `echidna` 和 `echidna-web`。需要 Git、Rust/rustup、
+Node.js 22.16+、npm 与 C 编译工具（macOS Command Line Tools / Linux 构建工具）；
+下载公开源码不需要 GitHub 登录。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/F0und-icu/echidna-agent/main/scripts/install-workbench.sh -o install-echidna.sh &&
+bash install-echidna.sh
+"$HOME/.local/bin/echidna-web" --demo
+```
+
+打开 [本地工作台](http://127.0.0.1:8765)。`--demo` 是显式选择的离线演示；
+真实项目使用 `echidna-web --project /path/to/project --config /path/to/provider.toml`。
+默认安装到 `~/.local/share/echidna-workbench`（遵循 `XDG_DATA_HOME`），命令放在
+`~/.local/bin`。重跑安装器更新两者，旧版本保留；配置、会话和运行中的服务不变。
+用 `--harness-ref` / `--web-ref` 固定源码版本，`--prefix` / `--bin-dir` 修改目录。
+这是源码构建入口，首次安装需要编译时间；不会自动安装系统依赖。
+
+### 只构建 CLI
+
 当前主要面向 macOS，需要 Git 和 Rust/rustup；[工具链](rust-toolchain.toml)固定为 Rust 1.93.1。
 以下命令在同一终端中执行。
 

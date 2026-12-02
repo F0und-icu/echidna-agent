@@ -129,6 +129,7 @@ pub(crate) async fn run(
             ));
         }
         let mut session = DurableChatSession::new(project.clone(), session_id.clone(), binding)?;
+        session.new_generic_sampling = !explicit_resume && !research_enabled;
         session.projection = Arc::new(std::sync::Mutex::new(projection));
         crate::adapters::agent_evolution::EvolutionStore::new(&session.project, &session.binding)
             .prepare(&session.binding)?;
@@ -732,6 +733,7 @@ pub(crate) async fn run(
                     );
                     continue;
                 };
+                session.new_generic_sampling = false;
                 let (state, provider_session, resumed, validation, mut capacity_required) =
                     session.start_or_resume(true, composition, false, &discovered_mcp)?;
                 let validation = validation.as_ref().map(|facts| facts.context());
@@ -1600,6 +1602,7 @@ struct DurableChatSession {
     session_id: StreamId,
     artifacts: LocalArtifactStore,
     binding: AgentDefinitionBinding,
+    new_generic_sampling: bool,
     current_binding: Arc<std::sync::RwLock<AgentDefinitionBinding>>,
     projection: Arc<std::sync::Mutex<Option<persistence::CachedSessionProjection>>>,
     receipt_cache:
@@ -1682,6 +1685,7 @@ impl DurableChatSession {
             artifacts,
             current_binding: Arc::new(std::sync::RwLock::new(binding.clone())),
             binding,
+            new_generic_sampling: false,
             projection: Arc::new(std::sync::Mutex::new(None)),
             receipt_cache: Arc::new(std::sync::Mutex::new(
                 crate::adapters::research_projection::SessionReceiptCatalogCache::default(),

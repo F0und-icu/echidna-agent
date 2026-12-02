@@ -149,7 +149,7 @@ impl TaskContextRuntime<'_> {
                     selection.source.project_stream_hash(),
                     &capture.compile,
                     &project_events[..project_end],
-                    &read.references,
+                    read.references(),
                     &selection.selected_research,
                 )?
             } else {
@@ -327,7 +327,7 @@ impl TaskContextRuntime<'_> {
         let research = read.research_state();
         crate::domain::task_context_research::resolve_selection(
             research,
-            &read.references,
+            read.references(),
             prepared.source.project_stream_hash(),
             &selected,
         )
@@ -480,7 +480,7 @@ impl TaskContextStage for TaskContextRuntime<'_> {
                     let project_revision = crate::adapters::file_revision::FileRevision::of(
                         &std::fs::metadata(&project_path)?,
                     )?;
-                    let read = self.session.project_read(projection.state())?;
+                    let read = self.session.project_read_for_sampling(projection.state())?;
                     let project_events = read.events.as_slice();
                     let project_hash = read.project_hash.clone();
                     let (research_candidates, research_omitted) = if compile.research_enabled {
@@ -489,7 +489,7 @@ impl TaskContextStage for TaskContextRuntime<'_> {
                             input,
                             &project_hash,
                             read.research_state(),
-                            &read.references,
+                            read.references(),
                             expansion.as_ref(),
                             source_refresh,
                         )?

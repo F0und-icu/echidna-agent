@@ -376,7 +376,7 @@ impl DurableChatSession {
                             let end = read.events.partition_point(|event| event.sequence.get() <= selection.source.project_stream_watermark());
                             let hash = crate::domain::session::SessionSourceIdentity::project_hash_for_events(&read.events[..end])?;
                             if hash != selection.source.project_stream_hash() { return Err(ChatError::CompactionSummarySource { message: "selected Research source changed".to_owned() }); }
-                            state.task_research_units(&hash, &task_capture.compile, &read.events[..end], &read.references, &selection.selected_research)?
+                            state.task_research_units(&hash, &task_capture.compile, &read.events[..end], read.references(), &selection.selected_research)?
                         } else { Vec::new() };
                         let events = crate::adapters::project_event_store::read_existing_session_events(&self.project, &self.session_id)?;
                         crate::app::agent_loop::verify_task_compaction_capture(state, selection, &events, &task_capture, &capture, &research_units)?;

@@ -279,6 +279,42 @@ pub(crate) fn read_existing_session_events(
     scan_stream(&path, &stream_id, &registry)?.into_complete(&path)
 }
 
+#[cfg(unix)]
+pub(crate) fn read_session_events_file(
+    file: File,
+    path: &std::path::Path,
+    session_id: &StreamId,
+) -> Result<Vec<EventEnvelope<Value>>, ProjectEventStoreError> {
+    let stream_id = ProjectEventStream::Session(session_id.clone()).stream_id();
+    read_events_file(file, path, &stream_id)
+}
+
+#[cfg(unix)]
+pub(crate) fn read_events_file(
+    file: File,
+    path: &std::path::Path,
+    stream_id: &StreamId,
+) -> Result<Vec<EventEnvelope<Value>>, ProjectEventStoreError> {
+    let revision = file_revision(&file, path)?;
+    let mut reader = BufReader::new(file);
+    let events = scan::scan_stream_reader(
+        &mut reader,
+        path,
+        stream_id,
+        &EventUpcasterRegistry::current(),
+        0,
+        None,
+        &mut blake3::Hasher::new(),
+    )?
+    .into_complete(path)?;
+    if file_revision(reader.get_ref(), path)? != revision {
+        return Err(ProjectEventStoreError::ValidatedPrefixChanged {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(events)
+}
+
 /// Visit each exact validated Session record and its original byte range for a
 /// disposable source index. No derived index is an authority for the stream.
 pub(crate) fn visit_existing_session_records(

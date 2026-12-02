@@ -1,6 +1,7 @@
 /codex/
 /target/
 /dist/
+/tests/__pycache__/
 **/.cyber-agent/
 **/.echidna/
 .env

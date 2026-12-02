@@ -132,6 +132,14 @@ enum SessionCommand {
         #[arg(value_name = "SESSION_ID")]
         session: String,
     },
+    /// Permanently delete one Session after checking its durable references.
+    Delete {
+        #[arg(value_name = "SESSION_ID")]
+        session: String,
+        /// Check references without removing data.
+        #[arg(long)]
+        check: bool,
+    },
     /// Export one Session transcript and its durable references.
     Export {
         #[arg(value_name = "SESSION_ID")]
@@ -542,6 +550,7 @@ where
             SessionCommand::List => cli_session::print_list(),
             SessionCommand::Show { session } => cli_session::print_show(&session),
             SessionCommand::End { session } => cli_session::end(&session),
+            SessionCommand::Delete { session, check } => cli_session::delete(&session, check),
             SessionCommand::Export {
                 session,
                 format,

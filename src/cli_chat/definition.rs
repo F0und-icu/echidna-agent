@@ -220,7 +220,7 @@ impl DurableChatSession {
                 )
             })
         } else {
-            let read = self.project_read(state)?;
+            let read = self.project_read_for_sampling(state)?;
             self.preflight_binding_from_read(state, composition, discovered_mcp, &read)
         }
     }

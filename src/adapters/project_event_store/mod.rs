@@ -19,6 +19,8 @@ pub(crate) use durable_file::{
 };
 pub use error::ProjectEventStoreError;
 pub(crate) use jsonl::read_research_projection;
+#[cfg(unix)]
+pub(crate) use jsonl::read_session_events_file;
 pub use jsonl::{JsonlEventStore, RecoveryMetadata};
 pub(crate) use jsonl::{SessionStreamCheckpoint, SessionStreamCursor};
 pub(crate) use jsonl::{

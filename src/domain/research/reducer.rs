@@ -209,6 +209,35 @@ pub enum ResearchEvent {
 }
 
 impl ResearchEvent {
+    /// Whether strict reduction of this event needs a Session receipt catalog.
+    pub(crate) fn requires_execution_receipts(&self) -> bool {
+        self.execution_receipt_references().next().is_some()
+    }
+
+    pub(crate) fn execution_receipt_references(&self) -> impl Iterator<Item = &ExecutionReceiptId> {
+        let (links, receipts): (&[super::EvidenceLink], &[ExecutionReceiptId]) = match self {
+            Self::HypothesisRecorded { record, .. } => (&record.evidence_links, &[]),
+            Self::HypothesisUpdated(update) => (&update.evidence_links_add, &[]),
+            Self::FindingRecorded { record, .. } => (&record.evidence_links, &[]),
+            Self::FindingUpdated(update) => (&update.evidence_links_add, &[]),
+            Self::ExperimentRecorded { capsule, .. } => (&[], &capsule.execution_receipt_ids),
+            Self::TargetSnapshotRecorded(_)
+            | Self::ExperimentUpdated(_)
+            | Self::NextActionRecorded(_)
+            | Self::NextActionUpdated(_)
+            | Self::RecordsMerged { .. }
+            | Self::Artifact(_)
+            | Self::Memory(_) => (&[], &[]),
+        };
+        links
+            .iter()
+            .filter_map(|link| match &link.evidence {
+                EvidenceRef::ExecutionReceipt(id) => Some(id),
+                _ => None,
+            })
+            .chain(receipts.iter())
+    }
+
     pub const fn event_type(&self) -> ResearchEventType {
         match self {
             Self::TargetSnapshotRecorded(_) => ResearchEventType::TargetSnapshotRecorded,

@@ -24,7 +24,7 @@ use crate::domain::tools::{
     ExecutionId, ExecutionReceipt, ToolCall, ToolCallId, ToolName, ToolResult, ToolResultStatus,
 };
 
-fn binding(improvement: Option<bool>) -> AgentDefinitionBinding {
+pub(super) fn binding(improvement: Option<bool>) -> AgentDefinitionBinding {
     let template = BuiltinAgentTemplate::TechnicalWriting;
     let snapshot = |resource: &str| {
         InstructionSnapshot::loaded(
