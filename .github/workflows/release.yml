@@ -20,7 +20,7 @@ jobs:
   publish:
     name: Publish verified personal release
     needs: gate
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -34,27 +34,32 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install --no-self-update
 
-      - name: Download package produced by the gate
+      - name: Download packages produced by the gate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: echidna-macos-arm64
-          path: dist
+          pattern: echidna-*
+          path: packages
 
       - name: Verify tag and package
         run: |
           test "$(git cat-file -t "$GITHUB_REF_NAME")" = tag
-          version=$(./scripts/package-macos-arm64.sh --print-version)
+          version=$(python3 scripts/package-release.py --print-version)
           test "$GITHUB_REF_NAME" = "v$version"
           git show-ref --verify --quiet refs/remotes/origin/main
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-          ./scripts/package-macos-arm64.sh --verify-only dist
+          git merge-base --is-ancestor "${GITHUB_REF_NAME}^{}" origin/main
+          mkdir dist
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            python3 scripts/package-release.py --target "$target" --verify-only "packages/echidna-$target"
+            cp "packages/echidna-$target/echidna-$version-$target.tar.gz" dist/
+          done
+          (cd dist && sha256sum echidna-*.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" \
-            dist/echidna-*-aarch64-apple-darwin.tar.gz \
+            dist/echidna-*.tar.gz \
             dist/SHA256SUMS \
             --verify-tag \
             --title "Echidna $GITHUB_REF_NAME" \

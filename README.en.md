@@ -69,9 +69,21 @@ Use `--harness-ref` / `--web-ref` to select source revisions and `--prefix` /
 `--bin-dir` to choose directories. This builds from source, so the first install
 takes compilation time; it does not install system prerequisites automatically.
 
+### Prebuilt CLI
+
+The [Releases page](https://github.com/F0und-icu/echidna-agent/releases) provides
+binary-only archives for macOS arm64, Linux x86_64 (glibc), and Windows x86_64.
+The Linux binary is built on Ubuntu 24.04; compatibility with older systems has
+not been verified. Check `SHA256SUMS` before extracting the archive. These packages contain the CLI
+only; the Web workbench uses the source installer above. Windows currently does
+not support subscription credential storage, stdio MCP, Session deletion or
+RSI script publication. Directory entry syncing is unavailable on Windows, so
+durability after abrupt shutdown has not been verified.
+Native build and startup smokes do not establish full platform feature coverage.
+
 ### Build only the CLI
 
-The current setup primarily targets macOS. Install Git and Rust/rustup;
+Install Git and Rust/rustup;
 the [toolchain](rust-toolchain.toml) pins Rust 1.93.1. Use the same terminal throughout.
 
 ### 1. Build

@@ -6,6 +6,7 @@ name: CI
     branches:
       - main
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,9 +17,11 @@ concurrency:
 
 jobs:
   gate:
-    name: Offline Rust gate and macOS arm64 package
+    name: Offline Rust gate
     runs-on: macos-15
     timeout-minutes: 30
+    env:
+      RUST_TEST_THREADS: 2
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -69,18 +72,49 @@ jobs:
       - name: Build
         run: cargo build --locked
 
-      - name: Package macOS arm64 release
-        run: ./scripts/package-macos-arm64.sh
+  package:
+    name: Package ${{ matrix.target }}
+    needs: gate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            python: python3
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            python: python3
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            python: python
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - name: Check archive verification fixtures
+        run: ${{ matrix.python }} tests/distribution_release.py
+
+      - name: Build, package and smoke the native binary
+        run: ${{ matrix.python }} scripts/package-release.py --target ${{ matrix.target }}
 
       - name: Check distribution failure cases
+        if: runner.os == 'macOS'
         run: ./tests/distribution_package.sh dist
 
-      - name: Upload verified macOS arm64 package
+      - name: Upload verified package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: echidna-macos-arm64
+          name: echidna-${{ matrix.target }}
           path: |
-            dist/echidna-*-aarch64-apple-darwin.tar.gz
+            dist/echidna-*.tar.gz
             dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 7

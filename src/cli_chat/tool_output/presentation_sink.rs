@@ -4,7 +4,10 @@ use crate::chat_display::{Event, JsonLines};
 use crate::domain::tools::{ToolCallId, ToolResultStatus};
 use std::fs::File;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -32,9 +35,15 @@ impl Default for PresentationSink {
         let (finished, completion) = mpsc::channel();
         let dropped = Arc::new(AtomicU64::new(0));
         let missed = Arc::clone(&dropped);
-        // A duplicated descriptor avoids holding Rust's global stderr lock
+        // A duplicated descriptor or handle avoids holding Rust's global stderr lock
         // while a slow terminal blocks this worker. No flags are changed.
+        #[cfg(unix)]
         let writer = io::stderr().as_fd().try_clone_to_owned().map(File::from);
+        #[cfg(windows)]
+        let writer = io::stderr()
+            .as_handle()
+            .try_clone_to_owned()
+            .map(File::from);
         let sender =
             writer.ok().and_then(|mut writer| {
                 std::thread::Builder::new()

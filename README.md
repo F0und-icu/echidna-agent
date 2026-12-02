@@ -62,9 +62,19 @@ bash install-echidna.sh
 用 `--harness-ref` / `--web-ref` 固定源码版本，`--prefix` / `--bin-dir` 修改目录。
 这是源码构建入口，首次安装需要编译时间；不会自动安装系统依赖。
 
+### 预编译 CLI
+
+[Releases 页面](https://github.com/F0und-icu/echidna-agent/releases)提供
+macOS arm64、Linux x86_64（glibc）和 Windows x86_64 的纯二进制压缩包。
+Linux 二进制在 Ubuntu 24.04 上构建，尚未验证旧系统的兼容性。
+解压前请校验 `SHA256SUMS`。压缩包仅包含 CLI；Web 工作台使用上方源码安装器。
+Windows 当前不支持订阅凭据存储、stdio MCP、Session 删除和 RSI 脚本发布，且无法同步目录项，
+意外关机后的持久性尚未验证。原生构建及启动冒烟
+检查不代表所有平台功能均已验收。
+
 ### 只构建 CLI
 
-当前主要面向 macOS，需要 Git 和 Rust/rustup；[工具链](rust-toolchain.toml)固定为 Rust 1.93.1。
+需要 Git 和 Rust/rustup；[工具链](rust-toolchain.toml)固定为 Rust 1.93.1。
 以下命令在同一终端中执行。
 
 ### 1. 构建
