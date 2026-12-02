@@ -118,11 +118,9 @@ async fn codex_login_uses_fixed_oauth_requests_and_account_bound_model_discovery
                 .to_ascii_lowercase()
                 .contains("version: 0.144.0")
         );
-        assert!(
-            models_request
-                .to_ascii_lowercase()
-                .contains("user-agent: echidna/0.0.1")
-        );
+        assert!(models_request.lines().any(|line| {
+            line.eq_ignore_ascii_case(concat!("user-agent: echidna/", env!("CARGO_PKG_VERSION")))
+        }));
         assert!(!models_request.to_ascii_lowercase().contains("originator:"));
         respond(
             models_stream,
