@@ -119,12 +119,12 @@ fn ctf_r3b2_child_progress_is_visible_before_a_blocked_parent_finishes() {
                     "progress-response",
                 ),
             ),
+            Response(200, text_response("DONE", "progress-final")),
         ]);
         let config = write_config(harness.path(), &server.base_url);
-        let mut child = spawn_f2a_chat(root.path(), &config, "bounded progress\n", &[]);
+        let mut child = spawn_f2a_chat(root.path(), &config, "bounded progress\n/exit\n", &[]);
         selector_candidates(&f2a_request_body(&server.requests, "progress selection"));
         let _ = f2a_request_body(&server.requests, "progress");
-        f2a_join_server(server, "progress");
         let mut stderr = child.stderr.take().unwrap();
         let (lines, received) = mpsc::channel();
         let reader = thread::spawn(move || {
@@ -152,9 +152,22 @@ fn ctf_r3b2_child_progress_is_visible_before_a_blocked_parent_finishes() {
             }
         }
         let events = session_events(root.path(), &session_id(root.path()));
-        let _ = child.kill();
-        let _ = f2a_wait_child(child, "progress cleanup");
-        let _ = reader.join().unwrap();
+        let output = f2a_wait_child(child, "progress cleanup");
+        let stderr = reader.join().unwrap();
+        let _ = f2a_request_body(&server.requests, "progress followup");
+        f2a_join_server(server, "progress");
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(fs::read(root.path().join("sibling")).unwrap(), b"x");
+        assert!(
+            session_events(root.path(), &session_id(root.path()))
+                .iter()
+                .any(|event| event["event_type"] == "tool.execution_outcome_recorded")
+        );
         assert!(visible.contains("subcommand 1/2"), "{visible}");
         assert!(
             visible.contains("subcommand 1/2 · persisted") && visible.contains("CHILD_VISIBLE"),
