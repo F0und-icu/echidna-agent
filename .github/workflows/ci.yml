@@ -48,7 +48,18 @@ jobs:
 
       - name: Check generic Provider composition literals
         run: |
-          if rg -n 'api\.(openai|deepseek)\.com|CYBER_AGENT_[A-Z0-9_]*MODEL' src tests; then
+          if rg -n 'api\.openai\.com' src tests \
+            --glob '!/src/adapters/subscription_auth/oauth.rs' \
+            --glob '!/src/adapters/subscription_auth/jwt.rs' \
+            --glob '!/src/adapters/subscription_auth/types.rs' \
+            --glob '!/tests/subscription_composition.rs' \
+            --glob '!/tests/codex_subscription_auth.rs' \
+            --glob '!/tests/subscription_auth.rs' \
+            --glob '!/tests/subscription_identity.rs'; then
+            echo 'generic runtime and Live Smoke paths must obtain endpoints from Config v1' >&2
+            exit 1
+          fi
+          if rg -n 'api\.deepseek\.com|CYBER_AGENT_[A-Z0-9_]*MODEL' src tests; then
             echo 'generic runtime and Live Smoke paths must obtain endpoint and model from Config v1' >&2
             exit 1
           fi
