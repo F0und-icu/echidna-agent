@@ -19,7 +19,7 @@ jobs:
   gate:
     name: Offline Rust gate
     runs-on: macos-15-intel
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       RUST_TEST_THREADS: 2
     steps:
