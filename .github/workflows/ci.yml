@@ -85,7 +85,6 @@ jobs:
 
   package:
     name: Package ${{ matrix.target }}
-    needs: gate
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
