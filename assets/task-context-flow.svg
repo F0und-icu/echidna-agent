@@ -1,132 +1,112 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1240" viewBox="0 0 1500 1240" role="img" aria-labelledby="figure-title figure-description">
-  <title id="figure-title">Echidna: automatic task context</title>
-  <desc id="figure-description">Local retrieval supplies bounded candidates from complete Session history. An isolated, tool-free request to the same primary model selects continue, new, return, compose or unresolved. One source expansion is possible within a two-selection Turn limit. The harness compiles source-bound context and persists the selection before adopting it. Delivery either keeps compatible continuation or starts a fresh Full context to exclude old material. Actual answers and tool outcomes remain in the original durable record. Task switching does not replay tools or erase history.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="790" viewBox="0 0 1280 790" role="img" aria-labelledby="title description">
+  <title id="title">Automatic task context: retrieve, select, compile and continue</title>
+  <desc id="description">Echidna retrieves bounded local candidates, asks the configured primary model for a tool-free task relationship, permits bounded corrections, compiles selected source material, and adopts it at a durable boundary. Full Session history and real Tool outcomes remain intact.</desc>
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M1 1L9 5L1 9" fill="none" stroke="#19171f" stroke-width="1.6"/></marker>
-    <marker id="accent-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M1 1L9 5L1 9" fill="none" stroke="#69577f" stroke-width="1.6"/></marker>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r=".8" fill="#11151b" opacity=".12"/>
+    </pattern>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M1 1L8.5 5L1 9" fill="none" stroke="#11151b" stroke-width="1.5"/>
+    </marker>
+    <marker id="accent-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M1 1L8.5 5L1 9" fill="none" stroke="#7f6ca7" stroke-width="1.5"/>
+    </marker>
     <style>
-      text { fill: #19171f; font-family: Arial, Helvetica, sans-serif; }
-      .heading { font-family: Georgia, 'Times New Roman', serif; font-size: 36px; }
-      .panel { font-family: Georgia, 'Times New Roman', serif; font-size: 25px; }
-      .label { font-size: 23px; font-weight: 600; }
-      .detail { font-size: 19px; }
-      .small { font-size: 17px; }
-      .muted { fill: #514959; }
-      .accent { fill: #69577f; }
-      .box { fill: #ece6db; stroke: #19171f; stroke-width: 1.5; }
-      .flow { fill: none; stroke: #19171f; stroke-width: 2; marker-end: url(#arrow); }
-      .contract { fill: none; stroke: #69577f; stroke-width: 2; stroke-dasharray: 7 6; marker-end: url(#accent-arrow); }
-      .rule { fill: none; stroke: #19171f; stroke-opacity: .22; stroke-width: 1; }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .serif { font-family: Georgia, "Times New Roman", serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .ink { fill: #11151b; }
+      .muted { fill: #59616b; }
+      .lavender { fill: #c3b0ee; }
+      .mint { fill: #b6dcb7; }
+      .copper { fill: #ddb98b; }
+      .card { fill: #fffaf2; stroke: #11151b; stroke-width: 1.2; }
+      .flow { fill: none; stroke: #11151b; stroke-width: 1.8; marker-end: url(#arrow); }
+      .feedback { fill: none; stroke: #7f6ca7; stroke-width: 1.7; stroke-dasharray: 6 5; marker-end: url(#accent-arrow); }
     </style>
   </defs>
-  <rect width="1500" height="1240" fill="#ece6db"/>
-  <text class="heading" x="54" y="61">Echidna: automatic task context</text>
-  <text class="detail muted" x="55" y="98">Retrieve locally. Interpret task relationships. Deliver relevant context while preserving the complete record.</text>
-  <path class="rule" d="M54 122H1446"/>
 
-  <text class="panel" x="54" y="168">(a) Retrieve sources</text>
-  <text class="panel" x="486" y="168">(b) Select and compile</text>
-  <text class="panel" x="1000" y="168">(c) Manage model context</text>
-  <rect x="54" y="190" width="390" height="744" fill="#19171f" fill-opacity=".035"/>
-  <rect x="486" y="190" width="472" height="744" rx="8" fill="#a697c3" fill-opacity=".13" stroke="#69577f" stroke-width="1.5"/>
-  <rect x="1000" y="190" width="446" height="744" fill="#19171f" fill-opacity=".035"/>
+  <rect width="1280" height="790" rx="22" fill="#f4efe6"/>
+  <rect width="1280" height="790" rx="22" fill="url(#dots)" opacity=".28"/>
+  <text class="mono ink" x="48" y="44" font-size="14" letter-spacing="2">ECHIDNA / TASK CONTEXT</text>
+  <text class="serif ink" x="48" y="91" font-size="36">Keep the record. Shape the next context.</text>
+  <text class="sans muted" x="48" y="124" font-size="18">A bounded, source-linked view helps one Session move between related tasks.</text>
 
-  <!-- Local retrieval produces candidates, not the main request. -->
-  <rect class="box" x="74" y="214" width="350" height="90" rx="5"/>
-  <text class="label" x="94" y="250">Natural user input</text>
-  <text class="detail" x="94" y="280">New question, follow-up or return</text>
-  <path class="flow" d="M249 304V365"/>
-  <rect class="box" x="74" y="365" width="350" height="190" rx="5"/>
-  <text class="label" x="94" y="404">Local candidate retrieval</text>
-  <text class="detail" x="94" y="440">Identifiers / BM25 / n-grams</text>
-  <text class="detail" x="94" y="469">Rank fusion + source anchors</text>
-  <text class="small muted" x="94" y="507">Incremental indexes, bounded excerpts</text>
-  <text class="small muted" x="94" y="533">Task cards and active constraint sources</text>
-  <path class="flow" d="M249 555V630"/>
-  <rect class="box" x="74" y="630" width="350" height="122" rx="5"/>
-  <text class="label" x="94" y="668">Candidate set</text>
-  <text class="detail" x="94" y="700">Goals, references and progress</text>
-  <text class="small muted" x="94" y="730">Available to select; not all sent onward</text>
-  <text class="small muted" x="94" y="820">Original history remains intact.</text>
-  <text class="small muted" x="94" y="847">Task views are derived navigation.</text>
-  <text class="small muted" x="94" y="874">No manual task switching required.</text>
-  <path class="flow" d="M424 690H465V500H506"/>
+  <!-- Main four-stage path. -->
+  <rect class="card" x="44" y="165" width="270" height="360" rx="18"/>
+  <rect x="44" y="165" width="270" height="12" rx="6" fill="#b6dcb7"/>
+  <text class="mono ink" x="68" y="211" font-size="14" letter-spacing="1.5">01 / RETRIEVE</text>
+  <circle cx="84" cy="252" r="15" fill="none" stroke="#11151b" stroke-width="2"/>
+  <path d="M95 263L109 277" stroke="#11151b" stroke-width="2" stroke-linecap="round"/>
+  <text class="sans ink" x="68" y="310" font-size="23" font-weight="650">Local candidates</text>
+  <text class="sans muted" x="68" y="344" font-size="18">Ranked excerpts +</text>
+  <text class="sans muted" x="68" y="370" font-size="18">source anchors</text>
+  <rect x="68" y="398" width="222" height="32" rx="16" fill="#f4efe6" stroke="#11151b" stroke-width="1"/>
+  <text class="mono ink" x="179" y="419" text-anchor="middle" font-size="13">TASKS + SOURCES</text>
+  <text class="sans muted" x="68" y="468" font-size="15">Not all reach the main request.</text>
 
-  <!-- A bounded model sample interprets intent; the harness owns adoption. -->
-  <text class="small accent" x="506" y="239">Source expansion only when needed</text>
-  <text class="small muted" x="506" y="266">At most two semantic selections per Turn</text>
-  <path class="contract" d="M722 365V292H455V410H424"/>
-  <rect x="506" y="365" width="432" height="190" rx="5" fill="#a697c3" fill-opacity=".32" stroke="#69577f" stroke-width="1.8"/>
-  <text class="label" x="526" y="404">Task relationship selection</text>
-  <text class="detail" x="526" y="440">Same primary model, isolated request</text>
-  <text class="small muted" x="526" y="469">Tool-free; shares the original Turn budget</text>
-  <text class="detail accent" x="526" y="508">continue / new / return / compose</text>
-  <text class="small muted" x="526" y="535">unresolved: retain explicit source gaps</text>
-  <path class="flow" d="M722 555V630"/>
-  <text class="small" x="740" y="599">Selected references</text>
-  <rect class="box" x="506" y="630" width="432" height="122" rx="5"/>
-  <text class="label" x="526" y="668">Context compilation</text>
-  <text class="detail" x="526" y="700">Resolve sources, scope and dependencies</text>
-  <text class="small muted" x="526" y="730">ContextPlanner: budget + required content</text>
-  <path class="flow" d="M722 752V808"/>
-  <rect class="box" x="506" y="808" width="432" height="105" rx="5"/>
-  <text class="label" x="526" y="844">Selection checkpoint</text>
-  <text class="detail" x="526" y="875">Persist decision and source mappings</text>
-  <text class="small muted" x="526" y="899">Before adopting the next model context</text>
+  <path class="flow" d="M314 335H350"/>
 
-  <!-- Excluding old content also retires incompatible Provider continuation. -->
-  <text class="small muted" x="1020" y="239">Keep current input and applicable constraints.</text>
-  <text class="small muted" x="1020" y="266">Retain instructions and real execution state.</text>
-  <text class="small muted" x="1020" y="293">Preserve complete Tool Call / Result groups.</text>
-  <path class="flow" d="M938 860H979V425H1020"/>
-  <rect class="box" x="1020" y="365" width="406" height="120" rx="5"/>
-  <text class="label" x="1040" y="405">Provider context boundary</text>
-  <text class="detail" x="1040" y="442">Must prior material be excluded?</text>
-  <text class="small muted" x="1040" y="468">Apply only at a durable boundary</text>
-  <path class="flow" d="M1116 485V570"/>
-  <path class="flow" d="M1329 485V570"/>
-  <text class="small" x="1130" y="532">No</text>
-  <text class="small" x="1343" y="532">Yes</text>
-  <rect class="box" x="1020" y="570" width="193" height="110" rx="5"/>
-  <text class="detail" x="1035" y="605">Keep continuation</text>
-  <text class="small muted" x="1035" y="637">Compatible context</text>
-  <text class="small muted" x="1035" y="662">Existing model state</text>
-  <rect x="1233" y="570" width="193" height="110" rx="5" fill="#a697c3" fill-opacity=".32" stroke="#69577f" stroke-width="1.8"/>
-  <text class="detail" x="1248" y="605">Fresh Full context</text>
-  <text class="small muted" x="1248" y="637">No old response ID</text>
-  <text class="small muted" x="1248" y="662">No old continuation</text>
-  <path d="M1116 680V718H1329V680" fill="none" stroke="#19171f" stroke-width="2"/>
-  <circle cx="1223" cy="718" r="3" fill="#19171f"/>
-  <path class="flow" d="M1223 718V770"/>
-  <rect class="box" x="1020" y="770" width="406" height="143" rx="5"/>
-  <text class="label" x="1040" y="808">Main answer and Tool loop</text>
-  <text class="detail" x="1040" y="843">One AgentLoop, real execution outcomes</text>
-  <text class="small muted" x="1040" y="876">context_read: search / readback / progress</text>
-  <text class="small muted" x="1040" y="900">Ordinary Tool steps reuse task selection</text>
+  <rect class="card" x="354" y="165" width="270" height="360" rx="18"/>
+  <rect x="354" y="165" width="270" height="12" rx="6" fill="#c3b0ee"/>
+  <text class="mono ink" x="378" y="211" font-size="14" letter-spacing="1.5">02 / SELECT</text>
+  <path d="M385 253H421M403 235V271" fill="none" stroke="#11151b" stroke-width="1.8" stroke-linecap="round"/>
+  <circle cx="403" cy="253" r="22" fill="#c3b0ee" stroke="#11151b" stroke-width="1.4"/>
+  <text class="sans ink" x="378" y="310" font-size="23" font-weight="650">Model judgment</text>
+  <text class="sans muted" x="378" y="344" font-size="18">Tool-free sample to the</text>
+  <text class="sans muted" x="378" y="370" font-size="18">configured primary model.</text>
+  <text class="mono ink" x="378" y="412" font-size="14">CONTINUE · NEW · RETURN</text>
+  <text class="mono ink" x="378" y="436" font-size="14">COMPOSE · UNRESOLVED</text>
+  <rect x="378" y="456" width="222" height="31" rx="15.5" fill="#f4efe6" stroke="#7f6ca7" stroke-width="1" stroke-dasharray="4 4"/>
+  <text class="sans ink" x="489" y="477" text-anchor="middle" font-size="15">Max 3 selection samples</text>
+  <text class="sans muted" x="378" y="510" font-size="15">Reject or gap → next sample</text>
 
-  <!-- Distinct durable sources remain authoritative across task changes. -->
-  <text class="panel" x="54" y="980">(d) Preserve the record, derive the next task view</text>
-  <path class="contract" d="M1223 913V1008"/>
-  <path class="contract" d="M180 1008V992H34V460H74"/>
-  <rect x="54" y="1008" width="1390" height="120" fill="#19171f" fill-opacity=".035" stroke="#19171f" stroke-width="1.4"/>
-  <path class="rule" d="M386 1030V1107M733 1030V1107M1095 1030V1107"/>
-  <text class="label" x="78" y="1047">Complete history</text>
-  <text class="detail" x="78" y="1077">Inputs, answers, Tool results</text>
-  <text class="small muted" x="78" y="1105">Append-only Session records</text>
-  <text class="label" x="412" y="1047">Source references</text>
-  <text class="detail" x="412" y="1077">Original excerpts and artifacts</text>
-  <text class="small muted" x="412" y="1105">Exact source attribution</text>
-  <text class="label" x="758" y="1047">Selection records</text>
-  <text class="detail" x="758" y="1077">Decisions and request audits</text>
-  <text class="small muted" x="758" y="1105">Traceable context delivery</text>
-  <text class="label" x="1120" y="1047">Task progress</text>
-  <text class="detail" x="1120" y="1077">Derived from real records</text>
-  <text class="small muted" x="1120" y="1105">Not proof of task completion</text>
+  <path class="flow" d="M624 335H660"/>
 
-  <path class="flow" d="M55 1168H109"/>
-  <text class="small" x="125" y="1174">Execution / information flow</text>
-  <path class="contract" d="M453 1168H507"/>
-  <text class="small" x="523" y="1174">Source / persistence relation</text>
-  <text class="small accent" x="55" y="1211">One Session. No Tool replay on task switches.</text>
-  <text class="small muted" x="520" y="1211">Selection adds model work; lower latency or token use is not guaranteed on every Turn.</text>
+  <rect class="card" x="664" y="165" width="270" height="360" rx="18"/>
+  <rect x="664" y="165" width="270" height="12" rx="6" fill="#ddb98b"/>
+  <text class="mono ink" x="688" y="211" font-size="14" letter-spacing="1.5">03 / COMPILE</text>
+  <path d="M694 239H747V276H694Z" fill="#f4efe6" stroke="#11151b" stroke-width="1.5"/>
+  <path d="M702 248H739M702 258H733M702 268H738" stroke="#11151b" stroke-width="1.2"/>
+  <path d="M758 258H778" class="flow"/>
+  <rect x="780" y="239" width="57" height="37" rx="7" fill="#ddb98b" stroke="#11151b" stroke-width="1.3"/>
+  <text class="mono ink" x="808" y="263" text-anchor="middle" font-size="11">PLAN</text>
+  <text class="sans ink" x="688" y="310" font-size="23" font-weight="650">Source-bound context</text>
+  <text class="sans muted" x="688" y="344" font-size="18">Resolve chosen sources</text>
+  <text class="sans muted" x="688" y="370" font-size="18">and their dependencies.</text>
+  <text class="sans muted" x="688" y="414" font-size="18">Budget + source map</text>
+  <text class="sans muted" x="688" y="440" font-size="18">ContextPlanner compiles.</text>
+  <text class="mono ink" x="688" y="481" font-size="13" letter-spacing=".8">CHECKPOINT BEFORE ADOPTION</text>
+
+  <path class="flow" d="M934 335H970"/>
+
+  <rect class="card" x="974" y="165" width="262" height="360" rx="18"/>
+  <rect x="974" y="165" width="262" height="12" rx="6" fill="#c3b0ee"/>
+  <text class="mono ink" x="998" y="211" font-size="14" letter-spacing="1.5">04 / CONTINUE</text>
+  <circle cx="1021" cy="256" r="17" fill="#b6dcb7" stroke="#11151b" stroke-width="1.4"/>
+  <path d="M1013 256L1019 262L1030 249" fill="none" stroke="#11151b" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text class="sans ink" x="998" y="310" font-size="23" font-weight="650">Durable choice</text>
+  <text class="sans muted" x="998" y="344" font-size="18">Compatible: keep context</text>
+  <text class="sans muted" x="998" y="370" font-size="18">Exclude old: fresh Full</text>
+  <rect x="998" y="398" width="214" height="31" rx="15.5" fill="#b6dcb7"/>
+  <text class="sans ink" x="1105" y="419" text-anchor="middle" font-size="15">History remains complete</text>
+  <text class="sans muted" x="998" y="465" font-size="16">No Tool replay on task switch.</text>
+
+  <!-- Rejection and unresolved source paths return only to the bounded selector. -->
+  <path class="feedback" d="M600 471H646V325H600"/>
+
+  <!-- The selected view is derived; the original Session facts stay authoritative. -->
+  <rect x="44" y="591" width="1192" height="132" rx="18" fill="#11151b"/>
+  <text class="mono" x="72" y="624" fill="#c3b0ee" font-size="14" letter-spacing="1.8">ONE SESSION / ORIGINAL RECORD</text>
+  <path d="M72 645H1208" stroke="#f4efe6" stroke-opacity=".25"/>
+  <text class="sans" x="72" y="680" fill="#f4efe6" font-size="20" font-weight="650">Complete history</text>
+  <text class="sans" x="72" y="705" fill="#c9cdd1" font-size="16">inputs / answers / real Tool results</text>
+  <path d="M410 660V707M802 660V707" stroke="#f4efe6" stroke-opacity=".25"/>
+  <text class="sans" x="448" y="680" fill="#f4efe6" font-size="20" font-weight="650">Derived task view</text>
+  <text class="sans" x="448" y="705" fill="#c9cdd1" font-size="16">selected references / current progress</text>
+  <text class="sans" x="840" y="680" fill="#f4efe6" font-size="20" font-weight="650">Original sources</text>
+  <text class="sans" x="840" y="705" fill="#c9cdd1" font-size="16">retained and linked for review</text>
+
+  <text class="sans muted" x="48" y="760" font-size="16">Selection adds model requests; its judgment and latency vary with the configured Provider.</text>
+  <text class="mono muted" x="1232" y="760" text-anchor="end" font-size="12" letter-spacing="1.1">RETRIEVE → SELECT → COMPILE → CONTINUE</text>
 </svg>

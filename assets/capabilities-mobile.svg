@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="790" viewBox="0 0 640 790" role="img" aria-labelledby="title desc">
+<title id="title">A configurable local Agent Harness</title>
+<desc id="desc">Mobile capability atlas: editable definitions, tools, task context, resumable Sessions, images and inspectable records.</desc>
+<defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .ink { fill: #11151b; }
+      .muted { fill: #59616b; }
+      .stroke { fill: none; stroke: #11151b; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+      .tile { fill: #fffaf2; stroke: #11151b; stroke-width: 1.1; }
+    </style>
+  </defs>
+<rect width="640" height="790" rx="20" fill="#f4efe6"/>
+<text class="mono ink" x="32" y="42" font-size="16" letter-spacing="1.5">A HARNESS YOU CAN SHAPE</text>
+<rect class="tile" x="32" y="74" width="278" height="210" rx="16"/>
+<g transform="translate(-14 4)">
+    
+    <rect x="68" y="92" width="46" height="58" rx="5" fill="#c3b0ee" stroke="#11151b" stroke-width="1.5"/>
+    <path class="stroke" d="M80 108H102M80 118H102M80 128H96"/>
+    <path class="stroke" d="M101 91V101H113"/>
+    
+    
+  </g>
+<text class="sans ink" x="54" y="196" font-size="24" font-weight="650">Agent definition</text>
+<text class="sans muted" x="54" y="229" font-size="19">Persona · work</text>
+<text class="sans muted" x="54" y="255" font-size="19">Methods · reload</text>
+<rect class="tile" x="330" y="74" width="278" height="210" rx="16"/>
+<g transform="translate(-124 4)">
+    
+    <rect x="476" y="92" width="48" height="52" rx="6" fill="#b6dcb7" stroke="#11151b" stroke-width="1.5"/>
+    <path class="stroke" d="M487 108L495 116L487 124M501 125H512"/>
+    
+    
+  </g>
+<text class="sans ink" x="352" y="196" font-size="24" font-weight="650">Tools</text>
+<text class="sans muted" x="352" y="229" font-size="19">Files · commands</text>
+<text class="sans muted" x="352" y="255" font-size="19">HTTP · MCP</text>
+<rect class="tile" x="32" y="304" width="278" height="210" rx="16"/>
+<g transform="translate(-830 234)">
+    
+    <circle cx="889" cy="110" r="7" fill="#ddb98b" stroke="#11151b" stroke-width="1.5"/>
+    <circle cx="919" cy="95" r="6" fill="#f4efe6" stroke="#11151b" stroke-width="1.5"/>
+    <circle cx="919" cy="126" r="6" fill="#f4efe6" stroke="#11151b" stroke-width="1.5"/>
+    <circle cx="944" cy="110" r="6" fill="#c3b0ee" stroke="#11151b" stroke-width="1.5"/>
+    <path class="stroke" d="M896 107L913 97M896 113L913 124M925 96L938 107M925 124L938 113"/>
+    
+    
+  </g>
+<text class="sans ink" x="54" y="426" font-size="24" font-weight="650">Task context</text>
+<text class="sans muted" x="54" y="459" font-size="19">Local retrieval</text>
+<text class="sans muted" x="54" y="485" font-size="19">Bounded selection</text>
+<rect class="tile" x="330" y="304" width="278" height="210" rx="16"/>
+<g transform="translate(284 81)">
+    
+    <rect x="68" y="245" width="50" height="49" rx="10" fill="#ddb98b" stroke="#11151b" stroke-width="1.5"/>
+    <path class="stroke" d="M79 259H107M79 269H101M79 279H95"/>
+    <path class="stroke" d="M112 249V242H101"/>
+    
+    
+  </g>
+<text class="sans ink" x="352" y="426" font-size="24" font-weight="650">Sessions</text>
+<text class="sans muted" x="352" y="459" font-size="19">Resume · compact</text>
+<text class="sans muted" x="352" y="485" font-size="19">Scoped memory</text>
+<rect class="tile" x="32" y="534" width="278" height="210" rx="16"/>
+<g transform="translate(-422 311)">
+    
+    <rect x="476" y="245" width="52" height="48" rx="7" fill="#c3b0ee" stroke="#11151b" stroke-width="1.5"/>
+    <circle cx="492" cy="260" r="4" fill="#f4efe6" stroke="#11151b" stroke-width="1"/>
+    <path class="stroke" d="M481 285L495 270L505 279L513 270L523 285Z"/>
+    
+    
+  </g>
+<text class="sans ink" x="54" y="656" font-size="24" font-weight="650">Image input</text>
+<text class="sans muted" x="54" y="689" font-size="19">Multimodal primary</text>
+<text class="sans muted" x="54" y="715" font-size="19">Optional vision model</text>
+<rect class="tile" x="330" y="534" width="278" height="210" rx="16"/>
+<g transform="translate(-538 311)">
+    
+    <path d="M890 242H924L936 254V297H890Z" fill="#b6dcb7" stroke="#11151b" stroke-width="1.5" stroke-linejoin="round"/>
+    <path class="stroke" d="M924 243V255H935M900 268H925M900 278H925M900 288H917"/>
+    
+    
+  </g>
+<text class="sans ink" x="352" y="656" font-size="24" font-weight="650">Traceable work</text>
+<text class="sans muted" x="352" y="689" font-size="19">History · receipts</text>
+<text class="sans muted" x="352" y="715" font-size="19">Request audits</text>
+<text class="mono muted" x="32" y="774" font-size="12" letter-spacing="1.2">LOCAL RECORDS / EXPLICIT MODEL CONFIGURATION</text>
+</svg>

@@ -19,9 +19,11 @@ to budget the final input.
 
 [![Automatic task context: local retrieval, semantic selection, context compilation and Provider continuation.](../assets/task-context-flow.svg)](../assets/task-context-flow.svg)
 
-*Figure 2. Normal automatic task-context flow. Reference, capacity and persistence
-failures use the existing error paths. Expansion is bounded source retrieval,
-not arbitrary retries of invalid decisions. Remaining gaps stay explicit.*
+*Figure 2. Automatic task-context flow. A malformed or invalid selection response
+may trigger bounded correction; expansion and correction share one sample limit.
+Without a valid selection, the harness inherits the previous task and retained
+dialogue. Transport, persistence, integrity and unknown-execution failures retain
+their existing error behavior.*
 
 **Candidates and delivered context are distinct.** The local index reuses identifier
 matching, BM25, character n-grams and rank fusion to provide bounded candidates and
@@ -54,8 +56,11 @@ and Agent.
 
 **Request cost.** A new input normally adds one tool-free selection request, including
 the first input. Ordinary Tool continuations within the same Turn do not each require
-reclassification. Explicit gaps or attribution corrections allow at most two semantic
-selections per Turn.
+reclassification. A Turn allows at most three selection samples: the initial
+sample plus up to two shared by source expansion and invalid-decision correction.
+If another correction would consume the last admission reserved for the main
+request, the harness inherits the previous context early. With no main-request
+admission available, the existing budget stop still applies.
 Every actual request and retry uses the existing shared admission budget,
 reserving one admission for the main request. One selection plus one main
 request needs two admissions; images, Tool continuations and retries cost more.
@@ -63,6 +68,12 @@ Short questions may take longer because of the control request. Lower latency or
 token use is not guaranteed on every Turn; gains depend on history size, the share
 of relevant material and selection quality. Actual reported cached usage and request
 counts remain available in the existing local records.
+
+Fallback derives the prior active task, selected dependencies and summary, plus
+the subsequent complete retained dialogue and paired Tool results. Without a
+prior selection it uses retained Session history and any legacy summary. It
+never adopts the failed proposal. The current input remains separate and normal
+context-capacity limits still apply.
 
 Selection depends on the configured model's judgment; correct the intent in
 ordinary language when necessary. Task changes preserve real Tool outcomes and

@@ -1,122 +1,126 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1030" viewBox="0 0 1500 1030" role="img" aria-labelledby="figure-title figure-description">
-  <title id="figure-title">Echidna: a traceable, single-agent research loop</title>
-  <desc id="figure-description">Research inputs enter context assembly. An immutable sampling plan binds context and tool schemas to a configured primary model. Model tool calls are validated and executed using the same plan. Results pass through a durable checkpoint before returning to context assembly. The model can instead return an assistant response to the CLI. Session events, request audits, artifact bytes and project records remain local. Explicit resume validates durable history. Future worker orchestration is not part of this figure.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="880" viewBox="0 0 1280 880" role="img" aria-labelledby="title description">
+  <title id="title">Echidna architecture: optional Web coordination, independent Native Sessions</title>
+  <desc id="description">An optional Web task graph coordinates separate Native child Sessions and accepts their reports. Each Session has its own Agent definition, context, history and exactly one AgentLoop. The same Native Session boundary is available directly through the CLI.</desc>
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M1 1L9 5L1 9" fill="none" stroke="#19171f" stroke-width="1.6"/></marker>
-    <marker id="accent-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M1 1L9 5L1 9" fill="none" stroke="#69577f" stroke-width="1.6"/></marker>
+    <pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r=".8" fill="#11151b" opacity=".12"/>
+    </pattern>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M1 1L8.5 5L1 9" fill="none" stroke="#11151b" stroke-width="1.5"/>
+    </marker>
+    <marker id="light-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M1 1L8.5 5L1 9" fill="none" stroke="#f4efe6" stroke-width="1.5"/>
+    </marker>
     <style>
-      text { fill: #19171f; font-family: Arial, Helvetica, sans-serif; }
-      .heading { font-family: Georgia, 'Times New Roman', serif; font-size: 36px; }
-      .panel { font-family: Georgia, 'Times New Roman', serif; font-size: 25px; }
-      .label { font-size: 23px; font-weight: 600; }
-      .detail { font-size: 19px; }
-      .small { font-size: 17px; }
-      .muted { fill: #514959; }
-      .accent { fill: #69577f; }
-      .box { fill: #ece6db; stroke: #19171f; stroke-width: 1.5; }
-      .flow { fill: none; stroke: #19171f; stroke-width: 2; marker-end: url(#arrow); }
-      .contract { fill: none; stroke: #69577f; stroke-width: 2; stroke-dasharray: 7 6; marker-end: url(#accent-arrow); }
-      .rule { fill: none; stroke: #19171f; stroke-opacity: .22; stroke-width: 1; }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .serif { font-family: Georgia, "Times New Roman", serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .ink { fill: #11151b; }
+      .cream { fill: #f4efe6; }
+      .muted { fill: #59616b; }
+      .lavender { fill: #c3b0ee; }
+      .mint { fill: #b6dcb7; }
+      .copper { fill: #ddb98b; }
+      .flow { fill: none; stroke: #11151b; stroke-width: 1.8; marker-end: url(#arrow); }
+      .coord { fill: none; stroke: #f4efe6; stroke-opacity: .75; stroke-width: 1.5; stroke-dasharray: 5 6; marker-end: url(#light-arrow); }
+      .rule { stroke: #11151b; stroke-opacity: .2; }
+      .card { fill: #fffaf2; stroke: #11151b; stroke-width: 1.2; }
+      .step { fill: #fffaf2; stroke: #11151b; stroke-width: 1.1; }
     </style>
   </defs>
-  <rect width="1500" height="1030" fill="#ece6db"/>
-  <text class="heading" x="54" y="61">Echidna: a traceable, single-agent research loop</text>
-  <text class="detail muted" x="55" y="98">Immutable request plans connect model inference, tool execution, and durable research records.</text>
-  <path class="rule" d="M54 122H1446"/>
 
-  <!-- (a) Input sources are distinct from runtime authority. -->
-  <text class="panel" x="54" y="168">(a) Research inputs</text>
-  <rect x="54" y="190" width="292" height="490" fill="#19171f" fill-opacity=".035"/>
-  <rect class="box" x="74" y="214" width="252" height="108" rx="5"/>
-  <text class="label" x="94" y="251">Operator / CLI</text>
-  <text class="detail" x="94" y="283">Task, scope, project</text>
-  <rect class="box" x="74" y="375" width="252" height="114" rx="5"/>
-  <text class="label" x="94" y="412">Research guidance</text>
-  <text class="detail" x="94" y="444">Base, domain, phase</text>
-  <text class="small muted" x="94" y="469">Personal / project instructions</text>
-  <rect class="box" x="74" y="542" width="252" height="114" rx="5"/>
-  <text class="label" x="94" y="579">Project context</text>
-  <text class="detail" x="94" y="611">Facts, memory, history</text>
-  <text class="small muted" x="94" y="636">Explicit source provenance</text>
+  <rect width="1280" height="880" rx="22" fill="#f4efe6"/>
+  <rect width="1280" height="880" rx="22" fill="url(#grid)" opacity=".32"/>
+  <text class="mono ink" x="48" y="43" font-size="14" letter-spacing="2">ECHIDNA / EXECUTION MAP</text>
+  <text class="serif ink" x="48" y="88" font-size="34">Separate Sessions. One Native loop each.</text>
+  <text class="sans muted" x="48" y="118" font-size="18">Use the CLI directly, or let the optional Web workbench coordinate a shared task graph.</text>
 
-  <!-- (b) The provider remains outside the local AgentLoop boundary. -->
-  <text class="panel" x="412" y="168">(b) Single AgentLoop</text>
-  <rect x="412" y="190" width="670" height="490" rx="8" fill="#a697c3" fill-opacity=".13" stroke="#69577f" stroke-width="1.5"/>
-  <rect class="box" x="442" y="224" width="260" height="112" rx="5"/>
-  <text class="label" x="462" y="263">Context assembly</text>
-  <text class="detail" x="462" y="295">Budget + provenance</text>
-  <text class="small muted" x="462" y="319">ContextPlanner</text>
-  <rect x="776" y="224" width="276" height="112" rx="5" fill="#a697c3" fill-opacity=".32" stroke="#69577f" stroke-width="1.8"/>
-  <text class="label" x="796" y="263">Immutable step plan</text>
-  <text class="detail" x="796" y="295">Context + tool schemas</text>
-  <text class="small muted" x="796" y="319">SamplingStepPlan</text>
-  <rect class="box" x="776" y="495" width="276" height="138" rx="5"/>
-  <text class="label" x="796" y="534">Tool execution</text>
-  <text class="detail" x="796" y="566">Validate + dispatch</text>
-  <text class="small muted" x="796" y="594">Files / process / HTTP / PTY</text>
-  <text class="small muted" x="796" y="616">Resource-aware scheduling</text>
-  <rect class="box" x="442" y="495" width="260" height="138" rx="5"/>
-  <text class="label" x="462" y="534">Result checkpoint</text>
-  <text class="detail" x="462" y="566">Publish raw captures</text>
-  <text class="small muted" x="462" y="594">Receipts + paired tool results</text>
-  <text class="small muted" x="462" y="616">Before the next model step</text>
+  <!-- Web coordination is outside the Native Session and AgentLoop boundary. -->
+  <rect x="44" y="145" width="1192" height="176" rx="18" fill="#11151b"/>
+  <text class="mono cream" x="72" y="176" font-size="14" letter-spacing="1.7">OPTIONAL WEB COORDINATION</text>
 
-  <path class="flow" d="M326 267H442"/>
-  <path d="M326 432H374V290H426M326 599H374V432" fill="none" stroke="#19171f" stroke-width="1.7"/>
-  <path class="flow" d="M426 290H442"/>
-  <circle cx="374" cy="432" r="3" fill="#19171f"/>
-  <path class="flow" d="M702 279H776"/>
-  <path class="contract" d="M914 336V495"/>
-  <text class="small accent" x="928" y="403">Same</text>
-  <text class="small accent" x="928" y="427">tool plan</text>
-  <path class="flow" d="M776 558H702"/>
-  <path class="flow" d="M560 495V336"/>
-  <text class="small" x="578" y="407">Next step</text>
-  <text class="small muted" x="578" y="432">with results</text>
+  <rect x="72" y="194" width="275" height="86" rx="12" fill="#f4efe6"/>
+  <text class="sans ink" x="94" y="225" font-size="20" font-weight="650">Shared task graph</text>
+  <text class="sans muted" x="94" y="253" font-size="16">Goals · dependencies</text>
+  <circle cx="301" cy="217" r="5" fill="#c3b0ee"/>
+  <circle cx="317" cy="240" r="5" fill="#b6dcb7"/>
+  <circle cx="297" cy="259" r="5" fill="#ddb98b"/>
+  <path d="M301 222L316 236M313 244L300 256" fill="none" stroke="#11151b" stroke-width="1.2"/>
 
-  <!-- Model inference and response delivery are separate from tool effects. -->
-  <text class="small muted" x="1134" y="168">CONFIGURED MODEL SERVICE</text>
-  <rect x="1134" y="224" width="310" height="146" rx="5" fill="#a697c3" fill-opacity=".15" stroke="#69577f" stroke-width="1.5"/>
-  <text class="label" x="1154" y="263">Primary model</text>
-  <text class="detail" x="1154" y="295">Via Responses adapter</text>
-  <text class="small muted" x="1154" y="322">Explicit capabilities and credentials</text>
-  <text class="small muted" x="1154" y="348">Service may be remote</text>
-  <path class="flow" d="M1052 279H1134"/>
-  <path d="M1289 370V440" fill="none" stroke="#19171f" stroke-width="2"/>
-  <circle cx="1289" cy="440" r="3.5" fill="#19171f"/>
-  <path class="flow" d="M1289 440H1109V558H1052"/>
-  <text class="small" x="1156" y="426">Tool calls</text>
-  <rect class="box" x="1134" y="557" width="310" height="76" rx="5"/>
-  <text class="label" x="1154" y="589">Assistant response</text>
-  <text class="small muted" x="1154" y="616">Presented to the operator in CLI</text>
-  <path class="flow" d="M1289 440V557"/>
-  <text class="small" x="1304" y="496">Answer</text>
+  <path class="coord" d="M347 237H414"/>
+  <rect x="418" y="194" width="374" height="86" rx="12" fill="#c3b0ee"/>
+  <text class="sans ink" x="440" y="222" font-size="20" font-weight="650">Reusable child Session pool</text>
+  <rect x="440" y="238" width="145" height="28" rx="14" fill="#fffaf2" stroke="#11151b" stroke-width="1"/>
+  <text class="mono ink" x="512" y="257" text-anchor="middle" font-size="13">SESSION A</text>
+  <rect x="598" y="238" width="145" height="28" rx="14" fill="#fffaf2" stroke="#11151b" stroke-width="1"/>
+  <text class="mono ink" x="670" y="257" text-anchor="middle" font-size="13">SESSION B</text>
 
-  <!-- (c) This layer collects distinct durable owners; it is not a new database. -->
-  <text class="panel" x="54" y="753">(c) Durable local record</text>
-  <path class="contract" d="M572 633V779"/>
-  <text class="small accent" x="594" y="710">Fixed persistence stages</text>
-  <text class="small muted" x="594" y="737">Request audit precedes model inference.</text>
-  <text class="small muted" x="594" y="759">Accepted samples are checkpointed before tool execution.</text>
-  <rect x="54" y="779" width="1390" height="128" fill="#19171f" fill-opacity=".035" stroke="#19171f" stroke-width="1.4"/>
-  <path class="rule" d="M386 803V883M733 803V883M1095 803V883"/>
-  <text class="label" x="78" y="821">Session events</text>
-  <text class="detail" x="78" y="851">History + real receipts</text>
-  <text class="small muted" x="78" y="880">Append-only lifecycle records</text>
-  <text class="label" x="412" y="821">Request audit</text>
-  <text class="detail" x="412" y="851">Request input + tool plan</text>
-  <text class="small muted" x="412" y="880">Bound to the sampling step</text>
-  <text class="label" x="758" y="821">Artifact store</text>
-  <text class="detail" x="758" y="851">Original bytes + references</text>
-  <text class="small muted" x="758" y="880">Captured output and research material</text>
-  <text class="label" x="1120" y="821">Project records</text>
-  <text class="detail" x="1120" y="851">Research facts + memory</text>
-  <text class="small muted" x="1120" y="880">Distinct sources, explicit provenance</text>
+  <path class="coord" d="M792 237H858"/>
+  <rect x="862" y="194" width="342" height="86" rx="12" fill="#b6dcb7"/>
+  <text class="sans ink" x="884" y="225" font-size="20" font-weight="650">Report acceptance</text>
+  <text class="sans muted" x="884" y="253" font-size="16">Review the result before it advances</text>
+  <text class="mono cream" x="72" y="305" font-size="13" letter-spacing="1">COORDINATION LIVES IN WEB · IT DOES NOT CREATE A MULTI-AGENT NATIVE RUNTIME</text>
 
-  <path class="flow" d="M55 947H109"/>
-  <text class="small" x="125" y="953">Execution / information flow</text>
-  <path class="contract" d="M453 947H507"/>
-  <text class="small" x="523" y="953">Contract / persistence relation</text>
-  <text class="small accent" x="55" y="995">Explicit resume validates durable history.</text>
-  <text class="small muted" x="520" y="995">Summaries and image observations are derived; they do not establish verified findings.</text>
+  <text class="mono ink" x="48" y="365" font-size="14" letter-spacing="1.5">NATIVE SESSION BOUNDARY</text>
+  <text class="sans muted" x="1232" y="365" text-anchor="end" font-size="16">Shared Provider configuration · independent Session bindings and context</text>
+  <rect x="492" y="379" width="296" height="44" rx="22" fill="#11151b"/>
+  <text class="mono cream" x="640" y="407" text-anchor="middle" font-size="14" letter-spacing="1">PROVIDER CONFIGURATION</text>
+  <path d="M640 423V437H318V451" fill="none" stroke="#11151b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <path d="M640 437H962V451" fill="none" stroke="#11151b" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <g>
+    <rect class="card" x="44" y="451" width="548" height="354" rx="18"/>
+    <text class="mono ink" x="70" y="485" font-size="15" letter-spacing="1.5">SESSION A</text>
+    <text class="sans muted" x="70" y="513" font-size="16">Its Agent definition · context · history</text>
+    <rect x="65" y="532" width="506" height="240" rx="16" fill="#f4efe6" stroke="#c3b0ee" stroke-width="2"/>
+    <rect x="84" y="520" width="150" height="26" rx="13" fill="#c3b0ee" stroke="#11151b" stroke-width="1"/>
+    <text class="mono ink" x="159" y="538" text-anchor="middle" font-size="12" letter-spacing=".8">ONE AGENTLOOP</text>
+
+    <rect class="step" x="88" y="569" width="204" height="70" rx="11"/>
+    <text class="sans ink" x="108" y="598" font-size="19" font-weight="650">Context</text>
+    <text class="sans muted" x="108" y="622" font-size="15">Definition + sources</text>
+    <rect x="344" y="569" width="204" height="70" rx="11" fill="#c3b0ee" stroke="#11151b" stroke-width="1.1"/>
+    <text class="sans ink" x="364" y="598" font-size="19" font-weight="650">Model</text>
+    <text class="sans muted" x="364" y="622" font-size="15">Primary; vision optional</text>
+    <path class="flow" d="M292 604H344"/>
+    <rect x="344" y="677" width="204" height="70" rx="11" fill="#ddb98b" stroke="#11151b" stroke-width="1.1"/>
+    <text class="sans ink" x="364" y="706" font-size="19" font-weight="650">Configured tools</text>
+    <text class="sans muted" x="364" y="730" font-size="15">Files · HTTP · MCP</text>
+    <rect class="step" x="88" y="677" width="204" height="70" rx="11"/>
+    <text class="sans ink" x="108" y="706" font-size="19" font-weight="650">Checkpoint</text>
+    <text class="sans muted" x="108" y="730" font-size="15">Results + receipts</text>
+    <path class="flow" d="M446 639V677"/>
+    <path class="flow" d="M344 712H292"/>
+    <path class="flow" d="M190 677V639"/>
+  </g>
+
+  <g>
+    <rect class="card" x="688" y="451" width="548" height="354" rx="18"/>
+    <text class="mono ink" x="714" y="485" font-size="15" letter-spacing="1.5">SESSION B</text>
+    <text class="sans muted" x="714" y="513" font-size="16">Its Agent definition · context · history</text>
+    <rect x="709" y="532" width="506" height="240" rx="16" fill="#f4efe6" stroke="#c3b0ee" stroke-width="2"/>
+    <rect x="728" y="520" width="150" height="26" rx="13" fill="#c3b0ee" stroke="#11151b" stroke-width="1"/>
+    <text class="mono ink" x="803" y="538" text-anchor="middle" font-size="12" letter-spacing=".8">ONE AGENTLOOP</text>
+
+    <rect class="step" x="732" y="569" width="204" height="70" rx="11"/>
+    <text class="sans ink" x="752" y="598" font-size="19" font-weight="650">Context</text>
+    <text class="sans muted" x="752" y="622" font-size="15">Definition + sources</text>
+    <rect x="988" y="569" width="204" height="70" rx="11" fill="#c3b0ee" stroke="#11151b" stroke-width="1.1"/>
+    <text class="sans ink" x="1008" y="598" font-size="19" font-weight="650">Model</text>
+    <text class="sans muted" x="1008" y="622" font-size="15">Primary; vision optional</text>
+    <path class="flow" d="M936 604H988"/>
+    <rect x="988" y="677" width="204" height="70" rx="11" fill="#ddb98b" stroke="#11151b" stroke-width="1.1"/>
+    <text class="sans ink" x="1008" y="706" font-size="19" font-weight="650">Configured tools</text>
+    <text class="sans muted" x="1008" y="730" font-size="15">Files · HTTP · MCP</text>
+    <rect class="step" x="732" y="677" width="204" height="70" rx="11"/>
+    <text class="sans ink" x="752" y="706" font-size="19" font-weight="650">Checkpoint</text>
+    <text class="sans muted" x="752" y="730" font-size="15">Results + receipts</text>
+    <path class="flow" d="M1090 639V677"/>
+    <path class="flow" d="M988 712H936"/>
+    <path class="flow" d="M834 677V639"/>
+  </g>
+
+  <path d="M44 832H1236" class="rule"/>
+  <text class="sans ink" x="48" y="860" font-size="17" font-weight="600">Project records stay local.</text>
+  <text class="sans muted" x="1232" y="860" text-anchor="end" font-size="16">Session history stays separate; Web coordinates the graph.</text>
 </svg>
