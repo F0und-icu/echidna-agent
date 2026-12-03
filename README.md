@@ -42,42 +42,63 @@ Echidna 是面向个人使用的本地优先 Agent，以 Rust 实现，通过交
 
 ## 快速开始
 
-### 安装 Harness + Web 工作台
+### 完整工作台（CLI + Web）
 
-面向 macOS / Linux 的[源码安装器](scripts/install-workbench.sh)会自动下载两个仓库，
-构建并安装 `echidna` 和 `echidna-web`。需要 Git、Rust/rustup、
-Node.js 22.16+、npm 与 C 编译工具（macOS Command Line Tools / Linux 构建工具）；
-下载公开源码不需要 GitHub 登录。
+完整工作台可从 Web 项目的一键入口安装。入口会下载并调用 Harness 中唯一的
+[源码安装器](scripts/install-workbench.sh)，在 macOS / Linux 上构建并安装 `echidna`
+和 `echidna-web`。需要 `curl`、Bash、Git、rustup 管理的 Rust（`cargo`、`rustc`）、
+C 编译工具链、Node.js 22.16+ 和 npm；macOS 使用 Command Line Tools，Linux 使用构建工具。下载公开源码不需要
+GitHub 登录；安装器不会自动安装系统依赖。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/F0und-icu/echidna-agent/main/scripts/install-workbench.sh -o install-echidna.sh &&
-bash install-echidna.sh
-"$HOME/.local/bin/echidna-web" --demo
+curl -fsSL https://raw.githubusercontent.com/F0und-icu/echidna-web/main/scripts/install.sh -o install-echidna.sh && bash install-echidna.sh
 ```
 
-打开 [本地工作台](http://127.0.0.1:8765)。`--demo` 是显式选择的离线演示；
-真实项目使用 `echidna-web --project /path/to/project --config /path/to/provider.toml`。
 默认安装到 `~/.local/share/echidna-workbench`（遵循 `XDG_DATA_HOME`），命令放在
 `~/.local/bin`。重跑安装器更新两者，旧版本保留；配置、会话和运行中的服务不变。
 用 `--harness-ref` / `--web-ref` 固定源码版本，`--prefix` / `--bin-dir` 修改目录。
-这是源码构建入口，首次安装需要编译时间；不会自动安装系统依赖。
+这是源码构建入口，首次安装需要编译时间。
 
-### 预编译 CLI
+#### 离线演示
 
-[Releases 页面](https://github.com/F0und-icu/echidna-agent/releases)提供
-macOS arm64、Linux x86_64（glibc）和 Windows x86_64 的纯二进制压缩包。
-Linux 二进制在 Ubuntu 24.04 上构建，尚未验证旧系统的兼容性。
-解压前请校验 `SHA256SUMS`。压缩包仅包含 CLI；Web 工作台使用上方源码安装器。
-Windows 当前不支持订阅凭据存储、stdio MCP、Session 删除和 RSI 脚本发布，且无法同步目录项，
-意外关机后的持久性尚未验证。原生构建及启动冒烟
-检查不代表所有平台功能均已验收。
+显式启动离线演示后，打开[本地工作台](http://127.0.0.1:8765)：
 
-### 只构建 CLI
+```sh
+"$HOME/.local/bin/echidna-web" --demo
+```
+
+#### 接入真实项目
+
+指定项目目录和 Provider 配置启动：
+
+```sh
+"$HOME/.local/bin/echidna-web" --project /path/to/project --config /path/to/provider.toml
+```
+
+### 只使用 CLI：Release 二进制
+
+如果只需要 CLI，可从[最新 Release](https://github.com/F0und-icu/echidna-agent/releases/latest)
+下载对应平台的纯二进制压缩包。当前 v0.0.3 资产如下；解压前请校验
+[SHA256SUMS](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/SHA256SUMS)。
+
+| 平台 | 架构 | CLI 压缩包 |
+| --- | --- | --- |
+| macOS | arm64 | [下载](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/echidna-0.0.3-aarch64-apple-darwin.tar.gz) |
+| Linux | x86_64（glibc） | [下载](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/echidna-0.0.3-x86_64-unknown-linux-gnu.tar.gz) |
+| Windows | x86_64 | [下载](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/echidna-0.0.3-x86_64-pc-windows-msvc.tar.gz) |
+
+压缩包只包含 CLI，需要手动下载和解压；完整 Web 工作台请使用上方源码安装入口。
+Linux 二进制在 Ubuntu 24.04 上构建，尚未验证旧系统的兼容性。Windows 当前不支持
+订阅凭据存储、stdio MCP、Session 删除和 RSI 脚本发布，且无法同步目录项，意外关机后的
+持久性尚未验证。Windows 也不支持上方工作台源码安装器。原生构建及启动冒烟检查不代表
+所有平台功能均已验收。
+
+### 从源码只构建 CLI
 
 需要 Git 和 Rust/rustup；[工具链](rust-toolchain.toml)固定为 Rust 1.93.1。
 以下命令在同一终端中执行。
 
-### 1. 构建
+#### 1. 构建
 
 ```sh
 git clone --branch main --single-branch https://github.com/F0und-icu/echidna-agent.git
@@ -86,7 +107,7 @@ cargo build --locked --release
 ECHIDNA_BIN="$PWD/target/release/echidna"
 ```
 
-### 2. 配置模型
+#### 2. 配置模型
 
 ```sh
 mkdir -p "$HOME/.config/echidna"
@@ -104,7 +125,7 @@ export CYBER_AGENT_PRIMARY_API_KEY='replace-with-your-primary-key'
 模板默认窗口为 272K，必须按服务实际支持的容量填写；明确支持 1M 时可配置为 1M。
 程序不会自动加载 `.env`。多模态、MCP、订阅登录见[配置指南](guides/setup.md)。
 
-### 3. 开始工作
+#### 3. 开始工作
 
 ```sh
 mkdir -p ../echidna-research

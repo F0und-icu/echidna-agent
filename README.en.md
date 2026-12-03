@@ -45,48 +45,71 @@ sandbox or execution confirmation layer.
 
 ## Quick start
 
-### Install the Harness and Web workbench
+### Full workbench (CLI + Web)
 
-The [source installer](scripts/install-workbench.sh) downloads both repositories,
-builds them and installs `echidna` plus `echidna-web` on macOS/Linux. It requires
-Git, Rust/rustup, Node.js 22.16+, npm and a C toolchain (macOS Command
-Line Tools or Linux build tools). Downloading the public sources requires no
-GitHub login.
+Install the full workbench through the Web project's one-click entry point. It
+downloads and invokes the Harness's single [source installer](scripts/install-workbench.sh),
+which builds and installs `echidna` and `echidna-web` on macOS/Linux. It requires
+`curl`, Bash, Git, Rust managed by rustup (`cargo` and `rustc`), a C toolchain,
+Node.js 22.16+ and npm. On macOS, use Command Line Tools; on Linux, install the build tools for your distribution.
+Downloading the public sources requires no GitHub login. The installer does not
+install system prerequisites.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/F0und-icu/echidna-agent/main/scripts/install-workbench.sh -o install-echidna.sh &&
-bash install-echidna.sh
-"$HOME/.local/bin/echidna-web" --demo
+curl -fsSL https://raw.githubusercontent.com/F0und-icu/echidna-web/main/scripts/install.sh -o install-echidna.sh && bash install-echidna.sh
 ```
 
-Open [the local workbench](http://127.0.0.1:8765). `--demo` explicitly selects an
-offline example. For your own project, run
-`echidna-web --project /path/to/project --config /path/to/provider.toml`.
 The default installation is `~/.local/share/echidna-workbench` (respecting
 `XDG_DATA_HOME`), with commands in `~/.local/bin`. Rerun the installer to update
 both components; previous versions, project data and running services remain.
 Use `--harness-ref` / `--web-ref` to select source revisions and `--prefix` /
 `--bin-dir` to choose directories. This builds from source, so the first install
-takes compilation time; it does not install system prerequisites automatically.
+takes compilation time.
 
-### Prebuilt CLI
+#### Offline demo
 
-The [Releases page](https://github.com/F0und-icu/echidna-agent/releases) provides
-binary-only archives for macOS arm64, Linux x86_64 (glibc), and Windows x86_64.
-The Linux binary is built on Ubuntu 24.04; compatibility with older systems has
-not been verified. Check `SHA256SUMS` before extracting the archive. These packages contain the CLI
-only; the Web workbench uses the source installer above. Windows currently does
-not support subscription credential storage, stdio MCP, Session deletion or
-RSI script publication. Directory entry syncing is unavailable on Windows, so
-durability after abrupt shutdown has not been verified.
-Native build and startup smokes do not establish full platform feature coverage.
+Start the explicitly selected offline demo, then open [the local workbench](http://127.0.0.1:8765):
 
-### Build only the CLI
+```sh
+"$HOME/.local/bin/echidna-web" --demo
+```
+
+#### Connect a real project
+
+Specify the project directory and Provider configuration:
+
+```sh
+"$HOME/.local/bin/echidna-web" --project /path/to/project --config /path/to/provider.toml
+```
+
+### CLI only: Release binaries
+
+If you only need the CLI, download the binary-only archive for your platform from
+the [latest Release](https://github.com/F0und-icu/echidna-agent/releases/latest).
+The current v0.0.3 assets are listed below. Check [SHA256SUMS](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/SHA256SUMS)
+before extracting an archive.
+
+| Platform | Architecture | CLI archive |
+| --- | --- | --- |
+| macOS | arm64 | [Download](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/echidna-0.0.3-aarch64-apple-darwin.tar.gz) |
+| Linux | x86_64 (glibc) | [Download](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/echidna-0.0.3-x86_64-unknown-linux-gnu.tar.gz) |
+| Windows | x86_64 | [Download](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/echidna-0.0.3-x86_64-pc-windows-msvc.tar.gz) |
+
+Archives contain only the CLI and must be downloaded and extracted manually. Use
+the source installer above for the complete Web workbench. The Linux binary is
+built on Ubuntu 24.04; compatibility with older systems has not been verified.
+Windows currently does not support subscription credential storage, stdio MCP,
+Session deletion or RSI script publication. Directory entry syncing is
+unavailable on Windows, so durability after abrupt shutdown has not been
+verified. The workbench source installer also does not support Windows. Native
+build and startup smokes do not establish full platform feature coverage.
+
+### Build only the CLI from source
 
 Install Git and Rust/rustup;
 the [toolchain](rust-toolchain.toml) pins Rust 1.93.1. Use the same terminal throughout.
 
-### 1. Build
+#### 1. Build
 
 ```sh
 git clone --branch main --single-branch https://github.com/F0und-icu/echidna-agent.git
@@ -95,7 +118,7 @@ cargo build --locked --release
 ECHIDNA_BIN="$PWD/target/release/echidna"
 ```
 
-### 2. Configure a model
+#### 2. Configure a model
 
 ```sh
 mkdir -p "$HOME/.config/echidna"
@@ -114,7 +137,7 @@ The template defaults to a 272K window: match the service's actual capacity, usi
 when explicitly supported. `.env` files are not loaded automatically. See the
 [setup guide](guides/setup.en.md) for multimodal models, MCP and subscription sign-in.
 
-### 3. Start working
+#### 3. Start working
 
 ```sh
 mkdir -p ../echidna-research
