@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_TERMS: usize = 256;
 pub(super) const MAX_NGRAM_CHARS: usize = 768;
+const NGRAM_WIDTHS: [usize; 2] = [2, 3];
 
 pub(super) fn normalized_terms(text: &str) -> Vec<String> {
     let mut terms = BTreeSet::new();
@@ -81,7 +82,7 @@ pub(super) fn exact_identifiers(text: &str) -> Vec<String> {
     values.into_iter().collect()
 }
 
-pub(super) fn ngrams(text: &str) -> BTreeSet<String> {
+fn ngram_characters(text: &str) -> Vec<char> {
     let mut characters = Vec::new();
     for raw in text.split_whitespace() {
         let value = normalize(raw);
@@ -97,13 +98,40 @@ pub(super) fn ngrams(text: &str) -> BTreeSet<String> {
             }
         }
     }
-    let mut grams = BTreeSet::new();
-    for width in [2, 3] {
-        for window in characters.windows(width) {
-            grams.insert(window.iter().collect());
-        }
-    }
-    grams
+    characters
+}
+
+pub(super) fn ngrams(text: &str) -> BTreeSet<String> {
+    let characters = ngram_characters(text);
+    let mut windows = ngram_windows(&characters).collect::<Vec<_>>();
+    windows.sort_unstable();
+    windows.dedup();
+    windows
+        .into_iter()
+        .map(|window| window.iter().collect())
+        .collect()
+}
+
+fn ngram_windows(characters: &[char]) -> impl Iterator<Item = &[char]> {
+    NGRAM_WIDTHS
+        .into_iter()
+        .flat_map(|width| characters.windows(width))
+}
+
+pub(super) fn matching_ngram_keys<'a>(
+    text: &str,
+    requested: &'a BTreeSet<String>,
+    prefix: &str,
+) -> BTreeSet<&'a String> {
+    let characters: String = ngram_characters(text).into_iter().collect();
+    requested
+        .iter()
+        .filter(|key| {
+            key.strip_prefix(prefix).is_some_and(|gram| {
+                NGRAM_WIDTHS.contains(&gram.chars().count()) && characters.contains(gram)
+            })
+        })
+        .collect()
 }
 
 struct TaskNgramToken {
@@ -512,7 +540,11 @@ pub(super) fn ngram_similarity(
 }
 
 pub(super) fn normalize(value: &str) -> String {
-    value.chars().flat_map(char::to_lowercase).collect()
+    if value.is_ascii() {
+        value.to_ascii_lowercase()
+    } else {
+        value.chars().flat_map(char::to_lowercase).collect()
+    }
 }
 
 fn looks_like_identifier(raw: &str, value: &str) -> bool {

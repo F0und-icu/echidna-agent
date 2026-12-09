@@ -46,25 +46,34 @@ where
             .map_err(RequestAuditServiceError::Audit)?;
         self.require_projection(projection, &event_id)?;
         let rendered = attempt.render().map_err(RequestAuditServiceError::Audit)?;
-        let mut published = std::collections::BTreeMap::<&[u8], PublishedAuditBlob>::new();
-        let blobs = rendered
+        let mut indexes = std::collections::BTreeMap::<&[u8], usize>::new();
+        let mut unique = Vec::new();
+        let positions = rendered
             .component_bytes()
             .map(|bytes| {
-                if let Some(blob) = published.get(bytes) {
-                    return Ok(blob.clone());
-                }
-                let blob = self
-                    .blobs
-                    .publish_bytes(bytes)
-                    .map(|stored| PublishedAuditBlob {
-                        blob_id: stored.blob_id,
-                        size_bytes: stored.size_bytes,
-                    })
-                    .map_err(RequestAuditServiceError::Blob)?;
-                published.insert(bytes, blob.clone());
-                Ok(blob)
+                *indexes.entry(bytes).or_insert_with(|| {
+                    let index = unique.len();
+                    unique.push(bytes);
+                    index
+                })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Vec<_>>();
+        let published = self
+            .blobs
+            .publish_bytes_batch(&unique)
+            .map_err(RequestAuditServiceError::Blob)?;
+        if published.len() != unique.len() {
+            return Err(RequestAuditServiceError::Audit(
+                RequestAuditError::PublishedBlobCountMismatch {
+                    expected: unique.len(),
+                    received: published.len(),
+                },
+            ));
+        }
+        let blobs = positions.into_iter().map(|index| PublishedAuditBlob {
+            blob_id: published[index].blob_id.clone(),
+            size_bytes: published[index].size_bytes,
+        });
         let manifest = rendered
             .materialize(event_id.clone(), blobs)
             .map_err(RequestAuditServiceError::Audit)?;

@@ -33,6 +33,69 @@ async fn inspect(root: &Path, paths: Value) -> Value {
     outcome.result.output
 }
 
+#[tokio::test]
+async fn filesystem_snapshot_detects_git_initialized_in_ancestor() {
+    let temp = TemporaryDirectory::new("snapshot-new-ancestor-git");
+    let child = temp.path().join("project");
+    fs::create_dir(&child).unwrap();
+    let project = Project::initialize(&child).unwrap();
+    fs::write(child.join("tracked.txt"), "fixture\n").unwrap();
+
+    let first = inspect(project.root(), json!([])).await;
+    assert_eq!(
+        first["snapshot"]["source_fingerprint"]["kind"],
+        "filesystem"
+    );
+    let hit = inspect(project.root(), json!([])).await;
+    assert_eq!(hit["status"], "hit");
+
+    git_fixture(temp.path(), &["init", "--quiet"]);
+    git_fixture(temp.path(), &["add", "--", "project/tracked.txt"]);
+    git_fixture(temp.path(), &["commit", "--quiet", "-m", "fixture"]);
+    let after_init = inspect(project.root(), json!([])).await;
+    assert_eq!(after_init["snapshot"]["source_fingerprint"]["kind"], "git");
+    assert_eq!(after_init["status"], "full_rebuild");
+    let git_hit = inspect(project.root(), json!([])).await;
+    assert_eq!(git_hit["status"], "hit");
+}
+
+#[tokio::test]
+async fn snapshot_respects_external_git_directory() {
+    const CHILD_ROOT: &str = "ECHIDNA_SNAPSHOT_GIT_TEST_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = std::path::PathBuf::from(root);
+        let output = inspect(&root, json!([])).await;
+        assert_eq!(output["snapshot"]["source_fingerprint"]["kind"], "git");
+        return;
+    }
+
+    let temp = TemporaryDirectory::new("snapshot-external-git");
+    let worktree = temp.path().join("project");
+    let repository = temp.path().join("repository");
+    fs::create_dir(&worktree).unwrap();
+    fs::create_dir(&repository).unwrap();
+    Project::initialize(&worktree).unwrap();
+    fs::write(repository.join("tracked.txt"), "fixture\n").unwrap();
+    git_fixture(&repository, &["init", "--quiet"]);
+    git_fixture(&repository, &["add", "--", "tracked.txt"]);
+    git_fixture(&repository, &["commit", "--quiet", "-m", "fixture"]);
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "freshness::snapshot_respects_external_git_directory",
+        ])
+        .env(CHILD_ROOT, &worktree)
+        .env("GIT_DIR", repository.join(".git"))
+        .env("GIT_WORK_TREE", &worktree)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn entry<'a>(output: &'a Value, path: &str) -> &'a Value {
     output["file_manifest"]["entries"]
         .as_array()

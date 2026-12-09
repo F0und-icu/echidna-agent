@@ -3434,15 +3434,15 @@ impl SessionState {
             if postings.is_none() {
                 for (index, item) in history.iter().enumerate().take(input_index) {
                     let (rendered, _) = self.task_navigation_excerpt(index, item, read)?;
-                    for key in crate::domain::retrieval::task_posting_keys(&rendered) {
-                        if keys.contains(&key) {
-                            let (tail, omitted) = rebuilt.entry(key).or_default();
-                            if tail.len() == 16 {
-                                tail.pop_front();
-                                *omitted = true;
-                            }
-                            tail.push_back(index);
+                    for key in
+                        crate::domain::retrieval::matching_task_posting_keys(&rendered, &keys)
+                    {
+                        let (tail, omitted) = rebuilt.entry(key.clone()).or_default();
+                        if tail.len() == 16 {
+                            tail.pop_front();
+                            *omitted = true;
                         }
+                        tail.push_back(index);
                     }
                 }
             }

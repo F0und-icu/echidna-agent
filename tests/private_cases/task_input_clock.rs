@@ -231,6 +231,7 @@ fn packed_postings_preserve_namespaces_pending_tail_and_incomplete_file_errors()
         .set_len(8)
         .unwrap();
     assert!(store.ordinal("history", key, 2).is_err());
+    store.release_reader();
 }
 
 #[allow(clippy::duplicate_mod)]
@@ -1427,5 +1428,159 @@ fn context_time_filter_reads_known_rfc3339_offsets_without_using_host_timezone()
         "2026-1 -05T00:00:00Z",
     ] {
         assert_eq!(unix_seconds(bad), None, "{bad}");
+    }
+}
+#[test]
+fn replay_posting_intersection_matches_complete_keys() {
+    use crate::domain::retrieval::{matching_task_posting_keys, task_posting_keys};
+    use std::collections::BTreeSet;
+
+    fn original_ngram_keys(text: &str) -> BTreeSet<String> {
+        let mut chars = Vec::new();
+        for token in text.split_whitespace() {
+            let value = token
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>();
+            let strict = value.starts_with("cve-")
+                || value.starts_with("cwe-")
+                || (value.len() >= 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+                || (value.starts_with("0x")
+                    && value.len() > 3
+                    && value[2..].bytes().all(|b| b.is_ascii_hexdigit()));
+            if !strict {
+                chars.extend(
+                    value
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .take(768 - chars.len()),
+                );
+                if chars.len() == 768 {
+                    break;
+                }
+            }
+        }
+        [2, 3]
+            .into_iter()
+            .flat_map(|width| chars.windows(width))
+            .map(|window| format!("n:{}", window.iter().collect::<String>()))
+            .collect()
+    }
+
+    let cases = [
+        "Unicode 中文 İß and symbols \\\"\n CVE-2026-12345 https://example.test/a?q=1".to_owned(),
+        (0..300)
+            .map(|i| format!("term{i:04}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        "abcAbC汉字🙂 ".repeat(180),
+        "0123456789abcdef0123456789abcdef another_Identifier foo-bar".to_owned(),
+        "a\0ab\0b CWE-79 0xabcdef 中文".to_owned(),
+        String::new(),
+    ];
+    let queries = [
+        "Find CVE-2026-12345 and 中文",
+        "term0255 汉字🙂 another_Identifier",
+        "abcAbC abcAbC",
+        "unrelated key",
+        "",
+    ];
+    for text in &cases {
+        let all = task_posting_keys(text).into_iter().collect::<BTreeSet<_>>();
+        assert_eq!(
+            all.iter()
+                .filter(|key| key.starts_with("n:"))
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            original_ngram_keys(text)
+        );
+        for query in queries {
+            let requested = task_posting_keys(query)
+                .into_iter()
+                .take(64)
+                .collect::<BTreeSet<_>>();
+            let expected = all
+                .intersection(&requested)
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            let actual = matching_task_posting_keys(text, &requested)
+                .into_iter()
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            assert_eq!(actual, expected, "query: {query:?}");
+        }
+        let requested = all.iter().take(64).cloned().collect::<BTreeSet<_>>();
+        assert_eq!(
+            matching_task_posting_keys(text, &requested)
+                .into_iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            requested
+        );
+    }
+    let alphabet: Vec<char> = "abCD09_- /汉字İß🙂\0".chars().collect();
+    let mut seed = 0x91e1_0da5_u64;
+    for _ in 0..100 {
+        let mut sample = String::new();
+        for _ in 0..320 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            sample.push(alphabet[seed as usize % alphabet.len()]);
+        }
+        let query = &sample
+            [sample.char_indices().nth(80).unwrap().0..sample.char_indices().nth(120).unwrap().0];
+        let requested = task_posting_keys(query)
+            .into_iter()
+            .take(64)
+            .collect::<BTreeSet<_>>();
+        let expected = task_posting_keys(&sample)
+            .into_iter()
+            .filter(|key| requested.contains(key))
+            .collect::<BTreeSet<_>>();
+        let actual = matching_task_posting_keys(&sample, &requested)
+            .into_iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual, expected);
+        let all_grams = task_posting_keys(&sample)
+            .into_iter()
+            .filter(|key| key.starts_with("n:"))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(all_grams, original_ngram_keys(&sample));
+    }
+    let requested = ["n:", "n:a", "n:abcd", "n:汉字🙂", "n:οσ", "n:ος"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    for text in ["汉字🙂", "ΟΣ"] {
+        let expected = task_posting_keys(text)
+            .into_iter()
+            .filter(|key| requested.contains(key))
+            .collect::<BTreeSet<_>>();
+        let actual = matching_task_posting_keys(text, &requested)
+            .into_iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual, expected);
+    }
+    assert!(task_posting_keys("ΟΣ").contains(&"n:οσ".to_owned()));
+
+    for byte in 0..=127 {
+        let text = format!("a{}z", char::from(byte));
+        let chars = text
+            .split_whitespace()
+            .flat_map(|part| part.chars().flat_map(char::to_lowercase))
+            .collect::<Vec<_>>();
+        let expected = [2, 3]
+            .into_iter()
+            .flat_map(|width| chars.windows(width))
+            .map(|window| format!("n:{}", window.iter().collect::<String>()))
+            .collect::<BTreeSet<_>>();
+        let actual = task_posting_keys(&text)
+            .into_iter()
+            .filter(|key| key.starts_with("n:"))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual, expected, "ASCII byte {byte}");
     }
 }

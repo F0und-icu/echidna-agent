@@ -25,6 +25,16 @@ pub trait ArtifactStore: Send + Sync {
     /// temporary source file merely to obtain an audited Blob reference.
     fn publish_bytes(&self, bytes: &[u8]) -> Result<StoredBlob, Self::Error>;
 
+    /// Publishes each input in order before returning any references. Stores
+    /// may share a durability barrier, but every returned Blob is durable under
+    /// that Store's existing platform contract.
+    fn publish_bytes_batch(&self, inputs: &[&[u8]]) -> Result<Vec<StoredBlob>, Self::Error> {
+        inputs
+            .iter()
+            .map(|bytes| self.publish_bytes(bytes))
+            .collect()
+    }
+
     /// Reads one previously published immutable Blob after the concrete Store
     /// revalidates its SHA-256 identity. Historical request reconstruction is
     /// the current consumer; this Port never exposes Blob filesystem paths.

@@ -791,6 +791,86 @@ async fn inspect_project_reuses_complete_cache_and_rebuilds_changed_deleted_or_c
 }
 
 #[tokio::test]
+async fn snapshot_cache_rebuilds_an_interrupted_generation() {
+    let (_root, project) = initialized_project("snapshot-interrupted-generation");
+    let source = project.root().join("alpha.txt");
+    fs::write(&source, "first generation\n").unwrap();
+    let tools = ToolRegistry::for_project(project.root());
+    let first = execute(&tools, "snapshot-first", "inspect_project", json!({})).await;
+    assert_eq!(first.result.output["status"], "full_rebuild");
+    let cache = project.root().join(".echidna/cache");
+    let marker = cache.join("project-snapshot.json");
+    let old_marker = fs::read(&marker).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    fs::write(&source, "a different second generation\n").unwrap();
+    let second = execute(&tools, "snapshot-second", "inspect_project", json!({})).await;
+    assert_eq!(second.result.output["status"], "full_rebuild");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    // A power loss may leave a previous marker with a newer manifest. It must
+    // be treated as a miss and rebuilt before the cache can report a hit.
+    fs::write(&marker, old_marker).unwrap();
+    let mixed = execute(&tools, "snapshot-mixed", "inspect_project", json!({})).await;
+    assert_eq!(mixed.result.output["status"], "full_rebuild");
+    let hit = execute(&tools, "snapshot-after-mixed", "inspect_project", json!({})).await;
+    assert_eq!(hit.result.output["status"], "hit");
+    fs::remove_file(cache.join("tool-capabilities.json")).unwrap();
+    let missing = execute(
+        &tools,
+        "snapshot-missing-member",
+        "inspect_project",
+        json!({}),
+    )
+    .await;
+    assert_eq!(missing.result.output["status"], "full_rebuild");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let original = fs::metadata(&cache).unwrap().permissions();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o555)).unwrap();
+        let control = cache.join("write-permission-control");
+        let writable = fs::write(&control, b"probe").is_ok();
+        if writable {
+            fs::remove_file(&control).unwrap();
+        }
+        fs::write(&source, "a third generation with a different size\n").unwrap();
+        let failed = execute(
+            &tools,
+            "snapshot-write-failure",
+            "inspect_project",
+            json!({}),
+        )
+        .await;
+        fs::set_permissions(&cache, original).unwrap();
+        if writable {
+            eprintln!("cache write failure control unavailable to this privileged account");
+            assert_eq!(failed.result.status, ToolResultStatus::Succeeded);
+        } else {
+            assert_eq!(failed.result.status, ToolResultStatus::Failed);
+        }
+    }
+    assert!(fs::read_dir(cache).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp")
+    }));
+}
+
+#[tokio::test]
 async fn inspect_project_never_uses_cache_to_replace_a_missing_research_fact() {
     let (_root, project) = initialized_project("snapshot-required-facts");
     fs::write(project.root().join("target.txt"), "fixture\n").unwrap();

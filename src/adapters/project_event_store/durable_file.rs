@@ -73,7 +73,10 @@ pub(crate) fn replace_durable_file(
 }
 
 #[cfg(unix)]
-fn preserve_existing_permissions(destination: &Path, temporary: &File) -> io::Result<()> {
+pub(crate) fn preserve_existing_permissions(
+    destination: &Path,
+    temporary: &File,
+) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     match fs::metadata(destination) {
@@ -86,7 +89,10 @@ fn preserve_existing_permissions(destination: &Path, temporary: &File) -> io::Re
 }
 
 #[cfg(not(unix))]
-fn preserve_existing_permissions(_destination: &Path, _temporary: &File) -> io::Result<()> {
+pub(crate) fn preserve_existing_permissions(
+    _destination: &Path,
+    _temporary: &File,
+) -> io::Result<()> {
     Ok(())
 }
 
@@ -158,6 +164,17 @@ pub(crate) fn commit_durable_temporary_file(
     destination: &Path,
 ) -> Result<(), ProjectEventStoreError> {
     let parent = destination_parent(destination)?;
+    link_synced_temporary_file(temporary_path, destination)?;
+    sync_directory(parent)
+}
+
+/// Link already-synced bytes without overwriting. The caller must sync the
+/// parent directory before treating the final name as durable.
+pub(crate) fn link_synced_temporary_file(
+    temporary_path: &Path,
+    destination: &Path,
+) -> Result<(), ProjectEventStoreError> {
+    let parent = destination_parent(destination)?;
     if temporary_path.parent() != Some(parent) {
         return Err(ProjectEventStoreError::Io {
             operation: "publish durable temporary file from another directory",
@@ -176,7 +193,7 @@ pub(crate) fn commit_durable_temporary_file(
         });
     }
     remove_durable_temporary_file_best_effort(temporary_path);
-    sync_directory(parent)
+    Ok(())
 }
 
 /// Best-effort removal for a staged file that did not obtain a final name.

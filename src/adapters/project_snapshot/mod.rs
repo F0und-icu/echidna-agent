@@ -1,20 +1,23 @@
 //! Local rebuildable project-inspection cache lifecycle.
 //!
 //! `fingerprint` owns project metadata traversal and content verification.
-//! This module owns only cache validation, durable cache persistence and the
+//! This module owns only cache validation, atomic cache publication and the
 //! fixed adapter result returned to `inspect_project`.
 
 mod fingerprint;
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
-use crate::adapters::project_event_store::{Project, replace_durable_file, sync_directory};
+use crate::adapters::project_event_store::{
+    Project, ProjectEventStoreError, create_durable_temporary_file, preserve_existing_permissions,
+    remove_durable_temporary_file_best_effort, sync_directory,
+};
 use crate::domain::snapshot::{
     FileManifest, FileManifestEntry, ProjectFingerprint, ProjectSnapshot,
     SNAPSHOT_CACHE_SCHEMA_VERSION, ToolCapabilityCache, tool_capabilities,
@@ -475,10 +478,33 @@ fn read_cache_file(path: &Path) -> Result<Option<Vec<u8>>, LocalProjectSnapshotE
 }
 
 fn replace_cache_file(path: &Path, bytes: &[u8]) -> Result<(), LocalProjectSnapshotError> {
-    replace_durable_file(path, bytes).map_err(|error| LocalProjectSnapshotError::Persist {
+    let persist_error = |error| LocalProjectSnapshotError::Persist {
         path: path.to_path_buf(),
         error: Box::new(error),
-    })
+    };
+    let parent = path.parent().expect("cache files have a parent");
+    let (mut file, temporary) = create_durable_temporary_file(parent).map_err(persist_error)?;
+    let result = preserve_existing_permissions(path, &file)
+        .and_then(|()| file.write_all(bytes))
+        .map_err(|source| ProjectEventStoreError::Io {
+            operation: "prepare atomic Snapshot cache temporary file",
+            path: temporary.clone(),
+            source,
+        });
+    drop(file);
+    if let Err(error) = result {
+        remove_durable_temporary_file_best_effort(&temporary);
+        return Err(persist_error(error));
+    }
+    if let Err(source) = fs::rename(&temporary, path) {
+        remove_durable_temporary_file_best_effort(&temporary);
+        return Err(persist_error(ProjectEventStoreError::Io {
+            operation: "atomically replace Snapshot cache file",
+            path: path.to_path_buf(),
+            source,
+        }));
+    }
+    Ok(())
 }
 
 fn encode_cache<T: Serialize>(value: &T) -> Result<Vec<u8>, LocalProjectSnapshotError> {

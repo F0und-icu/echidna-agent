@@ -40,23 +40,31 @@ pub struct ResolvedContextFragment {
     pub cache_disposition: FragmentCacheDisposition,
 }
 
+pub(crate) fn uncached_fragment_disposition(
+    cache: Option<&dyn ContextFragmentCache>,
+    policy: FragmentCachePolicy,
+) -> Option<FragmentCacheDisposition> {
+    if policy == FragmentCachePolicy::DoNotCache {
+        Some(FragmentCacheDisposition::Bypassed)
+    } else if cache.is_none() {
+        Some(FragmentCacheDisposition::Disabled)
+    } else {
+        None
+    }
+}
+
 pub fn resolve_context_fragment(
     cache: Option<&dyn ContextFragmentCache>,
     key: &ContextFragmentCacheKey,
     renderer: impl FnOnce() -> Result<ContextFragment, ContextPlannerError>,
 ) -> Result<ResolvedContextFragment, ContextCompilationError> {
-    if key.cache_policy() == FragmentCachePolicy::DoNotCache {
+    if let Some(disposition) = uncached_fragment_disposition(cache, key.cache_policy()) {
         return Ok(ResolvedContextFragment {
             fragment: renderer()?,
-            cache_disposition: FragmentCacheDisposition::Bypassed,
+            cache_disposition: disposition,
         });
     }
-    let Some(cache) = cache else {
-        return Ok(ResolvedContextFragment {
-            fragment: renderer()?,
-            cache_disposition: FragmentCacheDisposition::Disabled,
-        });
-    };
+    let cache = cache.expect("uncached disposition checked");
     if let Some(fragment) = cache.lookup(key)?
         && key.matches_fragment(&fragment)
     {

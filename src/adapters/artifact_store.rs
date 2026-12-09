@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::adapters::project_event_store::{
-    Project, ProjectEventStoreError, commit_durable_temporary_file, create_durable_temporary_file,
+    Project, ProjectEventStoreError, create_durable_temporary_file, link_synced_temporary_file,
     remove_durable_temporary_file_best_effort, sync_directory,
 };
 use crate::domain::artifacts::BlobId;
@@ -64,6 +64,7 @@ impl ArtifactStore for LocalArtifactStore {
             inspect_existing_blob(&blob_directory.join(blob_id.as_str()), &blob_id, size_bytes)?,
             ExistingBlob::Verified
         ) {
+            sync_blob_directory(&blob_directory)?;
             return Ok(StoredBlob {
                 blob_id,
                 size_bytes,
@@ -72,6 +73,42 @@ impl ArtifactStore for LocalArtifactStore {
         }
         let temporary_path = stage_bytes_once(bytes, &blob_directory)?;
         self.publish_staged(blob_directory, blob_id, size_bytes, temporary_path)
+    }
+
+    fn publish_bytes_batch(&self, inputs: &[&[u8]]) -> Result<Vec<StoredBlob>, Self::Error> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let blob_directory = self.ensure_blob_directory()?;
+        let mut stored = Vec::with_capacity(inputs.len());
+        for bytes in inputs {
+            let blob_id =
+                BlobId::new(format!("{:x}", Sha256::digest(bytes))).expect("SHA-256 is valid");
+            let size_bytes =
+                u64::try_from(bytes.len()).map_err(|_| LocalArtifactStoreError::SourceRead {
+                    path: blob_directory.clone(),
+                    source: io::Error::other("Artifact size exceeds u64"),
+                })?;
+            if matches!(
+                inspect_existing_blob(
+                    &blob_directory.join(blob_id.as_str()),
+                    &blob_id,
+                    size_bytes
+                )?,
+                ExistingBlob::Verified
+            ) {
+                stored.push(StoredBlob {
+                    blob_id,
+                    size_bytes,
+                    already_present: true,
+                });
+            } else {
+                let temporary = stage_bytes_once(bytes, &blob_directory)?;
+                stored.push(self.link_staged(&blob_directory, blob_id, size_bytes, temporary)?);
+            }
+        }
+        sync_blob_directory(&blob_directory)?;
+        Ok(stored)
     }
 
     fn read_blob(&self, blob_id: &BlobId) -> Result<Vec<u8>, Self::Error> {
@@ -225,6 +262,18 @@ impl LocalArtifactStore {
         size_bytes: u64,
         temporary_path: PathBuf,
     ) -> Result<StoredBlob, LocalArtifactStoreError> {
+        let stored = self.link_staged(&blob_directory, blob_id, size_bytes, temporary_path)?;
+        sync_blob_directory(&blob_directory)?;
+        Ok(stored)
+    }
+
+    fn link_staged(
+        &self,
+        blob_directory: &Path,
+        blob_id: BlobId,
+        size_bytes: u64,
+        temporary_path: PathBuf,
+    ) -> Result<StoredBlob, LocalArtifactStoreError> {
         let destination = blob_directory.join(blob_id.as_str());
 
         let result = (|| match inspect_existing_blob(&destination, &blob_id, size_bytes)? {
@@ -234,7 +283,7 @@ impl LocalArtifactStore {
                 already_present: true,
             }),
             ExistingBlob::Absent => {
-                match commit_durable_temporary_file(&temporary_path, &destination) {
+                match link_synced_temporary_file(&temporary_path, &destination) {
                     Ok(()) => Ok(StoredBlob {
                         blob_id,
                         size_bytes,
@@ -243,7 +292,18 @@ impl LocalArtifactStore {
                     Err(ProjectEventStoreError::Io { source, .. })
                         if source.kind() == io::ErrorKind::AlreadyExists =>
                     {
-                        inspect_existing_blob(&destination, &blob_id, size_bytes)?;
+                        if !matches!(
+                            inspect_existing_blob(&destination, &blob_id, size_bytes)?,
+                            ExistingBlob::Verified
+                        ) {
+                            return Err(LocalArtifactStoreError::ExistingBlobInspect {
+                                path: destination,
+                                source: io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    "Artifact Blob disappeared during publication",
+                                ),
+                            });
+                        }
                         Ok(StoredBlob {
                             blob_id,
                             size_bytes,
@@ -310,6 +370,13 @@ impl LocalArtifactStore {
 enum ExistingBlob {
     Absent,
     Verified,
+}
+
+fn sync_blob_directory(path: &Path) -> Result<(), LocalArtifactStoreError> {
+    sync_directory(path).map_err(|error| LocalArtifactStoreError::PersistBlobDirectory {
+        path: path.to_path_buf(),
+        error: Box::new(error),
+    })
 }
 
 impl LocalArtifactStore {

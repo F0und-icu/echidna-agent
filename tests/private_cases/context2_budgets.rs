@@ -21,6 +21,85 @@ fn capabilities(window: u32, output: Option<u32>) -> ModelCapabilities {
 }
 
 #[test]
+fn compiled_fixed_cost_agrees_with_independent_rendered_input_validation() {
+    use crate::domain::context::{
+        ContextFragment, ContextFragmentContent, ContextFragmentId, ContextFragmentPriority,
+        ContextFragmentSource, ContextPlannerError, FragmentCachePolicy,
+    };
+    use crate::domain::model::{ContentItem, ModelRequestRequirements};
+
+    let root = crate::support::TemporaryDirectory::new("fixed-cost-equivalence");
+    let tools = ToolRegistry::for_project(root.path()).specs();
+    let planner = ContextPlanner::current();
+    let caps = capabilities(272_000, None);
+    let budget = ContextBudget::new(272_000, 0, 0).unwrap();
+    let fragment = ContextFragment::new(
+        ContextFragmentId::new("required-input").unwrap(),
+        ContextFragmentSource::UserInput,
+        ContextFragmentPriority::Required,
+        FragmentCachePolicy::DoNotCache,
+        ContextFragmentContent::ContentItems {
+            items: vec![ContentItem::user_text("Unicode 中文 fixed-cost input")],
+        },
+    )
+    .unwrap();
+    for requirements in [
+        ModelRequestRequirements::default(),
+        ModelRequestRequirements {
+            hosted_image_default: true,
+            hosted_image_quality: Some("high".to_owned()),
+            ..Default::default()
+        },
+        ModelRequestRequirements {
+            hosted_image_model: Some("fixture-image-model".to_owned()),
+            ..Default::default()
+        },
+    ] {
+        let plan = planner
+            .compile(
+                vec![fragment.clone()],
+                budget,
+                &caps,
+                tools.clone(),
+                requirements.clone(),
+                None,
+            )
+            .unwrap();
+        let tokens = planner
+            .estimate_rendered_model_input(&plan.model_input())
+            .unwrap();
+        let exact = ContextBudget::new(tokens, 0, 0).unwrap();
+        assert!(
+            planner
+                .validate_rendered_model_input(&plan.model_input(), exact)
+                .is_ok()
+        );
+        let exact_plan = planner
+            .compile(
+                vec![fragment.clone()],
+                exact,
+                &caps,
+                tools.clone(),
+                requirements,
+                None,
+            )
+            .unwrap();
+        assert!(
+            planner
+                .validate_rendered_model_input(&exact_plan.model_input(), exact)
+                .is_ok()
+        );
+        assert!(matches!(
+            planner.validate_rendered_model_input(
+                &plan.model_input(),
+                ContextBudget::new(tokens - 1, 0, 0).unwrap()
+            ),
+            Err(ContextPlannerError::RenderedInputExceedsBudget { .. })
+        ));
+    }
+}
+
+#[test]
 fn capacity_failure_breakdown_uses_the_same_planner_estimates_and_keeps_error() {
     use crate::domain::artifacts::ArtifactId;
     use crate::domain::context::{

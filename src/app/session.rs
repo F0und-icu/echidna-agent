@@ -260,9 +260,9 @@ impl SessionProjection {
         let mut pending_capture = None::<EventId>;
         let mut captured_source = None::<(EventId, SessionState, String)>;
         let mut project_hash = None::<(usize, String)>;
-        let (state, mut compaction_source, current_source) = reducer
+        let (state, mut compaction_source) = reducer
             .reduce_with_compaction_source_checked(
-                project_id,
+                project_id.clone(),
                 events,
                 project_events,
                 |state, event| {
@@ -420,6 +420,22 @@ impl SessionProjection {
                     Ok(())
                 },
             )?;
+        let current_source = if let Some(last) = events.last() {
+            prefix_hash
+                .push(last)
+                .map_err(|error| source_encoding_error(last, error))?;
+            Some(
+                crate::domain::session::SessionSourceIdentity::from_reduced_events(
+                    project_id,
+                    events,
+                    project_events,
+                    &state,
+                    Some(&prefix_hash.finish()),
+                )?,
+            )
+        } else {
+            None
+        };
         if let Some(root) = state
             .latest_compaction()
             .and_then(|value| value.summary().graph_reference())
@@ -453,11 +469,6 @@ impl SessionProjection {
                 })?;
         }
         verify_protected_vision_sources(&state, blobs)?;
-        if let Some(last) = events.last() {
-            prefix_hash
-                .push(last)
-                .map_err(|error| source_encoding_error(last, error))?;
-        }
         Ok(Self {
             reducer,
             state,

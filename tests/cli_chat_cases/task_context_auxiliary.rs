@@ -235,6 +235,8 @@ fn task_posting_namespaces_keep_distinct_tasks_across_refresh_and_resume() {
 #[cfg(unix)]
 #[test]
 fn navigation_build_releases_writer_and_rejects_a_concurrent_session_append() {
+    use std::os::unix::fs::MetadataExt;
+
     struct ChildGuard(Option<std::process::Child>);
     impl Drop for ChildGuard {
         fn drop(&mut self) {
@@ -266,6 +268,15 @@ fn navigation_build_releases_writer_and_rejects_a_concurrent_session_append() {
     );
     let scratch = root.path().join("index-scratch");
     fs::create_dir(&scratch).unwrap();
+    // The rebuild removes card-data and then task-ref after taking its Session
+    // snapshot. A bounded disposable probe makes that real cleanup observable
+    // without a production synchronization hook.
+    let probe_root = TemporaryDirectory::new("navigation-cleanup-probe");
+    let probe = probe_root.path().join("probe");
+    fs::create_dir(&probe).unwrap();
+    for index in 0..1024 {
+        fs::write(probe.join(index.to_string()), b"").unwrap();
+    }
     let child = Command::new(env!("CARGO_BIN_EXE_echidna"))
         .current_dir(root.path())
         .args([
@@ -294,13 +305,16 @@ fn navigation_build_releases_writer_and_rejects_a_concurrent_session_append() {
         .unwrap();
     let pid = child.0.as_ref().unwrap().id() as libc::pid_t;
     let deadline = Instant::now() + Duration::from_secs(120);
-    let stage = loop {
-        let stage = fs::read_dir(&scratch).unwrap().find_map(|entry| {
-            let path = entry.unwrap().path().join("navigation-stage");
-            path.join("groups/0").exists().then_some(path)
+    let index = loop {
+        let index = fs::read_dir(&scratch).unwrap().find_map(|entry| {
+            let path = entry.unwrap().path();
+            (path.join("card-data").is_dir()
+                && path.join("task-ref").is_dir()
+                && path.join("semantics-offsets").is_file())
+            .then_some(path)
         });
-        if let Some(stage) = stage {
-            break stage;
+        if let Some(index) = index {
+            break index;
         }
         assert!(
             child.0.as_mut().unwrap().try_wait().unwrap().is_none(),
@@ -312,6 +326,35 @@ fn navigation_build_releases_writer_and_rejects_a_concurrent_session_append() {
         );
         thread::sleep(Duration::from_millis(1));
     };
+    let card_data = index.join("card-data");
+    // Retain the original directory handle so its inode cannot be reused
+    // while the child removes and recreates the directory.
+    let original_card_data = fs::File::open(&card_data).unwrap();
+    let initial_inode = original_card_data.metadata().unwrap().ino();
+    let recreated_card_data = || match fs::metadata(&card_data) {
+        Ok(metadata) => metadata.is_dir() && metadata.ino() != initial_inode,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => panic!("inspect navigation card directory: {error}"),
+    };
+    let sentinel = card_data.join(".navigation-test-sentinel");
+    fs::write(&sentinel, b"").unwrap();
+    let staged_probe = index.join("task-ref/probe");
+    fs::rename(&probe, &staged_probe).unwrap();
+    assert!(sentinel.is_file() && staged_probe.is_dir());
+    loop {
+        if !sentinel.exists() && recreated_card_data() && staged_probe.is_dir() {
+            break;
+        }
+        assert!(
+            child.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "child exited before navigation construction"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "navigation construction did not start"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
     // Stop only this synthetic child and confirm the stop before attempting a
     // competing append. No production hook or timing-only lock assertion.
     let mut status = 0;
@@ -321,9 +364,10 @@ fn navigation_build_releases_writer_and_rejects_a_concurrent_session_append() {
     }
     assert!(libc::WIFSTOPPED(status));
     assert!(
-        stage.exists(),
+        !sentinel.exists() && recreated_card_data() && staged_probe.is_dir(),
         "child must be stopped within navigation construction"
     );
+    drop(original_card_data);
     let mut writer = project
         .open_writer()
         .expect("navigation construction must release the Project lease");

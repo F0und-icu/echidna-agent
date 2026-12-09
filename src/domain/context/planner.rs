@@ -364,7 +364,14 @@ impl ContextPlanner {
             requirements,
             &self.renderer,
         )?;
-        self.validate_rendered_model_input(&rendered.model_input, budget)?;
+        // Rendering retains the same canonical Tool set, and requirement
+        // normalization does not change its hosted-image fields.
+        let rendered_input_tokens =
+            fixed_input_tokens.saturating_add(estimator::estimate_rendered_channels_tokens(
+                &rendered.model_input.instructions,
+                &rendered.model_input.content_items,
+            )?);
+        validate_rendered_input_tokens(rendered_input_tokens, budget)?;
         Ok(ContextPlan {
             context_fingerprint: fingerprint.clone(),
             prompt_cache_key: hash(&(
@@ -413,13 +420,7 @@ impl ContextPlanner {
         budget: ContextBudget,
     ) -> Result<(), ContextPlannerError> {
         let rendered_input_tokens = self.estimate_rendered_model_input(model_input)?;
-        if rendered_input_tokens > budget.input_token_limit() {
-            return Err(ContextPlannerError::RenderedInputExceedsBudget {
-                rendered_input_tokens,
-                input_token_limit: budget.input_token_limit(),
-            });
-        }
-        Ok(())
+        validate_rendered_input_tokens(rendered_input_tokens, budget)
     }
 
     pub(crate) fn estimate_rendered_model_input(
@@ -438,6 +439,19 @@ impl ContextPlanner {
                 &model_input.content_items,
             )?))
     }
+}
+
+fn validate_rendered_input_tokens(
+    rendered_input_tokens: u32,
+    budget: ContextBudget,
+) -> Result<(), ContextPlannerError> {
+    if rendered_input_tokens > budget.input_token_limit() {
+        return Err(ContextPlannerError::RenderedInputExceedsBudget {
+            rendered_input_tokens,
+            input_token_limit: budget.input_token_limit(),
+        });
+    }
+    Ok(())
 }
 
 fn hosted_image_tool_tokens(

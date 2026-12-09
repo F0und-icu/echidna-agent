@@ -1630,8 +1630,9 @@ impl ColdIndex {
                     tag: tag(key, records.stream_position()?, &record_bytes),
                     record: entry,
                 };
-                serde_json::to_writer(&mut *records, &frame).map_err(fail)?;
-                records.write_all(b"\n")?;
+                let mut frame_bytes = serde_json::to_vec(&frame).map_err(fail)?;
+                frame_bytes.push(b'\n');
+                records.write_all(&frame_bytes)?;
                 write_ordinal(
                     scratch,
                     key,

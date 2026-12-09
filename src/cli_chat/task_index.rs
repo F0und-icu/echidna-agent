@@ -2,7 +2,7 @@
 //! live on disk; process-local counts and cursors support incremental access.
 
 use ring::rand::SecureRandom;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -72,6 +72,8 @@ pub(super) struct TaskIndex {
     recent: VecDeque<usize>,
     stats: Cell<TaskIndexStats>,
     postings: PackedPostings,
+    semantics: Option<RefCell<File>>,
+    semantics_offsets: Option<RefCell<File>>,
 }
 
 impl Drop for TaskIndex {
@@ -79,6 +81,9 @@ impl Drop for TaskIndex {
         if let Err(error) = self.postings.close() {
             eprintln!("Task posting maintenance failed: {error}");
         }
+        self.postings.release_reader();
+        self.semantics.take();
+        self.semantics_offsets.take();
         let _ = fs::remove_dir_all(&self.directory);
     }
 }
@@ -105,10 +110,20 @@ impl TaskIndex {
             blake3::hash(&key).to_hex()
         ));
         fs::create_dir(&directory)?;
-        for name in ["card-data", "task-ref", "semantics"] {
+        for name in ["card-data", "task-ref"] {
             fs::create_dir(directory.join(name))?;
         }
         let postings = PackedPostings::new(&directory.join("postings"))?;
+        let semantics = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(directory.join("semantics"))?;
+        let semantics_offsets = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(directory.join("semantics-offsets"))?;
         Ok(Self {
             directory,
             source_identity: identity,
@@ -125,6 +140,8 @@ impl TaskIndex {
             recent: VecDeque::new(),
             stats: Cell::new(TaskIndexStats::default()),
             postings,
+            semantics: Some(RefCell::new(semantics)),
+            semantics_offsets: Some(RefCell::new(semantics_offsets)),
         })
     }
 
@@ -162,6 +179,16 @@ impl TaskIndex {
         }
         let mut postings = BTreeMap::<[u8; 32], Vec<usize>>::new();
         let mut batch_rows = 0;
+        self.semantics
+            .as_mut()
+            .expect("active index")
+            .get_mut()
+            .seek(SeekFrom::End(0))?;
+        self.semantics_offsets
+            .as_mut()
+            .expect("active index")
+            .get_mut()
+            .seek(SeekFrom::End(0))?;
         self.offset = source.visit_records(self.offset, |record| {
             if record.session != session.session_id.as_str() {
                 return Ok(());
@@ -178,15 +205,27 @@ impl TaskIndex {
             });
             let semantics = serde_json::to_vec(&(record.origin, record.class, record.authority))
                 .map_err(fail)?;
-            let mut file = OpenOptions::new().write(true).create_new(true).open(
-                self.directory
-                    .join("semantics")
-                    .join(record.ordinal.to_string()),
-            )?;
-            file.write_all(&semantics)?;
+            let offset = self
+                .semantics
+                .as_mut()
+                .expect("active index")
+                .get_mut()
+                .stream_position()?;
+            self.semantics_offsets
+                .as_mut()
+                .expect("active index")
+                .get_mut()
+                .write_all(&offset.to_le_bytes())?;
+            let mut frame = (semantics.len() as u32).to_le_bytes().to_vec();
+            frame.extend_from_slice(&semantics);
+            self.semantics
+                .as_mut()
+                .expect("active index")
+                .get_mut()
+                .write_all(&frame)?;
             self.measure(|stats| {
                 stats.cache_rows_written += 1;
-                stats.cache_bytes_written += semantics.len();
+                stats.cache_bytes_written += frame.len() + 8;
             });
             for term in crate::domain::retrieval::task_posting_keys(&text) {
                 postings
@@ -457,39 +496,6 @@ impl TaskIndex {
         Ok(())
     }
 
-    fn stage_state(&self, stage: &std::path::Path, index: usize) -> Result<(u64, bool), ChatError> {
-        let mut file = File::open(stage.join("groups").join(index.to_string()))?;
-        if file.metadata()?.len() != 16 {
-            return Err(fail("navigation group length changed"));
-        }
-        let mut bytes = [0; 16];
-        file.read_exact(&mut bytes)?;
-        self.measure(|stats| stats.navigation_stage_read_bytes += bytes.len());
-        let count = u64::from_le_bytes(bytes[..8].try_into().expect("fixed width"));
-        let boundary = u64::from_le_bytes(bytes[8..16].try_into().expect("fixed width"));
-        match boundary {
-            0 => Ok((count, false)),
-            1 => Ok((count, true)),
-            _ => Err(fail("navigation boundary state changed")),
-        }
-    }
-
-    fn write_stage_state(
-        &self,
-        stage: &std::path::Path,
-        index: usize,
-        count: u64,
-        boundary: bool,
-    ) -> Result<(), ChatError> {
-        let mut bytes = [0; 16];
-        bytes[..8].copy_from_slice(&count.to_le_bytes());
-        bytes[8..].copy_from_slice(&u64::from(boundary).to_le_bytes());
-        let mut file = File::create(stage.join("groups").join(index.to_string()))?;
-        file.write_all(&bytes)?;
-        self.measure(|stats| stats.navigation_stage_write_bytes += 16);
-        Ok(())
-    }
-
     fn rebuild(
         &mut self,
         state: &SessionState,
@@ -512,99 +518,42 @@ impl TaskIndex {
         self.last_card = None;
         self.last_anchor = None;
         self.recent.clear();
-        let stage = self.directory.join("navigation-stage");
-        fs::create_dir(&stage)?;
-        fs::create_dir(stage.join("positions"))?;
-        fs::create_dir(stage.join("selections"))?;
-        fs::create_dir(stage.join("groups"))?;
+        let mut positions = BTreeMap::new();
         for (ordinal, (id, _)) in state.history_items_with_event_ids().enumerate() {
-            let bytes = (ordinal as u64).to_le_bytes();
-            let mut file = OpenOptions::new().write(true).create_new(true).open(
-                stage
-                    .join("positions")
-                    .join(blake3::hash(id.as_str().as_bytes()).to_hex().as_str()),
-            )?;
-            file.write_all(&bytes)?;
-            self.measure(|stats| stats.navigation_stage_write_bytes += 8);
-            self.write_stage_state(&stage, ordinal, 0, false)?;
+            if positions.insert(id, ordinal).is_some() {
+                return Err(fail("duplicate navigation position"));
+            }
         }
-        let selection_count = Cell::new(0usize);
-        let boundary_count = Cell::new(0usize);
+        let groups = RefCell::new(BTreeMap::<usize, (Vec<usize>, bool)>::new());
         let cursor = state.task_navigation_rebuild_sources(
             input,
             |id| {
-                let digest = blake3::hash(id.as_str().as_bytes());
-                let mut file = File::open(stage.join("positions").join(digest.to_hex().as_str()))
-                    .map_err(domain_error)?;
-                let mut bytes = [0; 8];
-                file.read_exact(&mut bytes).map_err(domain_error)?;
-                self.measure(|stats| stats.navigation_stage_read_bytes += 8);
-                let ordinal = usize::try_from(u64::from_le_bytes(bytes)).map_err(domain_error)?;
-                if file.metadata().map_err(domain_error)?.len() != 8
-                    || state
-                        .history_items_with_event_ids()
-                        .nth(ordinal)
-                        .map(|(value, _)| value)
-                        != Some(id)
-                {
-                    return Err(domain_error("navigation position changed"));
-                }
-                Ok(ordinal)
+                positions
+                    .get(id)
+                    .copied()
+                    .ok_or_else(|| domain_error("navigation position is absent"))
             },
             |index, selection| {
-                let mut file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(stage.join("selections").join(index.to_string()))
-                    .map_err(domain_error)?;
-                let position = file.metadata().map_err(domain_error)?.len();
-                let mut bytes = [0; 16];
-                bytes[..8].copy_from_slice(&(selection as u64).to_le_bytes());
-                bytes[8..].copy_from_slice(&position.to_le_bytes());
-                file.write_all(&bytes).map_err(domain_error)?;
-                self.measure(|stats| stats.navigation_stage_write_bytes += 16);
-                let (count, boundary) = self.stage_state(&stage, index).map_err(domain_error)?;
-                self.write_stage_state(&stage, index, count + 1, boundary)
-                    .map_err(domain_error)?;
-                selection_count.set(selection_count.get() + 1);
+                groups
+                    .borrow_mut()
+                    .entry(index)
+                    .or_default()
+                    .0
+                    .push(selection);
                 Ok(())
             },
             |index| {
-                let (count, boundary) = self.stage_state(&stage, index).map_err(domain_error)?;
-                if !boundary {
-                    self.write_stage_state(&stage, index, count, true)
-                        .map_err(domain_error)?;
-                    boundary_count.set(boundary_count.get() + 1);
-                }
+                groups.borrow_mut().entry(index).or_default().1 = true;
                 Ok(())
             },
         )?;
-        let mut seen_selections = 0u64;
-        let mut seen_boundaries = 0usize;
+        let mut groups = groups.into_inner();
         for (index, _) in state.history_items_with_event_ids().enumerate() {
-            let (count, boundary) = self.stage_state(&stage, index)?;
-            seen_selections += count;
-            seen_boundaries += usize::from(boundary);
-            let path = stage.join("selections").join(index.to_string());
-            if count != 0 {
-                let mut file = File::open(path)?;
-                let length = file.metadata()?.len();
-                if length != count * 16 {
-                    return Err(fail("navigation selection length changed"));
-                }
+            let (selections, boundary) = groups.remove(&index).unwrap_or_default();
+            if !selections.is_empty() {
                 let mut slot = 0;
                 let mut anchor = None;
-                for position in (0..length).step_by(16) {
-                    let mut bytes = [0; 16];
-                    file.read_exact(&mut bytes)?;
-                    self.measure(|stats| stats.navigation_stage_read_bytes += 16);
-                    if u64::from_le_bytes(bytes[8..].try_into().expect("fixed width")) != position {
-                        return Err(fail("navigation selection changed"));
-                    }
-                    let selection = usize::try_from(u64::from_le_bytes(
-                        bytes[..8].try_into().expect("fixed width"),
-                    ))
-                    .map_err(fail)?;
+                for selection in selections {
                     anchor = Some(state.task_navigation_rebuild_selection(
                         index,
                         selection,
@@ -650,12 +599,6 @@ impl TaskIndex {
                 self.append_anchor(index, &card.reference)?;
             }
         }
-        if seen_selections != selection_count.get() as u64
-            || seen_boundaries != boundary_count.get()
-        {
-            return Err(fail("navigation group totals changed"));
-        }
-        fs::remove_dir_all(stage)?;
         self.cursor = cursor;
         self.initialized = true;
         Ok(())
@@ -793,13 +736,28 @@ impl TaskNavigationAccess for TaskIndexView<'_> {
         &self,
         index: usize,
     ) -> Result<Option<crate::domain::session::HistorySourceSemantics>, SessionError> {
-        let path = self
+        let mut offsets = self
             .index
-            .directory
-            .join("semantics")
-            .join(index.to_string());
-        let mut file = File::open(path).map_err(domain_error)?;
-        let length = file.metadata().map_err(domain_error)?.len();
+            .semantics_offsets
+            .as_ref()
+            .expect("active index")
+            .borrow_mut();
+        offsets
+            .seek(SeekFrom::Start(index as u64 * 8))
+            .map_err(domain_error)?;
+        let mut offset = [0; 8];
+        offsets.read_exact(&mut offset).map_err(domain_error)?;
+        let mut file = self
+            .index
+            .semantics
+            .as_ref()
+            .expect("active index")
+            .borrow_mut();
+        file.seek(SeekFrom::Start(u64::from_le_bytes(offset)))
+            .map_err(domain_error)?;
+        let mut length = [0; 4];
+        file.read_exact(&mut length).map_err(domain_error)?;
+        let length = u32::from_le_bytes(length);
         if !(1..=4096).contains(&length) {
             return Err(domain_error("source semantics size changed"));
         }
@@ -807,7 +765,7 @@ impl TaskNavigationAccess for TaskIndexView<'_> {
         file.read_exact(&mut bytes).map_err(domain_error)?;
         self.index.measure(|stats| {
             stats.semantics_rows_read += 1;
-            stats.semantics_bytes_read += bytes.len();
+            stats.semantics_bytes_read += bytes.len() + 12;
         });
         let (origin, class, authority) = serde_json::from_slice(&bytes).map_err(domain_error)?;
         Ok(Some(crate::domain::session::HistorySourceSemantics {

@@ -24,6 +24,9 @@ pub(super) struct FirstLevel {
 
 pub(super) fn first_level(project: &Project) -> Result<FirstLevel, LocalProjectSnapshotError> {
     let root = project.root();
+    if definitely_not_git(root) {
+        return filesystem_first_level(project);
+    }
     match run_git(root, ["rev-parse", "--is-inside-work-tree"]) {
         Ok(output) if output.trim() == "true" => {
             let mut control_entries = Vec::new();
@@ -107,22 +110,46 @@ pub(super) fn first_level(project: &Project) -> Result<FirstLevel, LocalProjectS
                 entries: None,
             })
         }
-        Ok(_) | Err(_) => {
-            let entries = collect_entries(project)?;
-            let facts_hash = facts_metadata_hash(&entries);
-            Ok(FirstLevel {
-                fingerprint: ProjectFingerprint {
-                    kind: ProjectFingerprintKind::Filesystem,
-                    digest: hash_parts([
-                        root.as_os_str().as_encoded_bytes(),
-                        facts_hash.as_bytes(),
-                    ]),
-                    cacheable: true,
-                },
-                entries: Some(entries),
-            })
-        }
+        Ok(_) | Err(_) => filesystem_first_level(project),
     }
+}
+
+fn filesystem_first_level(project: &Project) -> Result<FirstLevel, LocalProjectSnapshotError> {
+    let entries = collect_entries(project)?;
+    let facts_hash = facts_metadata_hash(&entries);
+    Ok(FirstLevel {
+        fingerprint: ProjectFingerprint {
+            kind: ProjectFingerprintKind::Filesystem,
+            digest: hash_parts([
+                project.root().as_os_str().as_encoded_bytes(),
+                facts_hash.as_bytes(),
+            ]),
+            cacheable: true,
+        },
+        entries: Some(entries),
+    })
+}
+
+fn definitely_not_git(root: &Path) -> bool {
+    if [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some())
+        || !fs::canonicalize(root).is_ok_and(|canonical| canonical == root)
+    {
+        return false;
+    }
+    // A worktree has a .git entry, while a bare repository has HEAD. Check
+    // every physical ancestor on each refresh, including dangling symlinks.
+    root.ancestors().all(|ancestor| {
+        [".git", "HEAD"].iter().all(|name| {
+            matches!(fs::symlink_metadata(ancestor.join(name)), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        })
+    })
 }
 
 pub(super) fn collect_entries(

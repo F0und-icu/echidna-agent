@@ -25,6 +25,92 @@ fn artifact_pages_reuse_verification_but_detect_same_length_rewrites() {
 }
 
 #[test]
+fn blob_batch_preserves_order_conflicts_and_existing_name_recovery() {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let root = TemporaryDirectory::new("blob-batch-publication");
+    let project = Project::initialize(root.path()).unwrap();
+    let store = LocalArtifactStore::for_project(&project);
+    let blobs = root.path().join(".echidna/artifacts/blobs/sha256");
+    let first = b"first batch blob";
+    let second = b"second batch blob";
+    let results = store.publish_bytes_batch(&[first, second, first]).unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].blob_id, results[2].blob_id);
+    assert_ne!(results[0].blob_id, results[1].blob_id);
+    assert!(!results[0].already_present);
+    assert!(!results[1].already_present);
+    assert!(results[2].already_present);
+    assert_eq!(store.read_blob(&results[0].blob_id).unwrap(), first);
+    assert_eq!(store.read_blob(&results[1].blob_id).unwrap(), second);
+
+    let orphan = b"orphan before a batch failure";
+    let conflict = b"expected conflict blob";
+    let conflict_path = blobs.join(format!("{:x}", Sha256::digest(conflict)));
+    std::fs::write(&conflict_path, b"different bytes").unwrap();
+    assert!(store.publish_bytes_batch(&[orphan, conflict]).is_err());
+    let recovered = store.publish_bytes(orphan).unwrap();
+    assert!(recovered.already_present);
+    assert_eq!(store.read_blob(&recovered.blob_id).unwrap(), orphan);
+
+    // Another publisher has synced the file and linked its final name but has
+    // not yet completed its directory barrier. An observer must verify that
+    // existing name and finish its own barrier before returning success.
+    let racing = b"linked before the original publisher finishes";
+    let destination = blobs.join(format!("{:x}", Sha256::digest(racing)));
+    let temporary = blobs.join("race-staged-file");
+    let (linked_tx, linked_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut file = std::fs::File::create(&temporary).unwrap();
+        file.write_all(racing).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        std::fs::hard_link(&temporary, destination).unwrap();
+        linked_tx.send(()).unwrap();
+        done_rx.recv().unwrap();
+        std::fs::remove_file(temporary).unwrap();
+    });
+    linked_rx.recv().unwrap();
+    let observed = store.publish_bytes(racing).unwrap();
+    assert!(observed.already_present);
+    assert_eq!(store.read_blob(&observed.blob_id).unwrap(), racing);
+    done_tx.send(()).unwrap();
+    worker.join().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let original = std::fs::metadata(&blobs).unwrap().permissions();
+        std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let directory_openable = std::fs::File::open(&blobs).is_ok();
+        let existing_single = store.publish_bytes(first);
+        let existing_batch = store.publish_bytes_batch(&[first]);
+        let new_single = store.publish_bytes(b"directory sync failure control");
+        std::fs::set_permissions(&blobs, original).unwrap();
+        if directory_openable {
+            eprintln!(
+                "directory permission failure control unavailable to this privileged account"
+            );
+            assert!(existing_single.is_ok());
+            assert!(existing_batch.is_ok());
+            assert!(new_single.is_ok());
+        } else {
+            assert!(existing_single.is_err());
+            assert!(existing_batch.is_err());
+            assert!(new_single.is_err());
+        }
+    }
+    assert!(std::fs::read_dir(blobs).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")
+    }));
+}
+
+#[test]
 fn resume_checks_current_sources_without_auditing_retired_requests() {
     use crate::app::session::SessionProjection;
     use crate::domain::{
@@ -111,6 +197,8 @@ fn resume_checks_current_sources_without_auditing_retired_requests() {
     let (source, _) =
         crate::domain::session::SessionSourceIdentity::from_events(id.clone(), &events, &[])
             .unwrap();
+    assert_eq!(full.current_source(), Some(&source));
+    assert_eq!(recent.current_source(), Some(&source));
     assert_eq!(
         full.task_source_identity(
             id.clone(),

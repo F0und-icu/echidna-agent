@@ -32,23 +32,64 @@ pub(crate) fn task_query_source_span_bound(query: &str) -> usize {
         .saturating_mul(4)
 }
 
+const IDENTIFIER_KEY_PREFIX: &str = "i:";
+const TERM_KEY_PREFIX: &str = "t:";
+const NGRAM_KEY_PREFIX: &str = "n:";
+
 /// The posting vocabulary uses the same normalization as task ranking. The
 /// prefix distinguishes identifiers, lexical terms and character n-grams.
 pub(crate) fn task_posting_keys(text: &str) -> Vec<String> {
     normalize::identifiers(text)
         .into_iter()
-        .map(|key| format!("i:{key}"))
+        .map(|key| format!("{IDENTIFIER_KEY_PREFIX}{key}"))
         .chain(
             normalize::normalized_terms(text)
                 .into_iter()
-                .map(|key| format!("t:{key}")),
+                .map(|key| format!("{TERM_KEY_PREFIX}{key}")),
         )
         .chain(
             normalize::ngrams(text)
                 .into_iter()
-                .map(|key| format!("n:{key}")),
+                .map(|key| format!("{NGRAM_KEY_PREFIX}{key}")),
         )
         .collect()
+}
+
+/// Return only requested posting keys, preserving the same normalization and
+/// bounds as the complete posting-key producer.
+pub(crate) fn matching_task_posting_keys<'a>(
+    text: &str,
+    requested: &'a std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<&'a String> {
+    let mut found = std::collections::BTreeSet::new();
+    if requested
+        .iter()
+        .any(|key| key.starts_with(IDENTIFIER_KEY_PREFIX))
+    {
+        for value in normalize::identifiers(text) {
+            if let Some(key) = requested.get(format!("{IDENTIFIER_KEY_PREFIX}{value}").as_str()) {
+                found.insert(key);
+            }
+        }
+    }
+    if requested.iter().any(|key| key.starts_with(TERM_KEY_PREFIX)) {
+        for value in normalize::normalized_terms(text) {
+            if let Some(key) = requested.get(format!("{TERM_KEY_PREFIX}{value}").as_str()) {
+                found.insert(key);
+            }
+        }
+    }
+    if requested
+        .iter()
+        .any(|key| key.starts_with(NGRAM_KEY_PREFIX))
+    {
+        found.extend(normalize::matching_ngram_keys(
+            text,
+            requested,
+            NGRAM_KEY_PREFIX,
+        ));
+    }
+    found
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

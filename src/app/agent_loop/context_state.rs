@@ -1523,6 +1523,16 @@ fn push_cached_fragment(
     capabilities: &ModelCapabilities,
     budget: ContextBudget,
 ) -> Result<(), AgentLoopError> {
+    // Neither path can consume a key; the ContextFragment itself has already
+    // been constructed and validated by its producer.
+    if let Some(disposition) = crate::app::context_compilation::uncached_fragment_disposition(
+        cache,
+        fragment.cache_policy(),
+    ) {
+        cache_summary.record(disposition);
+        fragments.push(fragment);
+        return Ok(());
+    }
     let cache_key = planner.fragment_cache_key(
         fragment.id().clone(),
         fragment.source(),

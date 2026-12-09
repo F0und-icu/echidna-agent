@@ -570,6 +570,26 @@ fn do_not_cache_bypasses_lookup_and_store() {
 }
 
 #[test]
+fn disabled_cache_retains_bypass_priority_and_rendered_fragment() {
+    for (policy, expected) in [
+        (
+            FragmentCachePolicy::ContentAddressed,
+            FragmentCacheDisposition::Disabled,
+        ),
+        (
+            FragmentCachePolicy::DoNotCache,
+            FragmentCacheDisposition::Bypassed,
+        ),
+    ] {
+        let fragment = fragment("input", ContextFragmentSource::UserInput, policy);
+        let key = default_key(&fragment);
+        let resolved = resolve_context_fragment(None, &key, || Ok(fragment.clone())).unwrap();
+        assert_eq!(resolved.fragment, fragment);
+        assert_eq!(resolved.cache_disposition, expected);
+    }
+}
+
+#[test]
 fn cache_directory_regular_file_is_a_typed_filesystem_error() {
     let (_root, project) = initialized_project("fragment-cache-directory-error");
     let cache = LocalFragmentCache::for_project(&project);

@@ -722,6 +722,47 @@ fn request_audit_blob_and_event_failures_never_apply_a_partial_audit_fact() {
 }
 
 #[test]
+fn request_audit_rejects_a_batch_with_missing_results_before_append() {
+    struct ShortBatch;
+    impl ArtifactStore for ShortBatch {
+        type Error = BlobFailure;
+        fn publish_file(&self, _: &std::path::Path) -> Result<StoredBlob, Self::Error> {
+            unreachable!()
+        }
+        fn publish_bytes(&self, _: &[u8]) -> Result<StoredBlob, Self::Error> {
+            unreachable!()
+        }
+        fn publish_bytes_batch(&self, _: &[&[u8]]) -> Result<Vec<StoredBlob>, Self::Error> {
+            Ok(Vec::new())
+        }
+        fn read_blob(&self, _: &BlobId) -> Result<Vec<u8>, Self::Error> {
+            unreachable!()
+        }
+    }
+    let blobs = ShortBatch;
+    let service = RequestAuditService::new(&blobs, run_context("project-left").binding().clone());
+    let mut session = projection();
+    let mut sink = RecordingSink::default();
+    assert!(matches!(
+        service.record(
+            attempt(
+                &run_context("project-left"),
+                input("instructions", "user input")
+            ),
+            EventId::new("short-batch"),
+            OccurredAt::new("2026-08-23T00:00:01Z"),
+            &mut session,
+            &mut sink,
+        ),
+        Err(RequestAuditServiceError::Audit(
+            RequestAuditError::PublishedBlobCountMismatch { .. }
+        ))
+    ));
+    assert!(session.state().request_audits().is_empty());
+    assert!(sink.events.is_empty());
+}
+
+#[test]
 fn request_audit_is_project_and_session_isolated_and_never_serializes_transport_or_credential_metadata()
  {
     let left_blobs = MemoryBlobStore::default();

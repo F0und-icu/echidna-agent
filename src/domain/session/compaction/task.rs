@@ -62,15 +62,16 @@ impl SessionSourceIdentity {
         project_events: &[EventEnvelope<Value>],
     ) -> Result<(Self, SessionState), SessionError> {
         let state = SessionReducer.reduce(events.iter().cloned())?;
-        let source = Self::from_reduced_events(project_id, events, project_events, &state)?;
+        let source = Self::from_reduced_events(project_id, events, project_events, &state, None)?;
         Ok((source, state))
     }
 
-    pub(in crate::domain::session) fn from_reduced_events(
+    pub(crate) fn from_reduced_events(
         project_id: ProjectId,
         events: &[EventEnvelope<Value>],
         project_events: &[EventEnvelope<Value>],
         state: &SessionState,
+        current_session_hash: Option<&str>,
     ) -> Result<Self, SessionError> {
         let last = events
             .last()
@@ -97,9 +98,14 @@ impl SessionSourceIdentity {
             event_type: crate::domain::events::EventType::new(super::COMPACTION_CREATED_EVENT_TYPE),
             message: error.to_string(),
         };
-        let session_hashes =
+        let session_hashes = if state.compaction_samples().is_empty()
+            && let Some(hash) = current_session_hash
+        {
+            BTreeMap::from([(events.len(), hash.to_owned())])
+        } else {
             crate::domain::canonical_json::canonical_array_prefix_hashes(events, &session_lengths)
-                .map_err(encoding_error)?;
+                .map_err(encoding_error)?
+        };
         let project_hashes = crate::domain::canonical_json::canonical_array_prefix_hashes(
             project_events,
             &project_lengths,
@@ -565,14 +571,7 @@ impl SessionReducer {
         events: &[EventEnvelope<Value>],
         project_events: &[EventEnvelope<Value>],
         mut check: impl FnMut(&SessionState, &EventEnvelope<Value>) -> Result<(), SessionError>,
-    ) -> Result<
-        (
-            SessionState,
-            Option<TaskCompactionValidationFacts>,
-            Option<SessionSourceIdentity>,
-        ),
-        SessionError,
-    > {
+    ) -> Result<(SessionState, Option<TaskCompactionValidationFacts>), SessionError> {
         let source = events
             .iter()
             .rev()
@@ -621,22 +620,12 @@ impl SessionReducer {
                 )?);
             }
         }
-        let current = if events.is_empty() {
-            None
-        } else {
-            Some(SessionSourceIdentity::from_reduced_events(
-                project_id,
-                events,
-                project_events,
-                &state,
-            )?)
-        };
         if source.is_some() && checkpoint.is_none() {
             return Err(invalid_task(
                 "Summary source watermark is absent from its strict Session replay",
             ));
         }
-        Ok((state, checkpoint, current))
+        Ok((state, checkpoint))
     }
 }
 

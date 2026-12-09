@@ -24,7 +24,7 @@ struct Pending {
 
 pub(super) struct PackedPostings {
     entries: BTreeMap<(String, [u8; 32]), Vec<Segment>>,
-    reader: RefCell<File>,
+    reader: Option<RefCell<File>>,
     sender: Option<mpsc::SyncSender<Arc<[u8]>>>,
     worker: Option<JoinHandle<()>>,
     published: Arc<Mutex<Result<u64, String>>>,
@@ -61,7 +61,7 @@ impl PackedPostings {
             })?;
         Ok(Self {
             entries: BTreeMap::new(),
-            reader: RefCell::new(reader),
+            reader: Some(RefCell::new(reader)),
             sender: Some(sender),
             worker: Some(worker),
             published,
@@ -178,7 +178,11 @@ impl PackedPostings {
         let published = self.discard_published()?;
         let mut bytes = [0; 8];
         if offset < published {
-            let mut file = self.reader.borrow_mut();
+            let mut file = self
+                .reader
+                .as_ref()
+                .expect("active posting reader")
+                .borrow_mut();
             file.seek(SeekFrom::Start(offset))?;
             file.read_exact(&mut bytes)?;
         } else if offset >= self.queued {
@@ -204,6 +208,10 @@ impl PackedPostings {
                 .map_err(|_| io::Error::other("posting writer panicked"))?;
         }
         self.published_bytes().map(|_| ())
+    }
+
+    pub(super) fn release_reader(&mut self) {
+        self.reader.take();
     }
 }
 
