@@ -44,6 +44,9 @@ pub(super) struct ContextCompilationInput<'a> {
     pub(super) cache: Option<&'a dyn ContextFragmentCache>,
     pub(super) budget: ContextBudget,
     pub(super) capabilities: &'a ModelCapabilities,
+    pub(super) hosted_image_default: bool,
+    pub(super) hosted_image_model: Option<&'a str>,
+    pub(super) hosted_image_quality: Option<&'a str>,
     pub(super) tool_specs: &'a [ToolSpec],
     pub(super) prior_manifest: Option<&'a FullLogicalManifest>,
     pub(super) correction_feedback: &'a [ContextFragment],
@@ -168,7 +171,8 @@ impl SelectedHistory {
         let mut provenance = BTreeMap::new();
         for source in history {
             let artifacts = match &source.item {
-                ContentItem::ImageArtifact { artifact_id, .. } => vec![artifact_id.clone()],
+                ContentItem::ImageArtifact { artifact_id, .. }
+                | ContentItem::AudioArtifact { artifact_id, .. } => vec![artifact_id.clone()],
                 _ => Vec::new(),
             };
             let references = task_source_references(
@@ -1034,6 +1038,9 @@ pub(super) fn compile_context(
         cache,
         budget,
         capabilities,
+        hosted_image_default,
+        hosted_image_model,
+        hosted_image_quality,
         tool_specs,
         prior_manifest,
         correction_feedback,
@@ -1190,7 +1197,12 @@ pub(super) fn compile_context(
             budget,
             capabilities,
             tool_specs.to_vec(),
-            ModelRequestRequirements::default(),
+            ModelRequestRequirements {
+                hosted_image_default,
+                hosted_image_model: hosted_image_model.map(str::to_owned),
+                hosted_image_quality: hosted_image_quality.map(str::to_owned),
+                ..ModelRequestRequirements::default()
+            },
             prior_manifest,
             breakdown,
         )?
@@ -1200,7 +1212,12 @@ pub(super) fn compile_context(
             budget,
             capabilities,
             tool_specs.to_vec(),
-            ModelRequestRequirements::default(),
+            ModelRequestRequirements {
+                hosted_image_default,
+                hosted_image_model: hosted_image_model.map(str::to_owned),
+                hosted_image_quality: hosted_image_quality.map(str::to_owned),
+                ..ModelRequestRequirements::default()
+            },
             prior_manifest,
         )?
     };

@@ -85,6 +85,38 @@ ECHIDNA_BIN="$HOME/.local/bin/echidna"
 "$ECHIDNA_BIN" --config /path/to/provider.toml chat
 ```
 
+## 图片与音频
+
+本源码版本支持在 Chat 中使用 `/image <路径>` 和 `/audio <路径>` 添加本地文件，
+并通过显式配置的 Provider 生成、编辑图片，合成语音或转写音频。Web 工作台可展示
+持久化的图片和音频；重新打开 Session 时继续使用原有 Artifact。
+
+媒体操作不会从模型名称自动推断。下面是在现有配置中添加的选择项示例；各 mapping
+须先按[配置模板](examples/README.md)定义完整字段，并仅声明对应模型实际支持的能力：
+
+```toml
+[agent_profiles.default.media]
+hosted_image_model = "your-hosted-image-model"  # primary mapping: hosted_image_generation = true
+hosted_image_quality = "low"                    # optional: auto, low, medium, high
+image_provider = "primary"
+image_model = "your-image-model"
+image_capability_mapping = "image-mapping"      # image_generation and/or image_edit
+speech_provider = "primary"
+speech_model = "your-speech-model"
+speech_capability_mapping = "speech-mapping"    # speech_generation = true
+transcription_provider = "primary"
+transcription_model = "your-transcription-model"
+transcription_capability_mapping = "audio-mapping" # audio_transcription = true
+```
+
+可只填写需要的操作。独立图片、语音和转写端点使用所选 Provider 的 API Key，
+订阅连接不自动获得这些端点能力；实际模型、格式与权限以服务方支持为准。
+专用图片输出支持 PNG/JPEG，语音支持 MP3、WAV、Opus、AAC 和 FLAC。请求记录显示
+实际返回的用量；服务方未返回时不会当作零。生成图片单文件限 32 MiB，本地音频
+输入限 25 MiB，音频格式需与扩展名相符。以上能力以本源码版本为准，已发布的
+v0.0.3 二进制不包含本次更改。
+旧版程序无法读取新的媒体事件；包含这些事件的 Session 不应使用旧版恢复。
+
 ## 系统图
 
 独立 CLI 从一个 Session 开始。需要时，Web 可在进程外用共享任务图协调多个子 Session；

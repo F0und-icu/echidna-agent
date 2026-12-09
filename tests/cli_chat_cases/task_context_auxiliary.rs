@@ -406,7 +406,8 @@ fn seed_large_artifact_metadata(
             size_bytes: bytes.len() as u64,
             source_path: format!("fixture-{id}"),
             created_by_event_id: EventId::new(format!("research-{label}")),
-            produced_by_tool_call_id: ToolCallId::new(format!("call-{id}")),
+            produced_by_tool_call_id: Some(ToolCallId::new(format!("call-{id}"))),
+            provider_sample: None,
             scope: ArtifactScope::Session {
                 session_id: StreamId::new(session),
             },
@@ -790,7 +791,8 @@ fn small_search_budget_preserves_hits_and_empty_memory_identifier() {
             size_bytes: artifact_text.len() as u64,
             source_path: "small-budget-source.txt".to_owned(),
             created_by_event_id: EventId::new("research-01"),
-            produced_by_tool_call_id: ToolCallId::new("small-budget-call"),
+            produced_by_tool_call_id: Some(ToolCallId::new("small-budget-call")),
+            provider_sample: None,
             scope: ArtifactScope::Session {
                 session_id: StreamId::new(&prior),
             },
@@ -1078,7 +1080,8 @@ fn artifact_structured_media_types_read_and_search_original_body() {
             size_bytes: body.len() as u64,
             source_path: format!("{id}.dat"),
             created_by_event_id: EventId::new(format!("research-{label}")),
-            produced_by_tool_call_id: ToolCallId::new(format!("{id}-call")),
+            produced_by_tool_call_id: Some(ToolCallId::new(format!("{id}-call"))),
+            provider_sample: None,
             scope: ArtifactScope::Session {
                 session_id: StreamId::new(&prior),
             },
@@ -1613,7 +1616,8 @@ fn unicode_lowercase_source_spans_cross_window_and_segment_boundaries() {
             size_bytes: source.len() as u64,
             source_path: "unicode-window.txt".to_owned(),
             created_by_event_id: EventId::new("research-01"),
-            produced_by_tool_call_id: ToolCallId::new("unicode-window-call"),
+            produced_by_tool_call_id: Some(ToolCallId::new("unicode-window-call")),
+            provider_sample: None,
             scope: ArtifactScope::Session {
                 session_id: StreamId::new(&prior),
             },

@@ -529,6 +529,9 @@ pub(crate) fn compile_captured_task_context<'a>(
         cache: None,
         budget: planner.default_budget(&capture.common.capabilities)?,
         capabilities: &capture.common.capabilities,
+        hosted_image_default: compile.hosted_image_default,
+        hosted_image_model: compile.hosted_image_model.as_deref(),
+        hosted_image_quality: compile.hosted_image_quality.as_deref(),
         tool_specs: &compile.tool_specs,
         prior_manifest: None,
         correction_feedback: &correction_feedback,
@@ -730,6 +733,9 @@ pub(crate) fn compile_following_task_context(
         cache: None,
         budget: planner.default_budget(&capture.common.capabilities)?,
         capabilities: &capture.common.capabilities,
+        hosted_image_default: compile.hosted_image_default,
+        hosted_image_model: compile.hosted_image_model.as_deref(),
+        hosted_image_quality: compile.hosted_image_quality.as_deref(),
         tool_specs: tools.advertised_specs(),
         prior_manifest: None,
         correction_feedback: &feedback,
@@ -947,6 +953,9 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
                 .protected_input
                 .all_without_active(boundary.input_provenance, self.history.items())?;
             let compile = crate::domain::session::TaskCompileCapture {
+                hosted_image_default: self.provider.hosted_image_default(),
+                hosted_image_model: self.provider.hosted_image_model().map(str::to_owned),
+                hosted_image_quality: self.provider.hosted_image_quality().map(str::to_owned),
                 selection_prompt_version: Some(4),
                 selection_reasoning_effort: actual_selection_capabilities.as_ref().and_then(
                     |capabilities| {
@@ -1225,6 +1234,9 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
                 cache: self.fragment_cache.as_deref(),
                 budget: self.context_planner.default_budget(&capabilities)?,
                 capabilities: &capabilities,
+                hosted_image_default: self.provider.hosted_image_default(),
+                hosted_image_model: self.provider.hosted_image_model(),
+                hosted_image_quality: self.provider.hosted_image_quality(),
                 tool_specs: boundary.tool_plan.advertised_specs(),
                 prior_manifest: keeps_epoch
                     .then(|| {

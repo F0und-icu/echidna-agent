@@ -203,6 +203,12 @@ pub type ModelEventStream =
 pub trait PreparedModelRequest {
     fn stream(&self) -> Result<ModelEventStream, ModelProviderError>;
 
+    /// Whether a transport failure can be retried after dispatch without
+    /// duplicating a remote operation.
+    fn retryable_after_dispatch(&self) -> bool {
+        true
+    }
+
     /// Reports a discarded incomplete attempt through the Provider's existing
     /// presentation boundary. Ordinary Providers have no presentation work.
     fn retrying(&self, _retry: usize) {}
@@ -225,6 +231,20 @@ where
 /// Provider-neutral boundary for a configured model implementation.
 pub trait ModelProvider: Send + Sync {
     fn capabilities(&self) -> ModelCapabilities;
+
+    /// Hosted image generation is enabled with the Provider's default model.
+    fn hosted_image_default(&self) -> bool {
+        false
+    }
+
+    /// Explicit hosted image operation selected for ordinary Primary sampling.
+    fn hosted_image_model(&self) -> Option<&str> {
+        None
+    }
+
+    fn hosted_image_quality(&self) -> Option<&str> {
+        None
+    }
 
     fn stream(&self, request: ModelRequest) -> Result<ModelEventStream, ModelProviderError>;
 

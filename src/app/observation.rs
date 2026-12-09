@@ -133,6 +133,7 @@ fn validate_external_command_source(
             ContentItem::ToolCall { call } if call.call_id == *call_id => Some(call),
             ContentItem::Text { .. }
             | ContentItem::ImageArtifact { .. }
+            | ContentItem::AudioArtifact { .. }
             | ContentItem::Reasoning { .. }
             | ContentItem::OpaqueContinuation { .. }
             | ContentItem::ToolCall { .. }
@@ -191,6 +192,7 @@ fn validate_paired_success(
             }
             ContentItem::Text { .. }
             | ContentItem::ImageArtifact { .. }
+            | ContentItem::AudioArtifact { .. }
             | ContentItem::Reasoning { .. }
             | ContentItem::OpaqueContinuation { .. }
             | ContentItem::ToolCall { .. }

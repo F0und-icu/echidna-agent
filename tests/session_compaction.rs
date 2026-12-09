@@ -314,7 +314,8 @@ fn authoritative_research_events_with_artifact(label: &str) -> Vec<EventEnvelope
         size_bytes: 4,
         source_path: format!("fixtures/{label}.bin"),
         created_by_event_id: artifact_event_id.clone(),
-        produced_by_tool_call_id: ToolCallId::new(format!("artifact-call-{label}")),
+        produced_by_tool_call_id: Some(ToolCallId::new(format!("artifact-call-{label}"))),
+        provider_sample: None,
         scope: echidna::domain::artifacts::ArtifactScope::Target {
             target_snapshot_id: TargetSnapshotId::new(format!("target-snapshot-{label}")),
         },

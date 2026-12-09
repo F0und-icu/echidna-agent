@@ -3,8 +3,10 @@
 mod error_event;
 mod text;
 
+use base64::Engine;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use crate::adapters::http_error_body::HttpErrorBody;
 use crate::domain::model::{
@@ -15,7 +17,7 @@ use crate::domain::tools::{ToolCall, ToolCallId, ToolName};
 use crate::ports::model::{ModelProviderError, ModelResponseCompletion, ProviderResponseId};
 
 use super::ResponsesWireProfile;
-use super::request::{ECHIDNA_TOOL_NAMESPACE, SubscriptionOpaqueReasoning};
+use super::request::{ECHIDNA_TOOL_NAMESPACE, OpaqueReasoning};
 
 const PREVIOUS_RESPONSE_NOT_FOUND_CODE: &str = "previous_response_not_found";
 const CONTEXT_CAPACITY_CODE: &str = "context_length_exceeded";
@@ -37,7 +39,7 @@ pub(super) struct ReasoningSummary {
 #[derive(Debug)]
 pub(super) struct DecodedOpaqueContinuation {
     pub reference: OpaqueContinuationReference,
-    pub item: SubscriptionOpaqueReasoning,
+    pub item: OpaqueReasoning,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,16 +70,42 @@ pub(super) struct ResponseDecoder {
     text: text::TextOutput,
     reasoning_summary: text::TextOutput,
     last_presented_reasoning_summary_part: Option<(usize, usize)>,
-    completed_items: Vec<(Option<usize>, Vec<ModelEvent>)>,
+    completed_items: Vec<CompletedItem>,
     incomplete_message: bool,
     profile: ResponsesWireProfile,
     opaque_scope: Option<OpaqueContinuationScope>,
+    provider_binding: String,
+    hosted_image_enabled: bool,
+}
+
+struct CompletedItem {
+    index: Option<usize>,
+    events: Vec<ModelEvent>,
+    opaque_shape: Option<blake3::Hash>,
+}
+
+fn opaque_shape(item: &Value) -> Result<Option<blake3::Hash>, ModelProviderError> {
+    let Some(fields) = item.as_object().filter(|fields| {
+        fields.get("type").and_then(Value::as_str) == Some("reasoning")
+            && fields.contains_key("encrypted_content")
+    }) else {
+        return Ok(None);
+    };
+    let fields: BTreeMap<_, _> = fields
+        .iter()
+        .filter(|(key, _)| key.as_str() != "encrypted_content")
+        .collect();
+    let encoded = serde_json::to_vec(&fields)
+        .map_err(|error| protocol_error(format!("invalid reasoning item shape: {error}")))?;
+    Ok(Some(blake3::hash(&encoded)))
 }
 
 impl ResponseDecoder {
     pub(super) fn new(
         profile: ResponsesWireProfile,
         opaque_scope: Option<OpaqueContinuationScope>,
+        provider_binding: String,
+        hosted_image_enabled: bool,
     ) -> Self {
         Self {
             text: text::TextOutput::default(),
@@ -87,6 +115,8 @@ impl ResponseDecoder {
             incomplete_message: false,
             profile,
             opaque_scope,
+            provider_binding,
+            hosted_image_enabled,
         }
     }
 
@@ -200,17 +230,23 @@ impl ResponseDecoder {
                     decoded.reasoning_summaries = reasoning_summaries;
                     Ok(decoded)
                 } else {
+                    let shape = opaque_shape(&item)?;
                     let mut decoded = decode_output_item(
                         item,
                         self.profile,
                         self.opaque_scope.as_ref(),
+                        &self.provider_binding,
+                        self.hosted_image_enabled,
                         CompletedItemSource::OutputItemDone,
                     )?;
                     if !decoded.events.is_empty() {
                         self.text.barrier(event.output_index);
                     }
-                    self.completed_items
-                        .push((event.output_index, decoded.events.clone()));
+                    self.completed_items.push(CompletedItem {
+                        index: event.output_index,
+                        events: decoded.events.clone(),
+                        opaque_shape: shape,
+                    });
                     decoded.reasoning_summaries = reasoning_summaries;
                     Ok(decoded)
                 }
@@ -239,21 +275,98 @@ impl ResponseDecoder {
                         } else {
                             reasoning_summaries
                                 .extend(self.reasoning_summaries_from_item(Some(index), item)?);
+                            let shape = opaque_shape(item)?;
                             let decoded = decode_output_item(
                                 item.clone(),
                                 self.profile,
                                 self.opaque_scope.as_ref(),
+                                &self.provider_binding,
+                                self.hosted_image_enabled,
                                 CompletedItemSource::CompletedSnapshot,
                             )?;
                             if !self.completed_items.get(completed_item_index).is_some_and(
-                                |(prior_index, prior)| {
-                                    prior_index.is_none_or(|prior| prior == index)
-                                        && prior == &decoded.events
+                                |prior| {
+                                    let opaque = matches!(
+                                        (prior.events.as_slice(), decoded.events.as_slice()),
+                                        (
+                                            [ModelEvent::OpaqueContinuation { .. }],
+                                            [ModelEvent::OpaqueContinuation { .. }]
+                                        )
+                                    );
+                                    let exact = prior.index.is_none_or(|prior| prior == index)
+                                        && prior.events == decoded.events
+                                        && (!opaque || prior.opaque_shape == shape);
+                                    let opaque_ciphertext_only = prior.index == Some(index)
+                                        && prior.opaque_shape.is_some()
+                                        && prior.opaque_shape == shape
+                                        && matches!(
+                                            (prior.events.as_slice(), decoded.events.as_slice()),
+                                            ([ModelEvent::OpaqueContinuation { reference: left }],
+                                             [ModelEvent::OpaqueContinuation { reference: right }])
+                                                if left.scope() == right.scope()
+                                        );
+                                    exact || opaque_ciphertext_only
                                 },
                             ) {
-                                return Err(protocol_error(
-                                    "completed output disagrees with completed non-text items",
-                                ));
+                                let prior = self.completed_items.get(completed_item_index);
+                                let prior_index = prior.and_then(|item| item.index);
+                                let prior_events =
+                                    prior.map(|item| item.events.as_slice()).unwrap_or(&[]);
+                                let difference = prior_events
+                                    .iter()
+                                    .zip(&decoded.events)
+                                    .find(|(left, right)| left != right);
+                                let detail = match difference {
+                                    Some((
+                                        ModelEvent::OpaqueContinuation { reference: left },
+                                        ModelEvent::OpaqueContinuation { reference: right },
+                                    )) => {
+                                        format!(
+                                            "opaque scope_equal={} reference_equal={} prior_encoded_bytes={} snapshot_encoded_bytes={}",
+                                            left.scope() == right.scope(),
+                                            left == right,
+                                            left.encoded_byte_length(),
+                                            right.encoded_byte_length()
+                                        )
+                                    }
+                                    Some((
+                                        ModelEvent::ToolCall { call: left },
+                                        ModelEvent::ToolCall { call: right },
+                                    )) => format!(
+                                        "tool call_id_equal={} name_equal={} arguments_equal={}",
+                                        left.call_id == right.call_id,
+                                        left.name == right.name,
+                                        left.arguments == right.arguments
+                                    ),
+                                    Some((
+                                        ModelEvent::ReasoningItem { text: left },
+                                        ModelEvent::ReasoningItem { text: right },
+                                    )) => format!(
+                                        "reasoning prior_bytes={} snapshot_bytes={}",
+                                        left.len(),
+                                        right.len()
+                                    ),
+                                    Some((
+                                        ModelEvent::HostedImage { item: left },
+                                        ModelEvent::HostedImage { item: right },
+                                    )) => format!(
+                                        "hosted_image id_equal={} binding_equal={} media_type_equal={} bytes_equal={} prior_bytes={} snapshot_bytes={}",
+                                        left.output_item_id == right.output_item_id,
+                                        left.provider_binding == right.provider_binding,
+                                        left.media_type == right.media_type,
+                                        left.bytes == right.bytes,
+                                        left.bytes.len(),
+                                        right.bytes.len()
+                                    ),
+                                    Some(_) => "event_kind_mismatch".to_owned(),
+                                    None => "index_count_or_opaque_shape_mismatch".to_owned(),
+                                };
+                                return Err(protocol_error(format!(
+                                    "completed output disagrees with completed non-text items (snapshot_index={index} prior_index={prior_index:?} prior_present={} prior_events={} snapshot_events={} detail={detail})",
+                                    prior.is_some(),
+                                    prior_events.len(),
+                                    decoded.events.len()
+                                )));
                             }
                             completed_item_index += 1;
                         }
@@ -283,12 +396,19 @@ impl ResponseDecoder {
                 continuation_requested,
             )),
             "response.incomplete" => Err(decode_incomplete(self.profile, event.response)),
-            "response.metadata" | "keepalive"
-                if self.profile == ResponsesWireProfile::CodexSubscription =>
+            "response.image_generation_call.in_progress"
+            | "response.image_generation_call.generating"
+            | "response.image_generation_call.completed"
+            | "response.image_generation_call.partial_image"
+                if self.hosted_image_enabled =>
             {
                 Ok(decoded(Vec::new()))
             }
-            "response.created"
+            "response.metadata" if self.profile == ResponsesWireProfile::CodexSubscription => {
+                Ok(decoded(Vec::new()))
+            }
+            "keepalive"
+            | "response.created"
             | "response.in_progress"
             | "response.output_item.added"
             | "response.content_part.added"
@@ -397,6 +517,8 @@ fn decode_output_item(
     item: Value,
     profile: ResponsesWireProfile,
     opaque_scope: Option<&OpaqueContinuationScope>,
+    provider_binding: &str,
+    hosted_image_enabled: bool,
     source: CompletedItemSource,
 ) -> Result<DecodedResponsesEvent, ModelProviderError> {
     if let Some((item_family, status_class)) = invalid_completed_item_status(&item) {
@@ -413,6 +535,57 @@ fn decode_output_item(
         .ok_or_else(|| protocol_error("output item omitted string `type`"))?;
 
     match item_kind {
+        "image_generation_call" => {
+            if !hosted_image_enabled {
+                return Err(protocol_error(
+                    "unadvertised hosted image generation output",
+                ));
+            }
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| protocol_error("completed image generation omitted item id"))?;
+            if item.get("status").and_then(Value::as_str) != Some("completed") {
+                return Err(protocol_error("image generation item is not completed"));
+            }
+            let encoded = item
+                .get("result")
+                .and_then(Value::as_str)
+                .ok_or_else(|| protocol_error("completed image generation omitted result"))?;
+            if encoded.len() > 32 * 1024 * 1024 * 4 / 3 + 4 {
+                return Err(protocol_error(
+                    "image generation result exceeds the 32 MiB media limit",
+                ));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| protocol_error("image generation result is not valid base64"))?;
+            if bytes.len() > 32 * 1024 * 1024 {
+                return Err(protocol_error(
+                    "image generation result exceeds the 32 MiB media limit",
+                ));
+            }
+            let media_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                "image/png"
+            } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+                "image/jpeg"
+            } else {
+                return Err(protocol_error(
+                    "image generation result is not a supported PNG or JPEG",
+                ));
+            };
+            crate::adapters::image::validate_generated_image(&bytes, media_type)
+                .map_err(protocol_error)?;
+            Ok(decoded(vec![ModelEvent::HostedImage {
+                item: crate::domain::model::HostedImageOutput {
+                    output_item_id: id.to_owned(),
+                    provider_binding: provider_binding.to_owned(),
+                    media_type: media_type.to_owned(),
+                    bytes,
+                },
+            }]))
+        }
         "function_call" => {
             let function_call: FunctionCallItem =
                 serde_json::from_value(item).map_err(|error| {
@@ -560,7 +733,7 @@ fn decode_reasoning_item(
     let has_encrypted_content = reasoning
         .encrypted_content
         .as_ref()
-        .is_some_and(has_non_empty_wire_content);
+        .is_some_and(has_encrypted_wire_content);
 
     let mut text = String::new();
     for content in reasoning.content.unwrap_or_default() {
@@ -580,19 +753,15 @@ fn decode_reasoning_item(
         text.push_str(part);
     }
 
-    if profile.is_subscription() && has_encrypted_content {
-        let opaque = SubscriptionOpaqueReasoning::from_completed_item(&item).map_err(|error| {
-            protocol_error(format!(
-                "invalid subscription encrypted reasoning item: {error}"
-            ))
+    if has_encrypted_content && (profile.is_subscription() || text.is_empty()) {
+        let opaque = OpaqueReasoning::from_completed_item(&item).map_err(|error| {
+            protocol_error(format!("invalid encrypted reasoning item: {error}"))
         })?;
         let scope = opaque_scope
             .cloned()
-            .ok_or_else(|| protocol_error("subscription reasoning item omitted delivery scope"))?;
+            .ok_or_else(|| protocol_error("reasoning item omitted delivery scope"))?;
         let reference = opaque.reference(scope).map_err(|error| {
-            protocol_error(format!(
-                "invalid subscription encrypted reasoning item: {error}"
-            ))
+            protocol_error(format!("invalid encrypted reasoning item: {error}"))
         })?;
         return Ok(DecodedResponsesEvent {
             events: vec![ModelEvent::OpaqueContinuation {
@@ -608,13 +777,7 @@ fn decode_reasoning_item(
     }
 
     if text.is_empty() {
-        if has_encrypted_content {
-            Err(protocol_error(
-                "completed reasoning item contains only unsupported encrypted content",
-            ))
-        } else {
-            Ok(decoded(Vec::new()))
-        }
+        Ok(decoded(Vec::new()))
     } else {
         // Some conforming services return an opaque encrypted sidecar next to
         // complete reasoning_text. The supported plaintext is sufficient for
@@ -624,13 +787,11 @@ fn decode_reasoning_item(
     }
 }
 
-fn has_non_empty_wire_content(value: &Value) -> bool {
+fn has_encrypted_wire_content(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::String(value) => !value.is_empty(),
-        Value::Array(values) => !values.is_empty(),
-        Value::Object(values) => !values.is_empty(),
-        Value::Bool(_) | Value::Number(_) => true,
+        Value::Array(_) | Value::Object(_) | Value::Bool(_) | Value::Number(_) => true,
     }
 }
 

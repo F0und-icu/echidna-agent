@@ -49,6 +49,9 @@ fn invalid(message: &'static str) -> SessionError {
 }
 
 impl SessionState {
+    pub(crate) fn current_model_output(&self) -> &[ContentItem] {
+        &self.history.items()[self.latest_audit_history_len..]
+    }
     pub(crate) fn verify_model_delivery_output(
         &self,
         output: &[ContentItem],
@@ -61,6 +64,10 @@ impl SessionState {
                     role: MessageRole::Assistant,
                     text,
                 } if !text.is_empty() => history.push(item),
+                ContentItem::ImageArtifact {
+                    role: MessageRole::Assistant,
+                    ..
+                } => history.push(item),
                 ContentItem::ToolCall { .. } => history.push(item),
                 _ => return Err(invalid("accepted model output contains an invalid item")),
             }
@@ -198,6 +205,10 @@ fn validate(state: &SessionState, delivery: &ModelDeliveryCommitted) -> Result<(
                 text,
             } => text.is_empty(),
             ContentItem::ToolCall { .. } => false,
+            ContentItem::ImageArtifact {
+                role: MessageRole::Assistant,
+                ..
+            } => false,
             _ => true,
         })
     {

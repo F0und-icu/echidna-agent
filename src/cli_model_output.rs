@@ -78,11 +78,19 @@ impl RequestOutput {
         } else {
             "Full"
         };
-        let mut visible_input = None;
-        if let Some(stream) = &self.stream {
+        let mut omitted = omitted.to_vec();
+        let visible_input = self.stream.as_ref().map(|_| {
             let mut input = value["input"].clone();
-            let mut omitted = omitted.to_vec();
             for item in input.as_array_mut().expect("encoded input is an array") {
+                if let Some(item) = item.as_object_mut()
+                    && item.get("type").and_then(Value::as_str) == Some("image_generation_call")
+                    && item.remove("result").is_some()
+                {
+                    item.insert("omitted".to_owned(), json!("image_payload"));
+                    if !omitted.contains(&"image_payload") {
+                        omitted.push("image_payload");
+                    }
+                }
                 if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
                     for part in parts {
                         if let Some(part) = part.as_object_mut()
@@ -97,6 +105,19 @@ impl RequestOutput {
                     }
                 }
             }
+            input
+        });
+        let input = visible_input.as_ref().unwrap_or(&value["input"]);
+        if let Some(stream) = &self.stream {
+            let mut content = json!({
+                "instructions": value["instructions"],
+                "input": input,
+                "text": value.get("text"),
+                "previous_response_id": value.get("previous_response_id"),
+            });
+            if let Some(tool) = value.get("hosted_image_tool") {
+                content["hosted_image_tool"] = tool.clone();
+            }
             let _ = stream.send(Event::ModelRequest {
                 role: self.role,
                 request_id: self.request_id,
@@ -109,16 +130,10 @@ impl RequestOutput {
                 } else {
                     "full"
                 },
-                content: json!({
-                    "instructions": value["instructions"],
-                    "input": &input,
-                    "text": value.get("text"),
-                    "previous_response_id": value.get("previous_response_id"),
-                }),
+                content,
                 omitted: &omitted,
                 truncated: false,
             });
-            visible_input = Some(input);
         }
         let mut stderr = self.log();
         let _ = writeln!(
@@ -136,7 +151,7 @@ impl RequestOutput {
             ("text", "Response format"),
         ] {
             let content = if key == "input" {
-                visible_input.as_ref().or(value.get(key))
+                Some(input)
             } else {
                 value.get(key)
             };
@@ -157,6 +172,12 @@ impl RequestOutput {
 
     pub(crate) fn model_event(&mut self, event: &ModelEvent, reasoning_item_matches_deltas: bool) {
         let response = match event {
+            ModelEvent::HostedImage { item } => Some(ModelResponse::HostedImage {
+                item_id: &item.output_item_id,
+                media_type: &item.media_type,
+                size_bytes: item.bytes.len(),
+                state: "observed",
+            }),
             ModelEvent::TextDelta { text } => Some(ModelResponse::TextDelta { text }),
             ModelEvent::ReasoningDelta { text } => Some(ModelResponse::ReasoningDelta { text }),
             ModelEvent::ReasoningItem { text } => Some(ModelResponse::ReasoningItem {

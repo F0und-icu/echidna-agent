@@ -6,7 +6,7 @@ use echidna::adapters::project_event_store::Project;
 use echidna::adapters::tools::ToolRegistry;
 use echidna::domain::agent_definition::AgentId;
 use echidna::domain::artifacts::{
-    ArtifactEvent, ArtifactId, ArtifactRecord, ArtifactScope, BlobId,
+    ArtifactEvent, ArtifactId, ArtifactRecord, ArtifactScope, BlobId, ProviderArtifactProducer,
 };
 use echidna::domain::events::{
     EventEnvelope, EventId, EventSequence, EventType, OccurredAt, StreamId,
@@ -25,6 +25,43 @@ fn initialized_project(label: &str) -> (TemporaryDirectory, Project) {
     let directory = TemporaryDirectory::new(label);
     let project = Project::initialize(directory.path()).unwrap();
     (directory, project)
+}
+
+#[test]
+fn hosted_artifact_has_provider_provenance_and_strict_versioned_producer() {
+    let event = ArtifactEvent::Created(ArtifactRecord {
+        id: ArtifactId::new("hosted-image"),
+        blob_id: BlobId::new("7".repeat(64)).unwrap(),
+        media_type: "image/png".to_owned(),
+        size_bytes: 10,
+        source_path: "hosted-image.png".to_owned(),
+        created_by_event_id: EventId::new("hosted-event"),
+        produced_by_tool_call_id: None,
+        provider_sample: Some(ProviderArtifactProducer {
+            request_audit_event_id: EventId::new("request-audit"),
+            output_item_id: "image-item".to_owned(),
+            provider_binding: "8".repeat(64),
+        }),
+        scope: ArtifactScope::Session {
+            session_id: StreamId::new("session"),
+        },
+        toolchain_fingerprint: "responses-image-generation".to_owned(),
+        parent_artifact_ids: Vec::new(),
+        transform: None,
+    });
+    let payload = event.encode_payload().unwrap();
+    assert_eq!(payload["artifact_schema_version"], 3);
+    assert!(payload["record"].get("produced_by_tool_call_id").is_none());
+    assert_eq!(
+        ArtifactEvent::decode("artifact.created", payload.clone()).unwrap(),
+        event
+    );
+    let mut wrong_version = payload.clone();
+    wrong_version["artifact_schema_version"] = json!(2);
+    assert!(ArtifactEvent::decode("artifact.created", wrong_version).is_err());
+    let mut two_producers = payload;
+    two_producers["record"]["produced_by_tool_call_id"] = json!("fake-call");
+    assert!(ArtifactEvent::decode("artifact.created", two_producers).is_err());
 }
 
 fn agent_memory_scope(agent_id: &str) -> MemoryScope {
@@ -685,7 +722,8 @@ fn target_scoped_derived_artifact_rejects_a_session_scoped_parent() {
         size_bytes: 1,
         source_path: "session.bin".to_owned(),
         created_by_event_id: EventId::new("event-session-artifact"),
-        produced_by_tool_call_id: ToolCallId::new("session-artifact-call"),
+        produced_by_tool_call_id: Some(ToolCallId::new("session-artifact-call")),
+        provider_sample: None,
         scope: ArtifactScope::Session {
             session_id: StreamId::new("generic-session"),
         },
@@ -700,7 +738,8 @@ fn target_scoped_derived_artifact_rejects_a_session_scoped_parent() {
         size_bytes: 1,
         source_path: "target.bin".to_owned(),
         created_by_event_id: EventId::new("event-target-derived-artifact"),
-        produced_by_tool_call_id: ToolCallId::new("target-derived-artifact-call"),
+        produced_by_tool_call_id: Some(ToolCallId::new("target-derived-artifact-call")),
+        provider_sample: None,
         scope: ArtifactScope::Target {
             target_snapshot_id: TargetSnapshotId::new("target-snapshot"),
         },

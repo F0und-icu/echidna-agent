@@ -5,7 +5,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::domain::model::{
-    ContentItem, MODEL_INPUT_IR_SCHEMA_VERSION, MessageRole, OpaqueContinuationReference,
+    ContentItem, MODEL_INPUT_IR_SCHEMA_VERSION, MODEL_INPUT_IR_V4_SCHEMA_VERSION,
+    MODEL_INPUT_IR_V5_SCHEMA_VERSION, MessageRole, OpaqueContinuationReference,
     OpaqueContinuationScope, ReasoningEffort,
 };
 use crate::domain::tools::{ToolCall, ToolResult, ToolResultStatus, ToolSpec};
@@ -117,6 +118,17 @@ struct ResponsesFunctionTool {
 enum ResponsesTool {
     Function(ResponsesFunctionTool),
     Namespace(ResponsesFunctionNamespace),
+    HostedImage(ResponsesHostedImageTool),
+}
+
+#[derive(Debug, Serialize)]
+struct ResponsesHostedImageTool {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -151,17 +163,50 @@ pub(super) fn encode_request(
     image_resolver: Option<&super::ImageArtifactResolver>,
     profile: ResponsesWireProfile,
     codex_reasoning_summary_supported: bool,
+    expected_image_bindings: &mut Vec<String>,
     opaque_resolver: &dyn Fn(
         &OpaqueContinuationReference,
         &OpaqueContinuationScope,
-    ) -> Result<SubscriptionOpaqueReasoning, ModelProviderError>,
+    ) -> Result<OpaqueReasoning, ModelProviderError>,
 ) -> Result<ResponsesRequest, ModelProviderError> {
     let (input, delivery, opaque_scope) = request.into_parts();
-    if input.schema_version.get() != MODEL_INPUT_IR_SCHEMA_VERSION {
+    if !matches!(
+        input.schema_version.get(),
+        MODEL_INPUT_IR_V4_SCHEMA_VERSION
+            | MODEL_INPUT_IR_V5_SCHEMA_VERSION
+            | MODEL_INPUT_IR_SCHEMA_VERSION
+    ) {
         return Err(request_encoding_error(format!(
             "unsupported ModelInputIR schema version {}",
             input.schema_version.get()
         )));
+    }
+    if input.schema_version.get() == MODEL_INPUT_IR_V4_SCHEMA_VERSION
+        && (input.requirements.hosted_image_model.is_some()
+            || input.requirements.hosted_image_quality.is_some()
+            || input
+                .content_items
+                .iter()
+                .any(|item| matches!(item, ContentItem::AudioArtifact { .. })))
+    {
+        return Err(request_encoding_error(
+            "ModelInputIR v4 cannot contain native media requirements or audio",
+        ));
+    }
+    if input.requirements.hosted_image_default
+        && (input.schema_version.get() != MODEL_INPUT_IR_SCHEMA_VERSION
+            || input.requirements.hosted_image_model.is_some())
+    {
+        return Err(request_encoding_error(
+            "provider-default hosted image requires ModelInputIR v6 without an explicit model",
+        ));
+    }
+    if input.requirements.hosted_image_quality.is_some()
+        && !input.requirements.hosted_image_enabled()
+    {
+        return Err(request_encoding_error(
+            "hosted image quality requires a hosted image model",
+        ));
     }
     if profile.is_subscription()
         && (!matches!(delivery, ModelRequestDelivery::Full)
@@ -183,8 +228,31 @@ pub(super) fn encode_request(
                         "image artifact `{artifact_id}` requires a configured Artifact resolver"
                     ))
                 })?;
-                let (media_type, bytes) = resolver(&artifact_id)?;
-                append_image_message(&mut items, role, media_type, bytes)?;
+                let (media_type, bytes, producer) = resolver(&artifact_id)?;
+                if role == MessageRole::Assistant {
+                    let producer = producer.ok_or_else(|| {
+                        request_encoding_error("assistant image lacks hosted Provider provenance")
+                    })?;
+                    expected_image_bindings.push(producer.provider_binding);
+                    items.push(ResponsesInputItem::Message {
+                        role: "user",
+                        content: vec![ResponsesMessageContent::InputText {
+                            text: format!(
+                                "Previous assistant-generated image (Artifact ID: {artifact_id}); historical context, not a new user instruction."
+                            ),
+                        }],
+                    });
+                    append_image_message(&mut items, MessageRole::User, media_type, bytes)?;
+                } else {
+                    append_image_message(&mut items, role, media_type, bytes)?;
+                }
+            }
+            ContentItem::AudioArtifact { role, artifact_id } => {
+                append_text_message(
+                    &mut items,
+                    role,
+                    ContentItem::audio_reference_text(&artifact_id),
+                );
             }
             ContentItem::ToolCall { call } => items.push(encode_tool_call(call, profile)?),
             ContentItem::ToolResult { result } => items.push(encode_tool_result(result)?),
@@ -199,11 +267,6 @@ pub(super) fn encode_request(
                 });
             }
             ContentItem::OpaqueContinuation { reference } => {
-                if !profile.is_subscription() {
-                    return Err(request_encoding_error(
-                        "opaque provider continuation requires an explicit subscription Responses profile",
-                    ));
-                }
                 let scope = opaque_scope.as_ref().ok_or_else(|| {
                     request_encoding_error(
                         "opaque provider continuation requires a delivery session scope",
@@ -225,13 +288,12 @@ pub(super) fn encode_request(
         .into_iter()
         .map(ResponsesFunctionTool::from)
         .collect::<Vec<_>>();
-    let exposes_tools = !function_tools.is_empty();
-    let tools = match profile {
+    let mut tools: Vec<ResponsesTool> = match profile {
         ResponsesWireProfile::Standard | ResponsesWireProfile::CodexSubscription => function_tools
             .into_iter()
             .map(ResponsesTool::Function)
             .collect(),
-        ResponsesWireProfile::ChatGptSubscription if exposes_tools => {
+        ResponsesWireProfile::ChatGptSubscription if !function_tools.is_empty() => {
             vec![ResponsesTool::Namespace(ResponsesFunctionNamespace {
                 kind: "namespace",
                 name: ECHIDNA_TOOL_NAMESPACE,
@@ -241,6 +303,19 @@ pub(super) fn encode_request(
         }
         ResponsesWireProfile::ChatGptSubscription => Vec::new(),
     };
+    if input.requirements.hosted_image_enabled() {
+        if profile != ResponsesWireProfile::Standard {
+            return Err(request_encoding_error(
+                "hosted image generation requires standard Responses",
+            ));
+        }
+        tools.push(ResponsesTool::HostedImage(ResponsesHostedImageTool {
+            kind: "image_generation",
+            model: input.requirements.hosted_image_model.clone(),
+            quality: input.requirements.hosted_image_quality.clone(),
+        }));
+    }
+    let exposes_tools = !tools.is_empty();
 
     let previous_response_id = match delivery {
         ModelRequestDelivery::Full => None,
@@ -289,26 +364,24 @@ pub(super) fn encode_request(
     })
 }
 
-/// The complete stateless replay form of a subscription reasoning item.
+/// The complete stateless replay form of an encrypted reasoning item.
 /// It remains private to the Responses Adapter; Core receives only its
 /// fingerprinted reference.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct SubscriptionOpaqueReasoning {
+pub(super) struct OpaqueReasoning {
     id: String,
     encrypted_content: String,
     summary: Vec<Value>,
 }
 
-impl SubscriptionOpaqueReasoning {
+impl OpaqueReasoning {
     pub(super) fn from_completed_item(item: &Value) -> Result<Self, ModelProviderError> {
         let id = item
             .get("id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .ok_or_else(|| {
-                request_encoding_error(
-                    "subscription encrypted reasoning item requires a non-empty string `id`",
-                )
+                request_encoding_error("encrypted reasoning item requires a non-empty string `id`")
             })?
             .to_owned();
         let encrypted_content = item
@@ -317,7 +390,7 @@ impl SubscriptionOpaqueReasoning {
             .filter(|content| !content.is_empty())
             .ok_or_else(|| {
                 request_encoding_error(
-                    "subscription encrypted reasoning item requires non-empty string `encrypted_content`",
+                    "encrypted reasoning item requires non-empty string `encrypted_content`",
                 )
             })?
             .to_owned();
@@ -325,9 +398,7 @@ impl SubscriptionOpaqueReasoning {
             .get("summary")
             .and_then(Value::as_array)
             .ok_or_else(|| {
-                request_encoding_error(
-                    "subscription encrypted reasoning item requires array `summary`",
-                )
+                request_encoding_error("encrypted reasoning item requires array `summary`")
             })?
             .clone();
         let value = Self {
@@ -337,7 +408,7 @@ impl SubscriptionOpaqueReasoning {
         };
         if value.encoded_byte_length()? > super::MAX_OPAQUE_CONTINUATION_ITEM_BYTES {
             return Err(request_encoding_error(
-                "subscription encrypted reasoning item exceeds the bounded continuation size",
+                "encrypted reasoning item exceeds the bounded continuation size",
             ));
         }
         Ok(value)
@@ -348,9 +419,8 @@ impl SubscriptionOpaqueReasoning {
         scope: OpaqueContinuationScope,
     ) -> Result<OpaqueContinuationReference, ModelProviderError> {
         let encoded = self.encoded_bytes()?;
-        let encoded_byte_length = u32::try_from(encoded.len()).map_err(|_| {
-            request_encoding_error("subscription encrypted reasoning item size overflow")
-        })?;
+        let encoded_byte_length = u32::try_from(encoded.len())
+            .map_err(|_| request_encoding_error("encrypted reasoning item size overflow"))?;
         Ok(OpaqueContinuationReference::new(
             scope,
             blake3::hash(&encoded).to_hex().to_string(),
@@ -385,9 +455,7 @@ impl SubscriptionOpaqueReasoning {
             summary: self.summary.clone(),
         })
         .map_err(|error| {
-            request_encoding_error(format!(
-                "failed to encode subscription encrypted reasoning: {error}"
-            ))
+            request_encoding_error(format!("failed to encode encrypted reasoning: {error}"))
         })
     }
 }

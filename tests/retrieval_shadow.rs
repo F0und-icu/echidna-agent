@@ -230,7 +230,8 @@ fn artifact(project: &Project, id: &str, snapshot: &str, source_path: &str) {
             size_bytes: 4096,
             source_path: source_path.to_owned(),
             created_by_event_id: event_id.clone(),
-            produced_by_tool_call_id: ToolCallId::new(format!("call-{id}")),
+            produced_by_tool_call_id: Some(ToolCallId::new(format!("call-{id}"))),
+            provider_sample: None,
             scope: echidna::domain::artifacts::ArtifactScope::Target {
                 target_snapshot_id: TargetSnapshotId::new(snapshot),
             },

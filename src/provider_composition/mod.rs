@@ -20,6 +20,7 @@ use crate::domain::profile::{AgentModelProfile, ProviderProfile};
 use crate::domain::request_audit::RequestAdapterVersion;
 use crate::ports::model::ModelProvider;
 
+pub(crate) use config::MediaSelections;
 pub(crate) use config::{PromptSources, RuntimeSettings};
 use config::{ProviderBinding, ProviderConfigV1, ProviderCredential, ProviderDefinition, WireApi};
 pub(crate) use selection::{CatalogCapabilityImport, ModelSelectionError};
@@ -40,6 +41,8 @@ pub struct ProviderComposition {
     runtime: RuntimeSettings,
     mcp: McpRuntime,
     mcp_config: std::collections::BTreeMap<String, crate::adapters::mcp::McpServerConfig>,
+    media_bindings: crate::adapters::tools::MediaBindings,
+    media_selection: MediaSelections,
 
     diagnostic_output: bool,
 }
@@ -215,6 +218,18 @@ impl ProviderComposition {
         self.mcp_config != candidate.mcp_config
     }
 
+    pub(crate) fn media_bindings(&self) -> crate::adapters::tools::MediaBindings {
+        self.media_bindings.clone()
+    }
+
+    pub(crate) fn has_audio_transcription(&self) -> bool {
+        self.media_bindings.transcribe_audio.is_some()
+    }
+
+    pub(crate) fn media_selection(&self) -> &MediaSelections {
+        &self.media_selection
+    }
+
     pub(crate) fn mcp_server_ids(&self) -> Vec<String> {
         self.mcp_config.keys().cloned().collect()
     }
@@ -229,6 +244,8 @@ impl ProviderComposition {
         self.compaction = candidate.compaction;
         self.task_selection = candidate.task_selection;
         self.vision = candidate.vision;
+        self.media_bindings = candidate.media_bindings;
+        self.media_selection = candidate.media_selection;
         self.runtime = candidate.runtime;
         self.primary_request_adapter_version = candidate.primary_request_adapter_version;
         self.vision_request_adapter_version = candidate.vision_request_adapter_version;
@@ -303,7 +320,16 @@ impl ProviderComposition {
             .with_observer(project.as_ref().map(|_| crate::cli_mcp_output::observer()));
 
         let agent = config.active_agent_definition();
+        let media_selection = agent.media.clone();
+        let media_bindings = compose_media_bindings(&config, &media_selection, &credential_source);
         let primary_definition = config.provider(&agent.primary);
+        let hosted_image = agent.media.image_provider.is_none()
+            && config.capability_mappings[&primary_definition.capability_mapping]
+                .hosted_image_generation
+            && matches!(
+                primary_definition.credential(),
+                ProviderCredential::Reference(_) | ProviderCredential::Inline(_)
+            );
         let (primary, primary_request_adapter_version) = compose_provider(
             &agent.primary,
             primary_definition,
@@ -313,7 +339,17 @@ impl ProviderComposition {
             project.as_ref().map(|_| "primary"),
             debug,
         )?;
-        let primary = primary.with_failure_capture(debug_failures.as_deref());
+        let primary = primary
+            .with_hosted_image_model(
+                hosted_image && agent.media.hosted_image_model.is_none(),
+                hosted_image
+                    .then(|| agent.media.hosted_image_model.clone())
+                    .flatten(),
+                hosted_image
+                    .then(|| agent.media.hosted_image_quality.clone())
+                    .flatten(),
+            )
+            .with_failure_capture(debug_failures.as_deref());
         let vision = agent
             .vision
             .as_deref()
@@ -406,9 +442,64 @@ impl ProviderComposition {
             runtime: config.runtime,
             mcp,
             mcp_config,
+            media_bindings,
+            media_selection,
 
             diagnostic_output: debug,
         })
+    }
+}
+
+fn compose_media_bindings(
+    config: &ProviderConfigV1,
+    media: &config::MediaSelections,
+    credential_source: &Arc<dyn CredentialSource>,
+) -> crate::adapters::tools::MediaBindings {
+    use crate::adapters::tools::{MediaBinding, MediaBindings, MediaCredential};
+    let binding = |provider_id: &str, model: Option<&str>| {
+        let definition = config.provider(provider_id);
+        let credential = match definition.credential() {
+            ProviderCredential::Inline(key) => MediaCredential::Inline(key.to_owned()),
+            ProviderCredential::Reference(reference) => {
+                MediaCredential::Reference(reference.to_owned())
+            }
+            ProviderCredential::ChatGptSubscription(_)
+            | ProviderCredential::CodexSubscription(_) => {
+                unreachable!("media configuration validates API-key credentials")
+            }
+        };
+        MediaBinding::new(
+            definition.base_url.clone(),
+            model.unwrap_or(&definition.model).to_owned(),
+            credential,
+            Arc::clone(credential_source),
+            std::time::Duration::from_millis(definition.connect_timeout_ms),
+            std::time::Duration::from_millis(definition.read_timeout_ms),
+        )
+    };
+    let image = media.image_provider.as_deref().map(|id| {
+        let provider = config.provider(id);
+        let mapping = &config.capability_mappings[media
+            .image_capability_mapping
+            .as_deref()
+            .unwrap_or(&provider.capability_mapping)];
+        (id, mapping)
+    });
+    MediaBindings {
+        generate_image: image
+            .filter(|(_, mapping)| mapping.image_generation)
+            .map(|(id, _)| binding(id, media.image_model.as_deref())),
+        edit_image: image
+            .filter(|(_, mapping)| mapping.image_edit)
+            .map(|(id, _)| binding(id, media.image_model.as_deref())),
+        generate_speech: media
+            .speech_provider
+            .as_deref()
+            .map(|id| binding(id, media.speech_model.as_deref())),
+        transcribe_audio: media
+            .transcription_provider
+            .as_deref()
+            .map(|id| binding(id, media.transcription_model.as_deref())),
     }
 }
 

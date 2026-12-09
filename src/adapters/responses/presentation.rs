@@ -98,6 +98,15 @@ impl RequestOutput {
                     "previous_response_id",
                 ];
                 let object = value.as_object_mut().expect("encoded request is an object");
+                let hosted_image_tool = object
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .and_then(|tools| {
+                        tools.iter().find(|tool| {
+                            tool.get("type").and_then(Value::as_str) == Some("image_generation")
+                        })
+                    })
+                    .cloned();
                 let mut omitted = Vec::new();
                 if object.contains_key("tools") {
                     omitted.push("tool_definitions");
@@ -109,6 +118,9 @@ impl RequestOutput {
                     omitted.push("other_request_fields");
                 }
                 object.retain(|key, _| fields.contains(&key.as_str()));
+                if let Some(tool) = hosted_image_tool {
+                    object.insert("hosted_image_tool".to_owned(), tool);
+                }
                 if let Some(items) = object.get_mut("input").and_then(Value::as_array_mut) {
                     for item in items {
                         if let Some(fields) = item.as_object_mut()

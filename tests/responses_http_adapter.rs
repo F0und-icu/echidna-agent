@@ -1533,7 +1533,7 @@ async fn codex_final_snapshot_summary_does_not_synthesize_a_completed_reasoning_
 }
 
 #[tokio::test]
-async fn codex_keepalive_is_inert_and_preserves_response_completion_and_failure() {
+async fn keepalive_is_inert_across_profiles_and_preserves_completion_and_failure() {
     let cases = [
         (
             "completed",
@@ -1547,108 +1547,169 @@ async fn codex_keepalive_is_inert_and_preserves_response_completion_and_failure(
             Some("invalid Responses event JSON"),
         ),
         (
+            "malformed-heartbeat",
+            "data: {\"type\":\"keepalive\",\"delta\":42}\n\n",
+            Some("invalid Responses event JSON"),
+        ),
+        (
             "unknown",
             "data: {\"type\":\"response.future\"}\n\n",
             Some("unsupported Responses event `response.future`"),
         ),
         (
             "failed",
-            "data: {\"type\":\"response.failed\"}\n\n",
-            Some("Codex subscription Responses stream reported response.failed"),
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"terminal failure\"}}}\n\n",
+            Some("terminal failure"),
         ),
         (
             "incomplete",
             "data: {\"type\":\"response.incomplete\"}\n\n",
-            Some("Codex subscription Responses stream reported response.incomplete"),
+            Some("incomplete"),
         ),
     ];
-    for (case, terminal, expected_error) in cases {
-        let heartbeat = json!({
-            "type": "keepalive",
-            "delta": "keepalive-must-not-be-output",
-            "response": {"id": "keepalive-must-not-complete", "status": "completed"},
-        });
-        let body = format!(
-            "data: {heartbeat}\n\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}}\n\ndata: {heartbeat}\n\n{terminal}"
-        );
-        let (base_url, request, server) = spawn_sse_server(200, &body).await;
-        let provider = codex_subscription_adapter(
-            base_url,
-            AccountBoundCredentialSource::new(
-                "codex_subscription:fixture",
-                "keepalive-fixture-bearer",
-                "keepalive-fixture-account",
-            ),
-        );
-        let outcome = ModelStreamingService::new(&provider)
-            .consume(
-                full(fixture_input(ModelRequestRequirements::default())),
-                ModelStreamCancellation::new(),
-            )
-            .await;
-        if let Some(expected_error) = expected_error {
-            let error = outcome.expect_err("heartbeat must not complete a failed response");
-            if case == "eof" {
-                assert!(matches!(
-                    &error,
-                    ModelStreamingError::Provider(ModelProviderError::ResponseInterrupted {
-                        status: 200,
-                        timeout: false,
-                        io_kind,
-                        ..
-                    }) if io_kind == "None"
-                ));
-            }
-            assert!(
-                error.to_string().contains(expected_error),
-                "{case}: {error}"
+    for profile in ["standard", "siwc", "codex"] {
+        for (case, terminal, expected_error) in cases {
+            let heartbeat = json!({
+                "type": "keepalive",
+                "sequence_number": 7,
+                "additional_field": {"future": true},
+                "delta": "keepalive-must-not-be-output",
+                "response": {"id": "keepalive-must-not-complete", "status": "completed", "usage": {"input_tokens": 1, "output_tokens": 2}},
+            });
+            let text = if case == "eof" {
+                ""
+            } else {
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\n"
+            };
+            let tail = if case == "completed" {
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\" tail\"}\n\n"
+            } else {
+                ""
+            };
+            let body = format!(
+                ": transport comment\n\ndata: {heartbeat}\n\n{text}data: {{\"type\":\"keepalive\"}}\n\n{tail}{terminal}"
             );
-            assert!(!error.to_string().contains("keepalive-must-not"));
-        } else {
-            assert_eq!(
-                outcome.expect("heartbeat must not interrupt completed output"),
-                ModelStreamOutcome::Completed {
-                    events: vec![ModelEvent::TextDelta {
-                        text: "answer".to_owned()
-                    }],
-                    completion: ModelResponseCompletion::new(ProviderResponseId::new(
-                        "keepalive-response"
-                    )),
+            let (base_url, request, server) = spawn_sse_server(200, &body).await;
+            let provider = match profile {
+                "standard" => adapter(base_url, FakeCredentialSource::value(Some(FIXTURE_SECRET))),
+                "siwc" => subscription_adapter(
+                    base_url,
+                    FakeCredentialSource::value(Some(FIXTURE_SECRET)),
+                ),
+                "codex" => codex_subscription_adapter(
+                    base_url,
+                    AccountBoundCredentialSource::new(
+                        "codex_subscription:fixture",
+                        "keepalive-fixture-bearer",
+                        "keepalive-fixture-account",
+                    ),
+                ),
+                _ => unreachable!("fixed profiles"),
+            };
+            let input = fixture_input(ModelRequestRequirements::default());
+            let model_request = if profile == "siwc" {
+                subscription_full(input, "keepalive-scope")
+            } else {
+                full(input)
+            };
+            let outcome = ModelStreamingService::new(&provider)
+                .consume(model_request, ModelStreamCancellation::new())
+                .await;
+            if let Some(expected_error) = expected_error {
+                let error = outcome.expect_err("heartbeat must not complete a failed response");
+                if case == "eof" {
+                    assert!(matches!(
+                        &error,
+                        ModelStreamingError::Provider(ModelProviderError::ResponseInterrupted {
+                            status: 200,
+                            timeout: false,
+                            io_kind,
+                            ..
+                        }) if io_kind == "None"
+                    ));
                 }
-            );
+                assert!(
+                    error.to_string().contains(expected_error),
+                    "{profile} {case}: {error}"
+                );
+                assert!(!error.to_string().contains("keepalive-must-not"));
+            } else {
+                assert_eq!(
+                    outcome.expect("heartbeat must not interrupt completed output"),
+                    ModelStreamOutcome::Completed {
+                        events: vec![
+                            ModelEvent::TextDelta {
+                                text: "answer".to_owned()
+                            },
+                            ModelEvent::TextDelta {
+                                text: " tail".to_owned()
+                            }
+                        ],
+                        completion: ModelResponseCompletion::new(ProviderResponseId::new(
+                            "keepalive-response"
+                        )),
+                    }
+                );
+            }
+            request.await.unwrap();
+            server.await.unwrap();
         }
-        request.await.unwrap();
-        server.await.unwrap();
     }
 }
 
 #[tokio::test]
-async fn standard_and_siwc_profiles_retain_keepalive_rejection() {
-    for profile in ["standard", "siwc"] {
-        let (base_url, request, server) =
-            spawn_sse_server(200, "data: {\"type\":\"keepalive\"}\n\n").await;
+async fn keepalive_after_tool_output_is_inert_across_profiles() {
+    for profile in ["standard", "siwc", "codex"] {
+        let mut call = json!({"type":"function_call","call_id":"heartbeat-call","name":"read_file","arguments":"{\"path\":\"note.txt\"}"});
+        if profile == "siwc" {
+            call["namespace"] = json!("echidna");
+        }
+        let body = [
+            json!({"type":"keepalive","sequence_number":7}),
+            json!({"type":"response.output_item.done","output_index":0,"item":call}),
+            json!({"type":"keepalive","sequence_number":8}),
+            json!({"type":"response.completed","response":{"id":"heartbeat-tool","output":[call]}}),
+        ]
+        .into_iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect::<String>();
+        let (base_url, request, server) = spawn_sse_server(200, &body).await;
         let provider = match profile {
             "standard" => adapter(base_url, FakeCredentialSource::value(Some(FIXTURE_SECRET))),
             "siwc" => {
                 subscription_adapter(base_url, FakeCredentialSource::value(Some(FIXTURE_SECRET)))
             }
-            _ => unreachable!("fixed profiles"),
-        };
-        let model_request = match profile {
-            "standard" => full(fixture_input(ModelRequestRequirements::default())),
-            "siwc" => subscription_full(
-                fixture_input(ModelRequestRequirements::default()),
-                "keepalive-siwc-rejection",
+            "codex" => codex_subscription_adapter(
+                base_url,
+                AccountBoundCredentialSource::new(
+                    "codex_subscription:fixture",
+                    "heartbeat-bearer",
+                    "heartbeat-account",
+                ),
             ),
             _ => unreachable!("fixed profiles"),
         };
-        let error = ModelStreamingService::new(&provider)
+        let input = fixture_input(ModelRequestRequirements::default());
+        let model_request = if profile == "siwc" {
+            subscription_full(input, "heartbeat-tool-scope")
+        } else {
+            full(input)
+        };
+        let result = ModelStreamingService::new(&provider)
             .consume(model_request, ModelStreamCancellation::new())
-            .await
-            .expect_err("unobserved profiles retain unknown-event rejection");
-        assert!(
-            matches!(error, ModelStreamingError::Provider(ModelProviderError::ProtocolFailure { message })
-            if message.contains("unsupported Responses event `keepalive`")),
+            .await;
+        assert_eq!(
+            result.unwrap(),
+            ModelStreamOutcome::Completed {
+                events: vec![ModelEvent::ToolCall {
+                    call: ToolCall::new(
+                        ToolCallId::new("heartbeat-call"),
+                        ToolName::new("read_file"),
+                        json!({"path":"note.txt"})
+                    )
+                }],
+                completion: ModelResponseCompletion::new(ProviderResponseId::new("heartbeat-tool")),
+            },
             "{profile}"
         );
         request.await.unwrap();
@@ -1938,8 +1999,8 @@ fn codex_subscription_rejects_unbound_ready_and_pending_credentials_before_trans
 }
 
 #[tokio::test]
-async fn subscription_tool_loop_replays_opaque_reasoning_without_disclosure() {
-    for profile in ["siwc", "codex"] {
+async fn responses_tool_loop_replays_opaque_reasoning_without_disclosure() {
+    for profile in ["standard", "siwc", "codex"] {
         let metadata_canary = format!("subscription-metadata-canary-{profile}");
         let summary_text = format!("subscription-summary-canary-{profile}");
         let summary = json!([{"type": "summary_text", "text": summary_text}]);
@@ -1951,6 +2012,8 @@ async fn subscription_tool_loop_replays_opaque_reasoning_without_disclosure() {
             "encrypted_content": "ciphertext-canary",
             "summary": summary.clone(),
         });
+        let mut snapshot_reasoning = reasoning.clone();
+        snapshot_reasoning["encrypted_content"] = json!("snapshot-ciphertext-canary");
         let mut call = json!({
             "type": "function_call",
             "call_id": "call-subscription",
@@ -1971,7 +2034,7 @@ async fn subscription_tool_loop_replays_opaque_reasoning_without_disclosure() {
             }));
         }
         first_events.push(json!({"type": "response.completed", "response": {
-            "id": "response-subscription", "status": "completed", "output": [reasoning, call],
+            "id": "response-subscription", "status": "completed", "output": [snapshot_reasoning, call],
         }}));
         let first = first_events
             .into_iter()
@@ -1984,6 +2047,15 @@ async fn subscription_tool_loop_replays_opaque_reasoning_without_disclosure() {
         let (base_url, mut requests, server) =
             spawn_sse_sequence_server(vec![first, second.to_owned()]).await;
         let provider = match profile {
+            "standard" => ResponsesHttpAdapter::new(
+                ResponsesHttpConfig::new(
+                    base_url,
+                    "fixture-model",
+                    FIXTURE_CREDENTIAL_REFERENCE,
+                    subscription_capabilities(),
+                ),
+                FakeCredentialSource::value(Some(FIXTURE_SECRET)),
+            ),
             "siwc" => {
                 subscription_adapter(base_url, FakeCredentialSource::value(Some(FIXTURE_SECRET)))
             }
@@ -2048,6 +2120,11 @@ async fn subscription_tool_loop_replays_opaque_reasoning_without_disclosure() {
         let first_wire: Value = serde_json::from_str(&first_request.body).unwrap();
         let second_wire: Value = serde_json::from_str(&second_request.body).unwrap();
         match profile {
+            "standard" => {
+                assert!(!first_request.headers.contains_key("chatgpt-account-id"));
+                assert!(first_wire.get("include").is_none());
+                assert_eq!(first_wire["tools"][0]["type"], json!("function"));
+            }
             "siwc" => {
                 assert!(!first_request.headers.contains_key("chatgpt-account-id"));
                 assert!(!second_request.headers.contains_key("chatgpt-account-id"));
@@ -2092,7 +2169,7 @@ async fn subscription_tool_loop_replays_opaque_reasoning_without_disclosure() {
         assert_eq!(input[2]["name"], json!("search_files"));
         match profile {
             "siwc" => assert_eq!(input[2]["namespace"], json!("echidna")),
-            "codex" => assert!(input[2].get("namespace").is_none()),
+            "codex" | "standard" => assert!(input[2].get("namespace").is_none()),
             _ => unreachable!("the fixed profiles are exhaustive"),
         }
         assert_eq!(input[3]["type"], json!("function_call_output"));
@@ -2215,6 +2292,321 @@ async fn subscription_decoder_enforces_siwc_and_codex_namespaces_but_preserves_s
     ));
     request.await.unwrap();
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn opaque_snapshot_mismatch_reports_bounded_difference_and_still_rejects() {
+    let item = json!({"type":"reasoning","id":"reasoning-diagnostic","summary":[],
+        "encrypted_content":"fixture-prior-cipher"});
+    let mut final_item = item.clone();
+    final_item["id"] = json!("different-reasoning-id");
+    final_item["encrypted_content"] = json!("fixture-terminal-cipher-longer");
+    let body = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.completed","response":{"id":"diagnostic-response",
+            "status":"completed","output":[final_item]}})
+    );
+    let (url, request, server) = spawn_sse_server(200, &body).await;
+    let provider = adapter(url, FakeCredentialSource::value(Some(FIXTURE_SECRET)));
+    let result = ModelStreamingService::new(&provider)
+        .consume(
+            subscription_full(
+                fixture_input(ModelRequestRequirements::default()),
+                "diagnostic-scope",
+            ),
+            ModelStreamCancellation::new(),
+        )
+        .await;
+    request.await.unwrap();
+    server.await.unwrap();
+    let Err(ModelStreamingError::Provider(ModelProviderError::ProtocolFailure { message })) =
+        result
+    else {
+        panic!("inconsistent completed output must remain rejected: {result:?}");
+    };
+    for expected in [
+        "completed output disagrees with completed non-text items",
+        "snapshot_index=0 prior_index=Some(0) prior_present=true",
+        "prior_events=1 snapshot_events=1",
+        "detail=opaque scope_equal=true reference_equal=false",
+        "prior_encoded_bytes=",
+        "snapshot_encoded_bytes=",
+    ] {
+        assert!(message.contains(expected), "{message}");
+    }
+    assert!(!message.contains("fixture-prior-cipher"));
+    assert!(!message.contains("fixture-terminal-cipher"));
+    assert!(!message.contains("reasoning-diagnostic"));
+    assert!(!message.contains("diagnostic-response"));
+    assert!(!message.contains("diagnostic-scope"));
+    assert!(message.len() < 512, "{message}");
+}
+
+#[tokio::test]
+async fn opaque_snapshot_requires_matching_identity_shape_and_explicit_index() {
+    let item = json!({"type":"reasoning","id":"reasoning-shape","summary":[],
+        "content":[],"status":"completed","encrypted_content":"done-cipher"});
+    let mut changed_id = item.clone();
+    changed_id["id"] = json!("different-id");
+    let mut changed_summary = item.clone();
+    changed_summary["summary"] = json!([{"type":"summary_text","text":"different"}]);
+    let mut changed_content = item.clone();
+    changed_content["content"] = json!(null);
+    let mut bad_cipher = item.clone();
+    bad_cipher["encrypted_content"] = json!(42);
+    let mut oversized_cipher = item.clone();
+    oversized_cipher["encrypted_content"] = json!("x".repeat(4 * 1024 * 1024));
+    let mut changed_cipher = item.clone();
+    changed_cipher["encrypted_content"] = json!("snapshot-cipher");
+    for (case, index, snapshot) in [
+        ("id", Some(0), changed_id),
+        ("summary", Some(0), changed_summary),
+        ("content", Some(0), changed_content),
+        ("malformed", Some(0), bad_cipher),
+        ("oversized", Some(0), oversized_cipher),
+        ("missing-index", None, changed_cipher.clone()),
+        ("wrong-index", Some(1), changed_cipher),
+    ] {
+        let mut done = json!({"type":"response.output_item.done","item":item});
+        if let Some(index) = index {
+            done["output_index"] = json!(index);
+        }
+        let body = format!(
+            "data: {done}\n\ndata: {}\n\n",
+            json!({
+                "type":"response.completed", "response":{
+                    "id":"response-shape", "status":"completed", "output":[snapshot]
+                }
+            })
+        );
+        let (url, request, server) = spawn_sse_server_chunked(200, &body, 64 * 1024).await;
+        let provider = adapter(url, FakeCredentialSource::value(Some(FIXTURE_SECRET)));
+        let result = ModelStreamingService::new(&provider)
+            .consume(
+                subscription_full(
+                    fixture_input(ModelRequestRequirements::default()),
+                    "shape-scope",
+                ),
+                ModelStreamCancellation::new(),
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(ModelStreamingError::Provider(
+                    ModelProviderError::ProtocolFailure { .. }
+                ))
+            ),
+            "{case}: {result:?}"
+        );
+        request.await.unwrap();
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn standard_rejects_malformed_and_oversized_opaque_reasoning() {
+    let cases = [
+        (
+            json!({"type":"reasoning","id":"missing-summary","encrypted_content":"cipher"}),
+            "requires array `summary`",
+        ),
+        (
+            json!({"type":"reasoning","id":"invalid-ciphertext","summary":[],"encrypted_content":42}),
+            "requires non-empty string `encrypted_content`",
+        ),
+        (
+            json!({"type":"reasoning","id":"oversized","summary":[],"encrypted_content":"x".repeat(4 * 1024 * 1024)}),
+            "exceeds the bounded continuation size",
+        ),
+    ];
+    for (item, expected) in cases {
+        let body = format!(
+            "data: {}\n\n",
+            json!({"type":"response.output_item.done","output_index":0,"item":item})
+        );
+        let (url, request, server) = spawn_sse_server_chunked(200, &body, 64 * 1024).await;
+        let provider = adapter(url, FakeCredentialSource::value(Some(FIXTURE_SECRET)));
+        let result = ModelStreamingService::new(&provider)
+            .consume(
+                subscription_full(
+                    fixture_input(ModelRequestRequirements::default()),
+                    "malformed-scope",
+                ),
+                ModelStreamCancellation::new(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(ModelStreamingError::Provider(ModelProviderError::ProtocolFailure {message})) if message.contains(expected))
+        );
+        request.await.unwrap();
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn malformed_empty_encrypted_values_cannot_dispatch_staged_tool_calls() {
+    for encrypted in [json!([]), json!({})] {
+        let call = json!({
+            "type":"function_call", "call_id":"must-not-run", "name":"write_file",
+            "arguments":"{\"path\":\"must-not-exist.txt\",\"content\":\"not executed\",\"expected_hash\":null}"
+        });
+        let reasoning = json!({
+            "type":"reasoning", "id":"malformed-reasoning", "summary":[],
+            "encrypted_content":encrypted
+        });
+        let body = [
+            json!({"type":"response.output_item.done", "output_index":0, "item":call}),
+            json!({"type":"response.output_item.done", "output_index":1, "item":reasoning}),
+            json!({"type":"response.completed", "response":{"id":"must-not-commit", "status":"completed", "output":[call,reasoning]}}),
+        ].into_iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+        let (url, request, server) = spawn_sse_server(200, &body).await;
+        let provider = adapter(url, FakeCredentialSource::value(Some(FIXTURE_SECRET)));
+        let directory = support::TemporaryDirectory::new("empty-encrypted-atomicity");
+        let tools = ToolRegistry::for_project(directory.path());
+        let mut agent = AgentLoop::new(&provider, &tools);
+        let error = agent
+            .run_turn("reject invalid continuation", AgentCancellation::new())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires non-empty string `encrypted_content`"),
+            "{error}"
+        );
+        assert_eq!(
+            agent.history().items(),
+            &[ContentItem::user_text("reject invalid continuation")]
+        );
+        assert!(!directory.path().join("must-not-exist.txt").exists());
+        request.await.unwrap();
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn standard_incremental_retains_earlier_opaque_items_for_full_delivery() {
+    let reasoning = |id: &str| {
+        json!({
+            "type":"reasoning", "id":id, "summary":[],
+            "encrypted_content":format!("ciphertext-{id}")
+        })
+    };
+    let completed = |id: &str, output: Value| {
+        let events = output
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                format!(
+                    "data: {}\n\n",
+                    json!({"type":"response.output_item.done","output_index":index,"item":item})
+                )
+            })
+            .collect::<String>();
+        events
+            + &format!(
+                "data: {}\n\n",
+                json!({
+                    "type":"response.completed", "response":{"id":id,"status":"completed","output":output}
+                })
+            )
+    };
+    let (url, mut requests, server) = spawn_sse_sequence_server(vec![
+        completed("response-1", json!([reasoning("first")])),
+        completed("response-2", json!([reasoning("second")])),
+        completed("response-3", json!([])),
+        completed("response-4", json!([])),
+        completed("response-5", json!([])),
+    ])
+    .await;
+    let source = FakeCredentialSource::value(Some(FIXTURE_SECRET));
+    let provider = adapter(url, source.clone());
+    let service = ModelStreamingService::new(&provider);
+    let scope: echidna::domain::model::OpaqueContinuationScope =
+        serde_json::from_value(json!("standard-incremental-scope")).unwrap();
+    let input = || {
+        ModelInputIR::current(
+            "fixture",
+            vec![ContentItem::user_text("step")],
+            ModelRequestRequirements::default(),
+        )
+    };
+    let mut references = Vec::new();
+    for step in 0..3 {
+        let request = if step == 0 {
+            ModelRequest::full(input())
+        } else {
+            ModelRequest::incremental(input(), ProviderResponseId::new(format!("response-{step}")))
+        }
+        .with_opaque_continuation_scope(scope.clone());
+        let ModelStreamOutcome::Completed { events, .. } = service
+            .consume(request, ModelStreamCancellation::new())
+            .await
+            .unwrap()
+        else {
+            panic!("fixture must complete")
+        };
+        references.extend(events.into_iter().filter_map(|event| match event {
+            ModelEvent::OpaqueContinuation { reference } => Some(reference),
+            _ => None,
+        }));
+    }
+    assert_eq!(references.len(), 2);
+    let retained = ModelInputIR::current(
+        "fixture",
+        references
+            .iter()
+            .cloned()
+            .map(|reference| ContentItem::OpaqueContinuation { reference })
+            .collect(),
+        ModelRequestRequirements::default(),
+    );
+    let foreign = subscription_full(retained.clone(), "foreign-scope");
+    assert!(
+        matches!(provider.stream(foreign), Err(ModelProviderError::RequestEncodingFailure {message}) if message.contains("another delivery session"))
+    );
+    let other = adapter(
+        "http://127.0.0.1:1/v1",
+        FakeCredentialSource::value(Some(FIXTURE_SECRET)),
+    );
+    assert!(
+        matches!(other.stream(ModelRequest::full(retained.clone()).with_opaque_continuation_scope(scope.clone())), Err(ModelProviderError::RequestEncodingFailure {message}) if message.contains("unavailable"))
+    );
+    service
+        .consume(
+            ModelRequest::full(retained.clone()).with_opaque_continuation_scope(scope.clone()),
+            ModelStreamCancellation::new(),
+        )
+        .await
+        .unwrap();
+    service
+        .consume(
+            ModelRequest::full(input()).with_opaque_continuation_scope(scope.clone()),
+            ModelStreamCancellation::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(provider.stream(ModelRequest::full(retained).with_opaque_continuation_scope(scope)),
+        Err(ModelProviderError::RequestEncodingFailure {message}) if message.contains("unavailable"))
+    );
+    let mut wires = Vec::new();
+    for _ in 0..5 {
+        wires.push(serde_json::from_str::<Value>(&requests.recv().await.unwrap().body).unwrap());
+    }
+    server.await.unwrap();
+    assert_eq!(wires[1]["previous_response_id"], "response-1");
+    assert_eq!(wires[2]["previous_response_id"], "response-2");
+    assert!(wires[3].get("previous_response_id").is_none());
+    assert_eq!(
+        wires[3]["input"],
+        json!([reasoning("first"), reasoning("second")])
+    );
+    assert_eq!(source.references().len(), 5);
 }
 
 #[tokio::test]
@@ -2413,10 +2805,12 @@ async fn subscription_opaque_store_rejects_cumulative_payloads_without_commit_or
 }
 
 #[tokio::test]
-async fn subscription_failed_or_incomplete_opaque_tool_samples_are_atomic_and_not_retried() {
-    for profile in ["siwc", "codex"] {
+async fn failed_or_incomplete_opaque_tool_samples_are_atomic_and_not_retried() {
+    for profile in ["standard", "siwc", "codex"] {
         for case in ["failed", "incomplete", "unknown"] {
             let expected = match (profile, case) {
+                ("standard", "failed") => "Responses provider failed",
+                ("standard", "incomplete") => "Responses provider response was incomplete",
                 ("siwc", "failed") => {
                     "ChatGPT subscription Responses stream reported response.failed"
                 }
@@ -2495,6 +2889,7 @@ async fn subscription_failed_or_incomplete_opaque_tool_samples_are_atomic_and_no
                 "workspace-atomic",
             );
             let provider = match profile {
+                "standard" => adapter(base_url, siwc_credentials.clone()),
                 "siwc" => subscription_adapter(base_url, siwc_credentials.clone()),
                 "codex" => codex_subscription_adapter(base_url, codex_credentials.clone()),
                 _ => unreachable!("the fixed profiles are exhaustive"),
@@ -2545,6 +2940,10 @@ async fn subscription_failed_or_incomplete_opaque_tool_samples_are_atomic_and_no
                 "{profile}/{case}: the staged ToolCall must not execute"
             );
             match profile {
+                "standard" => assert_eq!(
+                    siwc_credentials.references(),
+                    vec![FIXTURE_CREDENTIAL_REFERENCE]
+                ),
                 "siwc" => assert_eq!(
                     siwc_credentials.references(),
                     vec!["chatgpt_subscription:fixture"],
@@ -4025,7 +4424,7 @@ async fn malformed_unknown_and_uncompleted_streams_are_protocol_errors() {
         ),
         (
             "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"content\":[],\"encrypted_content\":\"opaque\"}}\n\n",
-            "only unsupported encrypted content",
+            "requires a non-empty string `id`",
         ),
         (
             "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"content\":[{\"type\":\"future_reasoning\",\"text\":\"opaque\"}]}}\n\n",

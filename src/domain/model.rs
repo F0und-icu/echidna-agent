@@ -10,7 +10,9 @@ use super::context::{ProviderSessionRef, ProviderSessionRole};
 use super::tools::{ToolCall, ToolResult, ToolSpec};
 
 /// The current version of the semantic model input representation.
-pub const MODEL_INPUT_IR_SCHEMA_VERSION: u16 = 4;
+pub const MODEL_INPUT_IR_SCHEMA_VERSION: u16 = 6;
+pub(crate) const MODEL_INPUT_IR_V5_SCHEMA_VERSION: u16 = 5;
+pub(crate) const MODEL_INPUT_IR_V4_SCHEMA_VERSION: u16 = 4;
 pub(crate) const MODEL_INPUT_IR_V2_SCHEMA_VERSION: u16 = 2;
 pub(crate) const MODEL_INPUT_IR_V3_SCHEMA_VERSION: u16 = 3;
 pub(crate) const MAX_TOOL_ARGUMENT_CORRECTIONS_PER_TURN: u8 = 2;
@@ -119,6 +121,10 @@ pub enum ContentItem {
         role: MessageRole,
         artifact_id: ArtifactId,
     },
+    AudioArtifact {
+        role: MessageRole,
+        artifact_id: ArtifactId,
+    },
     ToolCall {
         call: ToolCall,
     },
@@ -142,6 +148,11 @@ pub enum ContentItem {
 }
 
 impl ContentItem {
+    pub(crate) fn audio_reference_text(artifact_id: &ArtifactId) -> String {
+        format!(
+            "Attached audio Artifact: {artifact_id}. Use transcribe_audio with this Artifact ID when transcription is needed."
+        )
+    }
     pub fn user_text(text: impl Into<String>) -> Self {
         Self::Text {
             role: MessageRole::User,
@@ -276,9 +287,24 @@ pub struct ModelRequestRequirements {
     /// Total generated tokens, including reasoning; not a billing limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    /// Explicit hosted image operation bound to this immutable sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_image_model: Option<String>,
+    /// Hosted image generation uses the Provider's default model.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::domain::agent_evolution::is_false"
+    )]
+    pub hosted_image_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_image_quality: Option<String>,
 }
 
 impl ModelRequestRequirements {
+    pub(crate) fn hosted_image_enabled(&self) -> bool {
+        self.hosted_image_default || self.hosted_image_model.is_some()
+    }
+
     pub(crate) fn normalized_for_tool_specs(mut self, has_tool_specs: bool) -> Self {
         if has_tool_specs {
             self.tool_call = true;
@@ -305,8 +331,20 @@ impl ModelInputIR {
         content_items: Vec<ContentItem>,
         requirements: ModelRequestRequirements,
     ) -> Self {
+        let schema_version = if requirements.hosted_image_default {
+            MODEL_INPUT_IR_SCHEMA_VERSION
+        } else if requirements.hosted_image_model.is_some()
+            || requirements.hosted_image_quality.is_some()
+            || content_items
+                .iter()
+                .any(|item| matches!(item, ContentItem::AudioArtifact { .. }))
+        {
+            MODEL_INPUT_IR_V5_SCHEMA_VERSION
+        } else {
+            MODEL_INPUT_IR_V4_SCHEMA_VERSION
+        };
         Self {
-            schema_version: ModelInputIrSchemaVersion::new(MODEL_INPUT_IR_SCHEMA_VERSION),
+            schema_version: ModelInputIrSchemaVersion::new(schema_version),
             instructions: instructions.into(),
             content_items,
             tool_specs: Vec::new(),
@@ -455,7 +493,9 @@ impl ModelCapabilities {
 
         for item in &input.content_items {
             match item {
-                ContentItem::Text { .. } if !self.text_input => {
+                ContentItem::Text { .. } | ContentItem::AudioArtifact { .. }
+                    if !self.text_input =>
+                {
                     return Err(ModelCapabilityError::TextInputUnsupported);
                 }
                 ContentItem::ImageArtifact { artifact_id, .. } if !self.image_input => {
@@ -478,6 +518,7 @@ impl ModelCapabilities {
                 }
                 ContentItem::Text { .. }
                 | ContentItem::ImageArtifact { .. }
+                | ContentItem::AudioArtifact { .. }
                 | ContentItem::ToolCall { .. }
                 | ContentItem::ToolResult { .. }
                 | ContentItem::Reasoning { .. }
@@ -608,7 +649,20 @@ pub enum ModelEvent {
     ToolCall {
         call: ToolCall,
     },
+    /// Completed provider-hosted media, staged until the whole sample completes.
+    HostedImage {
+        item: HostedImageOutput,
+    },
     Usage {
         usage: ModelUsage,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedImageOutput {
+    pub output_item_id: String,
+    pub provider_binding: String,
+    pub media_type: String,
+    pub bytes: Vec<u8>,
 }

@@ -357,6 +357,10 @@ fn canonical_content_item(item: &ContentItem) -> ContentItem {
             role: *role,
             artifact_id: artifact_id.clone(),
         },
+        ContentItem::AudioArtifact { role, artifact_id } => ContentItem::AudioArtifact {
+            role: *role,
+            artifact_id: artifact_id.clone(),
+        },
         ContentItem::ToolCall { call } => ContentItem::ToolCall {
             call: crate::domain::tools::ToolCall::new(
                 call.call_id.clone(),

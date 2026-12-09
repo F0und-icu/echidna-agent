@@ -10,6 +10,7 @@ use crate::domain::tools::ToolCallId;
 
 /// The first independently versioned Artifact payload shape.
 pub const ARTIFACT_SCHEMA_VERSION: u16 = 2;
+const HOSTED_ARTIFACT_SCHEMA_VERSION: u16 = 3;
 
 /// Versioned Artifact facts carried by the existing Research Event stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,7 +35,11 @@ impl ArtifactEvent {
 
     pub fn encode_payload(&self) -> Result<Value, ArtifactEventError> {
         let payload = VersionedArtifactPayload {
-            _artifact_schema_version: ARTIFACT_SCHEMA_VERSION,
+            _artifact_schema_version: if self.record().provider_sample.is_some() {
+                HOSTED_ARTIFACT_SCHEMA_VERSION
+            } else {
+                ARTIFACT_SCHEMA_VERSION
+            },
             record: self.record().clone(),
         };
         serde_json::to_value(payload).map_err(|error| ArtifactEventError::MalformedPayload {
@@ -77,9 +82,22 @@ impl ArtifactEvent {
                 .map_err(|error| ArtifactEventError::MalformedPayload {
                     message: error.to_string(),
                 })?,
-            value if value == u64::from(ARTIFACT_SCHEMA_VERSION) => {
+            value
+                if value == u64::from(ARTIFACT_SCHEMA_VERSION)
+                    || value == u64::from(HOSTED_ARTIFACT_SCHEMA_VERSION) =>
+            {
                 serde_json::from_value::<VersionedArtifactPayload>(payload)
-                    .map(|payload| payload.record)
+                    .and_then(|payload| {
+                        if (value == u64::from(HOSTED_ARTIFACT_SCHEMA_VERSION))
+                            == payload.record.provider_sample.is_some()
+                        {
+                            Ok(payload.record)
+                        } else {
+                            Err(serde::de::Error::custom(
+                                "Artifact schema version does not match producer",
+                            ))
+                        }
+                    })
                     .map_err(|error| ArtifactEventError::MalformedPayload {
                         message: error.to_string(),
                     })?
@@ -180,7 +198,10 @@ impl LegacyArtifactRecord {
             size_bytes: record.size_bytes,
             source_path: record.source_path.clone(),
             created_by_event_id: record.created_by_event_id.clone(),
-            produced_by_tool_call_id: record.produced_by_tool_call_id.clone(),
+            produced_by_tool_call_id: record
+                .produced_by_tool_call_id
+                .clone()
+                .expect("target Artifact has a Tool producer"),
             target_snapshot_id: target_snapshot_id.clone(),
             toolchain_fingerprint: record.toolchain_fingerprint.clone(),
             parent_artifact_ids: record.parent_artifact_ids.clone(),
@@ -196,7 +217,8 @@ impl LegacyArtifactRecord {
             size_bytes: self.size_bytes,
             source_path: self.source_path,
             created_by_event_id: self.created_by_event_id,
-            produced_by_tool_call_id: self.produced_by_tool_call_id,
+            produced_by_tool_call_id: Some(self.produced_by_tool_call_id),
+            provider_sample: None,
             scope: ArtifactScope::Target {
                 target_snapshot_id: self.target_snapshot_id,
             },

@@ -514,7 +514,7 @@ fn hash_open_existing_blob(
     Ok((blob_id, size_bytes))
 }
 
-fn open_regular_source(path: &Path) -> Result<File, LocalArtifactStoreError> {
+pub(crate) fn open_regular_source(path: &Path) -> Result<File, LocalArtifactStoreError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             Err(LocalArtifactStoreError::SourceSymlink {

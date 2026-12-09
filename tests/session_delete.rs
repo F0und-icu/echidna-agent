@@ -205,7 +205,8 @@ fn shared_session_artifact(
             size_bytes: bytes.len() as u64,
             source_path: format!("fixture/{artifact_id}.bin"),
             created_by_event_id: EventId::new(event_id),
-            produced_by_tool_call_id: ToolCallId::new(format!("call-{artifact_id}")),
+            produced_by_tool_call_id: Some(ToolCallId::new(format!("call-{artifact_id}"))),
+            provider_sample: None,
             scope: ArtifactScope::Session {
                 session_id: StreamId::new(session_id),
             },

@@ -1359,7 +1359,8 @@ fn seed_search_artifact(
             size_bytes: body.len() as u64,
             source_path: format!("{id}.txt"),
             created_by_event_id: EventId::new(format!("research-{label}")),
-            produced_by_tool_call_id: ToolCallId::new(format!("{id}-call")),
+            produced_by_tool_call_id: Some(ToolCallId::new(format!("{id}-call"))),
+            provider_sample: None,
             scope: ArtifactScope::Session {
                 session_id: StreamId::new(session),
             },

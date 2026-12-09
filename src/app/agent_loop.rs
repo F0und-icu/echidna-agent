@@ -206,6 +206,21 @@ pub struct InitialImagePrimaryContext {
 }
 
 impl InitialImagePrimaryContext {
+    pub(crate) fn audio(
+        artifact_id: ArtifactId,
+        primary_profile: ModelProfile,
+        primary_capability_hash: String,
+    ) -> Result<Self, AgentLoopError> {
+        Ok(Self {
+            provenance: ContextProvenance::operator_audio(&artifact_id)?,
+            content_item: ContentItem::AudioArtifact {
+                role: MessageRole::User,
+                artifact_id,
+            },
+            primary_profile,
+            primary_capability_hash,
+        })
+    }
     pub(crate) fn direct(
         source_artifact_id: ArtifactId,
         delivery_artifact_id: ArtifactId,
@@ -295,6 +310,10 @@ pub type ToolExecutionReceiptStage<'a> =
 /// checkpointed at scheduler completion; and ordered paired Tool Results are
 /// checkpointed before a later model sample.
 pub(crate) enum ChatDurabilityCheckpoint<'a> {
+    HostedImage {
+        item: &'a crate::domain::model::HostedImageOutput,
+        artifact_id: &'a mut Option<ArtifactId>,
+    },
     Usage {
         provider_session: &'a crate::domain::context::ProviderSessionRef,
         usage: crate::domain::model::ModelUsage,
@@ -1255,6 +1274,9 @@ where
                     cache: self.fragment_cache.as_deref(),
                     budget: context_budget,
                     capabilities: &capabilities,
+                    hosted_image_default: self.provider.hosted_image_default(),
+                    hosted_image_model: self.provider.hosted_image_model(),
+                    hosted_image_quality: self.provider.hosted_image_quality(),
                     tool_specs,
                     prior_manifest: self
                         .committed_delivery
@@ -1372,7 +1394,7 @@ where
                     }
                     Err(AgentLoopError::Model(ModelStreamingError::Provider(
                         ModelProviderError::ContinuationRejected { .. },
-                    ))) => {
+                    ))) if !sampling_step.requirements().hosted_image_enabled() => {
                         self.provider_session
                             .reset(BaselineInvalidationReason::ProviderRejected);
                         let fallback_assessment = BaselineAssessment::FullRequest {
@@ -1436,7 +1458,7 @@ where
             let stream = match stream {
                 Err(AgentLoopError::Model(ModelStreamingError::Provider(
                     ModelProviderError::InvalidToolArguments { diagnostic },
-                ))) => {
+                ))) if !sampling_step.requirements().hosted_image_enabled() => {
                     // No model sample has committed and no sibling ToolCall
                     // has dispatched. Persist rejection before any correction.
                     if let Some(stage) = durability.as_deref_mut() {
@@ -1473,13 +1495,28 @@ where
                     });
                 }
             };
-            let sample = ModelSample::from_events(events);
+            let mut sample = ModelSample::from_events(events);
             let tool_calls = sample.tool_calls();
             let assistant_text = sample.assistant_text();
-            if tool_calls.is_empty() && assistant_text.is_empty() {
+            if tool_calls.is_empty() && assistant_text.is_empty() && !sample.has_hosted_images() {
                 return Err(AgentLoopError::EmptyModelResponse);
             }
             self.require_continuation_identity(&completion, capabilities.incremental_input)?;
+            sample.publish_hosted_images(|item| {
+                let stage = durability.as_deref_mut().ok_or_else(|| {
+                    AgentLoopError::HistoryCheckpointCommit {
+                        message: "hosted image requires the Session Artifact publisher".to_owned(),
+                    }
+                })?;
+                let mut artifact_id = None;
+                stage(ChatDurabilityCheckpoint::HostedImage {
+                    item,
+                    artifact_id: &mut artifact_id,
+                })?;
+                artifact_id.ok_or_else(|| AgentLoopError::HistoryCheckpointCommit {
+                    message: "hosted image publisher did not return an Artifact ID".to_owned(),
+                })
+            })?;
             let server_output_items = sample.content_items();
             let sample_history_start = self.history.items().len();
             sample.commit(&mut self.history)?;

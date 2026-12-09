@@ -101,7 +101,9 @@ fn history_source(
         (writer.bytes, writer.position)
     };
     let role = match item {
-        ContentItem::Text { role, .. } | ContentItem::ImageArtifact { role, .. } => Some(*role),
+        ContentItem::Text { role, .. }
+        | ContentItem::ImageArtifact { role, .. }
+        | ContentItem::AudioArtifact { role, .. } => Some(*role),
         _ => None,
     };
     Ok(ContextSource {

@@ -10,6 +10,7 @@ pub mod fragment_cache;
 pub(crate) mod http_error_body;
 pub mod image;
 pub(crate) mod mcp;
+pub(crate) mod media;
 pub mod mock_model;
 pub mod project_event_store;
 pub(crate) mod project_memory;

@@ -18,6 +18,7 @@ macro_rules! console_eprintln {
     ($($arg:tt)*) => {{ crate::chat_display::print(format_args!("{}\n", format_args!($($arg)*)), true); }};
 }
 
+mod audio;
 mod compaction;
 mod compaction_graph;
 mod context;
@@ -229,7 +230,7 @@ pub(crate) async fn run(
             theme.welcome();
             if research_enabled {
                 console_println!(
-                    "{} session `{}` with domain `{}` and phase `{}`. Enter a line, or use /paste, /image, /domain, /phase, /context, /memory, /compact, /resume, /stop, /exit or EOF. While running in a terminal, /stop or a new instruction interrupts the current Turn before further input is handled.",
+                    "{} session `{}` with domain `{}` and phase `{}`. Enter a line, or use /paste, /image, /audio, /domain, /phase, /context, /memory, /compact, /resume, /stop, /exit or EOF. While running in a terminal, /stop or a new instruction interrupts the current Turn before further input is handled.",
                     disposition.message(),
                     session_id.as_str(),
                     domain.id(),
@@ -239,7 +240,7 @@ pub(crate) async fn run(
                 );
             } else {
                 console_println!(
-                    "{} session `{}` with Agent `{}`. Enter a task, or use /agent, /agent reload, /agent use <path>, /memory, /image, /compact, /resume or /exit.",
+                    "{} session `{}` with Agent `{}`. Enter a task, or use /agent, /agent reload, /agent use <path>, /memory, /image, /audio, /compact, /resume or /exit.",
                     disposition.message(),
                     session_id.as_str(),
                     session.binding.definition().id().as_str()
@@ -255,6 +256,7 @@ pub(crate) async fn run(
         let mut pending_domain = requested_domain.map(DomainProfileSelection::operator);
         let mut pending_phase = requested_phase.map(ResearchPhaseSelection::operator);
         let mut pending_images: Vec<vision::PendingImage> = Vec::new();
+        let mut pending_audio: Vec<crate::domain::artifacts::ArtifactId> = Vec::new();
         let mut recovery_state = if capacity_required {
             recovery::RecoveryState::ContextChangeRequired
         } else {
@@ -362,9 +364,9 @@ pub(crate) async fn run(
                     Some("Session release requires resolving the stopped state first.")
                 } else if !completed_turn_boundary {
                     Some("Session release requires a completed Turn; the last Turn was cancelled.")
-                } else if !pending_images.is_empty() {
+                } else if !pending_images.is_empty() || !pending_audio.is_empty() {
                     Some(
-                        "Session release requires no queued images; submit them or use /image cancel.",
+                        "Session release requires no queued media; submit them or use /image cancel and /audio cancel.",
                     )
                 } else if tools.has_active_processes() {
                     Some("Session release requires all running or stopping Jobs/PTYs to finish.")
@@ -494,9 +496,9 @@ pub(crate) async fn run(
                         "Model reload requires a completed Turn; the last Turn was cancelled."
                             .to_owned(),
                     )
-                } else if !pending_images.is_empty() {
+                } else if !pending_images.is_empty() || !pending_audio.is_empty() {
                     Err(
-                        "Model reload requires no queued images; submit them or use /image cancel."
+                        "Model reload requires no queued media; submit them or use /image cancel and /audio cancel."
                             .to_owned(),
                     )
                 } else if let Err(error) = agent.history().ensure_all_tool_calls_paired() {
@@ -518,13 +520,17 @@ pub(crate) async fn run(
                         })
                 };
                 let candidate = match candidate {
-                    Ok(candidate) if composition.mcp_changed(&candidate) => {
+                    Ok(candidate) => {
                         let state = session.durable_state()?;
                         let preparation = async {
-                            let discovered = candidate
-                                .discover_chat_mcp()
-                                .await
-                                .map_err(|error| error.to_string())?;
+                            let discovered = if composition.mcp_changed(&candidate) {
+                                candidate
+                                    .discover_chat_mcp()
+                                    .await
+                                    .map_err(|error| error.to_string())?
+                            } else {
+                                discovered_mcp.clone()
+                            };
                             let candidate_tools = session
                                 .bound_tools(&discovered, &candidate)
                                 .map_err(|error| error.to_string())?;
@@ -548,7 +554,6 @@ pub(crate) async fn run(
                         .await;
                         preparation.map(|prepared| (candidate, Some(prepared)))
                     }
-                    Ok(candidate) => Ok((candidate, None)),
                     Err(error) => Err(error),
                 };
                 let (status, message) = match candidate {
@@ -574,6 +579,7 @@ pub(crate) async fn run(
                         );
                         if let Some((discovered, candidate_tools, prompt)) = prepared_mcp {
                             tools.replace_mcp_from(&candidate_tools);
+                            tools.replace_media_from(&candidate_tools);
                             discovered_mcp = discovered;
                             agent.queue_prompt_composition(prompt);
                         }
@@ -766,9 +772,9 @@ pub(crate) async fn run(
                 || line.starts_with("/agent reload ")
                 || line.starts_with("/agent use ")
             {
-                if !pending_images.is_empty() {
+                if !pending_images.is_empty() || !pending_audio.is_empty() {
                     console_println!(
-                        "Agent changes require no queued images; submit them or use /image cancel."
+                        "Agent changes require no queued media; submit them or use /image cancel and /audio cancel."
                     );
                     continue;
                 }
@@ -899,9 +905,12 @@ pub(crate) async fn run(
                     console_println!("RSI is not enabled for this Agent.");
                     continue;
                 }
-                if tools.has_active_processes() || !pending_images.is_empty() {
+                if tools.has_active_processes()
+                    || !pending_images.is_empty()
+                    || !pending_audio.is_empty()
+                {
                     console_println!(
-                        "RSI reconciliation requires an idle boundary with no queued images."
+                        "RSI reconciliation requires an idle boundary with no queued media."
                     );
                     continue;
                 }
@@ -943,7 +952,26 @@ pub(crate) async fn run(
                 );
                 continue;
             }
+            if line == "/audio cancel" {
+                let count = pending_audio.len();
+                pending_audio.clear();
+                console_println!(
+                    "{}",
+                    if count == 0 {
+                        "No audio is queued."
+                    } else {
+                        "Queued audio detached; its durable Artifacts remain available."
+                    }
+                );
+                continue;
+            }
             if line == "/compact" {
+                if !pending_audio.is_empty() {
+                    console_println!(
+                        "Compaction is unavailable while audio is queued; submit it or use /audio cancel."
+                    );
+                    continue;
+                }
                 if let Some(image) = pending_images.first() {
                     console_println!(
                         "Compaction is unavailable while {} image(s), starting with `{}`, are queued; submit their Turn first.",
@@ -1012,6 +1040,28 @@ pub(crate) async fn run(
             }
             if line == "/image" {
                 console_println!("Usage: /image <path>");
+                continue;
+            }
+            if line == "/audio" {
+                console_println!("Usage: /audio <path>");
+                continue;
+            }
+            if let Some(path) = line.strip_prefix("/audio ") {
+                if !composition.has_audio_transcription() {
+                    console_println!("Audio rejected: no transcription Provider is configured.");
+                    continue;
+                }
+                match audio::ingest_audio(&session, path).await {
+                    Ok(artifact_id) => {
+                        console_println!(
+                            "Queued audio `{}` for Session `{}` and the next Turn.",
+                            artifact_id,
+                            session_id.as_str()
+                        );
+                        pending_audio.push(artifact_id);
+                    }
+                    Err(error) => console_println!("Audio rejected: {error}"),
+                }
                 continue;
             }
             if let Some(path) = line.strip_prefix("/image ") {
@@ -1085,7 +1135,7 @@ pub(crate) async fn run(
             let request_budget = Arc::new(ModelRequestBudget::new(
                 composition.runtime().model_request_limit_per_turn,
             ));
-            let initial_images = if pending_images.is_empty() {
+            let mut initial_images = if pending_images.is_empty() {
                 Vec::new()
             } else {
                 let images = std::mem::take(&mut pending_images);
@@ -1143,6 +1193,14 @@ pub(crate) async fn run(
                     }
                 }
             };
+            let primary = composition.agent_profile().primary();
+            for artifact_id in std::mem::take(&mut pending_audio) {
+                initial_images.push(crate::app::agent_loop::InitialImagePrimaryContext::audio(
+                    artifact_id,
+                    primary.profile().clone(),
+                    primary.capabilities().semantic_hash(),
+                )?);
+            }
             timing.checkpoint("initial_sources_ready");
             let signal_cancellation = cancellation.clone();
             let answer_started = Cell::new(false);
@@ -1188,6 +1246,18 @@ pub(crate) async fn run(
                 tool_output.borrow_mut().started(plan);
             };
             let mut durability = |checkpoint: ChatDurabilityCheckpoint<'_>| match checkpoint {
+                ChatDurabilityCheckpoint::HostedImage { item, artifact_id } => {
+                    let audit = accepted_attempt.borrow();
+                    let (_, audit) = audit
+                        .as_ref()
+                        .expect("a completed sample has an actual audit");
+                    *artifact_id = Some(
+                        session
+                            .publish_hosted_image(item, audit.audit_event_id())
+                            .map_err(ChatError::into_history_checkpoint_agent_loop_error)?,
+                    );
+                    Ok(())
+                }
                 ChatDurabilityCheckpoint::Usage {
                     provider_session,
                     usage,
@@ -1244,6 +1314,13 @@ pub(crate) async fn run(
                 }
                 ChatDurabilityCheckpoint::History(items) => session
                     .record_history(items)
+                    .and_then(|()| {
+                        session.present_history_media(
+                            display.as_ref(),
+                            items,
+                            crate::domain::model::MessageRole::User,
+                        )
+                    })
                     .map_err(ChatError::into_history_checkpoint_agent_loop_error),
                 ChatDurabilityCheckpoint::OperatorInputAccepted { items, provenance } => session
                     .record_operator_input(items, provenance, &input_time)
@@ -1299,6 +1376,13 @@ pub(crate) async fn run(
                             server_output_items,
                         )
                         .map_err(ChatError::into_history_checkpoint_agent_loop_error)?;
+                    session
+                        .present_history_media(
+                            display.as_ref(),
+                            server_output_items,
+                            crate::domain::model::MessageRole::Assistant,
+                        )
+                        .map_err(ChatError::into_history_checkpoint_agent_loop_error)?;
                     committed_step.replace(Some((
                         step_id.to_owned(),
                         manifest.audit_event_id().clone(),
@@ -1314,6 +1398,9 @@ pub(crate) async fn run(
                         outcome,
                         matches!(disposition, ReceiptRecordDisposition::Existing),
                     );
+                    session
+                        .present_tool_media(display.as_ref(), outcome)
+                        .map_err(ChatError::into_execution_receipt_agent_loop_error)?;
                     Ok(())
                 }
             };
@@ -1368,7 +1455,7 @@ pub(crate) async fn run(
                 discovered_mcp: &discovered_mcp,
                 task: &improvement_task,
                 history_start: improvement_history_start,
-                no_pending_images: pending_images.is_empty(),
+                no_pending_images: pending_images.is_empty() && pending_audio.is_empty(),
                 binding: session.binding.clone(),
                 batches: 0,
             };
@@ -1430,7 +1517,7 @@ pub(crate) async fn run(
                             &tools,
                             &improvement_task,
                             improvement_history_start,
-                            pending_images.is_empty(),
+                            pending_images.is_empty() && pending_audio.is_empty(),
                             &request_budget,
                             signal_cancellation.clone(),
                             &audit_context,
@@ -1450,7 +1537,7 @@ pub(crate) async fn run(
                         &tools,
                         composition,
                         &discovered_mcp,
-                        pending_images.is_empty(),
+                        pending_images.is_empty() && pending_audio.is_empty(),
                     )? {
                         disposition = SessionDisposition::Resumed;
                         context_cache = context::ChatContextCache::default();
@@ -2138,6 +2225,155 @@ impl DurableChatSession {
         })
     }
 
+    fn present_history_media(
+        &self,
+        display: Option<&JsonLines>,
+        items: &[crate::domain::model::ContentItem],
+        selected_role: crate::domain::model::MessageRole,
+    ) -> Result<(), ChatError> {
+        use crate::domain::model::{ContentItem, MessageRole};
+        let Some(display) = display else {
+            for item in items {
+                if selected_role == MessageRole::Assistant
+                    && let ContentItem::ImageArtifact {
+                        role: MessageRole::Assistant,
+                        artifact_id,
+                    } = item
+                {
+                    console_println!("\nGenerated image Artifact: `{artifact_id}`");
+                }
+            }
+            return Ok(());
+        };
+        for item in items {
+            let (ContentItem::ImageArtifact { role, artifact_id }
+            | ContentItem::AudioArtifact { role, artifact_id }) = item
+            else {
+                continue;
+            };
+            if *role != selected_role {
+                continue;
+            }
+            let state = crate::adapters::research_projection::load_research_state(&self.project)
+                .map_err(ChatError::ResearchProjection)?;
+            let record = state
+                .artifact(artifact_id)
+                .ok_or_else(|| ChatError::ImageIntake {
+                    message: format!("durable image Artifact `{artifact_id}` is missing"),
+                })?;
+            display.send(DisplayEvent::Media {
+                session_id: self.session_id.as_str(),
+                role: match role {
+                    MessageRole::User => "user",
+                    MessageRole::Assistant => "assistant",
+                },
+                call_id: None,
+                media: crate::cli_session::MediaReference::from_record(record),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn present_tool_media(
+        &self,
+        display: Option<&JsonLines>,
+        outcome: &ToolExecutionOutcome,
+    ) -> Result<(), ChatError> {
+        let Some(display) = display else {
+            return Ok(());
+        };
+        if !matches!(
+            outcome.result.tool_name.as_str(),
+            "generate_image" | "edit_image" | "generate_speech" | "transcribe_audio"
+        ) {
+            return Ok(());
+        }
+        display.send(DisplayEvent::ToolResult {
+            session_id: self.session_id.as_str(),
+            result: &outcome.result,
+        })?;
+        if let Some(media) = outcome
+            .result
+            .output
+            .get("media")
+            .and_then(serde_json::Value::as_array)
+        {
+            let state = crate::adapters::research_projection::load_research_state(&self.project)
+                .map_err(ChatError::ResearchProjection)?;
+            for reference in media {
+                let id = reference
+                    .get("artifact_id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| ChatError::ImageIntake {
+                        message: "media Tool result omitted Artifact ID".to_owned(),
+                    })?;
+                let id = crate::domain::artifacts::ArtifactId::new(id);
+                let record = state.artifact(&id).ok_or_else(|| ChatError::ImageIntake {
+                    message: format!("durable media Artifact `{id}` is missing"),
+                })?;
+                display.send(DisplayEvent::Media {
+                    session_id: self.session_id.as_str(),
+                    role: "tool",
+                    call_id: Some(outcome.result.call_id.as_str()),
+                    media: crate::cli_session::MediaReference::from_record(record),
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_hosted_image(
+        &self,
+        item: &crate::domain::model::HostedImageOutput,
+        audit_id: &EventId,
+    ) -> Result<crate::domain::artifacts::ArtifactId, ChatError> {
+        use crate::domain::artifacts::{
+            ArtifactId, ArtifactRecord, ArtifactScope, BlobId, ProviderArtifactProducer,
+        };
+        let mut digest = blake3::Hasher::new();
+        digest.update(audit_id.as_str().as_bytes());
+        digest.update(&[0]);
+        digest.update(item.output_item_id.as_bytes());
+        let key = digest.finalize().to_hex().to_string();
+        let artifact_id = ArtifactId::new(format!("hosted-image:{key}"));
+        let event = EventId::new(format!("hosted-image-event:{key}"));
+        let suffix = if item.media_type == "image/png" {
+            "png"
+        } else {
+            "jpg"
+        };
+        let record = ArtifactRecord {
+            id: artifact_id.clone(),
+            blob_id: BlobId::new("0".repeat(64)).expect("zero hash is syntactically valid"),
+            media_type: item.media_type.clone(),
+            size_bytes: 0,
+            source_path: format!("generated-image.{suffix}"),
+            created_by_event_id: event,
+            produced_by_tool_call_id: None,
+            provider_sample: Some(ProviderArtifactProducer {
+                request_audit_event_id: audit_id.clone(),
+                output_item_id: item.output_item_id.clone(),
+                provider_binding: item.provider_binding.clone(),
+            }),
+            scope: ArtifactScope::Session {
+                session_id: self.session_id.clone(),
+            },
+            toolchain_fingerprint: "responses:hosted-image:v1".to_owned(),
+            parent_artifact_ids: Vec::new(),
+            transform: None,
+        };
+        crate::adapters::tools::publish_hosted_artifact(
+            self.project.root(),
+            record,
+            occurred_at(),
+            &item.bytes,
+        )
+        .map_err(|error| ChatError::ImageIntake {
+            message: error.message,
+        })?;
+        Ok(artifact_id)
+    }
+
     fn record_operator_input(
         &self,
         items: &[crate::domain::model::ContentItem],
@@ -2202,7 +2438,13 @@ impl DurableChatSession {
 
     fn validate_protected_sources(&self, state: &SessionState) -> Result<(), ChatError> {
         let mut artifacts = std::collections::BTreeSet::new();
+        let mut audio_artifacts = std::collections::BTreeSet::new();
         for input in state.protected_operator_inputs()? {
+            if let crate::domain::model::ContentItem::AudioArtifact { artifact_id, .. } =
+                &input.item
+            {
+                audio_artifacts.insert(artifact_id.clone());
+            }
             artifacts.extend(
                 input
                     .provenance
@@ -2213,9 +2455,43 @@ impl DurableChatSession {
             );
         }
         artifacts.extend(state.retained_followup_artifacts()?);
-        for id in artifacts {
-            crate::adapters::image::resolve_project_image_artifact(&self.project, &id)
-                .map_err(ChatError::ProtectedImage)?;
+        if !artifacts.is_empty() {
+            let catalog = crate::adapters::research_projection::load_research_state(&self.project)
+                .map_err(ChatError::ResearchProjection)?;
+            use crate::ports::artifact::ArtifactStore;
+            for id in artifacts {
+                let record = catalog
+                    .artifact(&id)
+                    .ok_or_else(|| ChatError::AudioIntake {
+                        message: format!("protected media Artifact `{id}` is missing"),
+                    })?;
+                if record.media_type.starts_with("audio/") {
+                    if audio_artifacts.contains(&id)
+                        && !matches!(&record.scope, crate::domain::artifacts::ArtifactScope::Session { session_id } if session_id == &self.session_id)
+                    {
+                        return Err(ChatError::AudioIntake {
+                            message: format!(
+                                "protected audio Artifact `{id}` belongs to a different Session"
+                            ),
+                        });
+                    }
+                    let bytes = self.artifacts.read_blob(&record.blob_id).map_err(|error| {
+                        ChatError::AudioIntake {
+                            message: error.to_string(),
+                        }
+                    })?;
+                    if bytes.len() as u64 != record.size_bytes {
+                        return Err(ChatError::AudioIntake {
+                            message: format!(
+                                "protected audio Artifact `{id}` has an inconsistent size"
+                            ),
+                        });
+                    }
+                } else {
+                    crate::adapters::image::resolve_project_image_artifact(&self.project, &id)
+                        .map_err(ChatError::ProtectedImage)?;
+                }
+            }
         }
         crate::app::session::verify_protected_vision_sources(state, &self.artifacts)?;
         Ok(())
@@ -2301,6 +2577,26 @@ impl DurableChatSession {
         step_id: &str,
         server_output_items: &[crate::domain::model::ContentItem],
     ) -> Result<(), ChatError> {
+        if server_output_items.iter().any(|item| {
+            matches!(
+                item,
+                crate::domain::model::ContentItem::ImageArtifact {
+                    role: crate::domain::model::MessageRole::Assistant,
+                    ..
+                }
+            )
+        }) {
+            let research = crate::adapters::research_projection::load_research_state(&self.project)
+                .map_err(ChatError::ResearchProjection)?;
+            let session_stream = ProjectEventStream::Session(self.session_id.clone()).stream_id();
+            crate::app::session::verify_hosted_image_output(
+                server_output_items,
+                audit_id,
+                &session_stream,
+                &research,
+                &self.artifacts,
+            )?;
+        }
         self.with_projection(|projection, store, stream_id| {
             let proof_v4 = projection
                 .state()
@@ -2407,6 +2703,7 @@ fn report_model_reload(
             vision_mode: composition.agent_profile().vision_mode(),
             vision_model: vision_model.as_deref(),
             vision_reasoning_effort: vision_effort,
+            media: composition.media_selection(),
             model_request_limit_per_turn: runtime.model_request_limit_per_turn,
             auto_compact: runtime.auto_compact,
             compaction_reasoning_effort: runtime
@@ -2544,6 +2841,8 @@ pub(crate) enum ChatError {
     ImageTargetSnapshotRequired,
     #[error("local image intake failed: {message}")]
     ImageIntake { message: String },
+    #[error("local audio intake failed: {message}")]
+    AudioIntake { message: String },
     #[error("the selected Agent Model Profile cannot accept images: {reason}")]
     VisionUnavailable { reason: &'static str },
     #[error("CLI Vision composition failed: {message}")]

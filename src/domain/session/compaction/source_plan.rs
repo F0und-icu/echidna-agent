@@ -483,7 +483,9 @@ impl CompactionSourcePlan {
             }
             let item: ContentItem =
                 serde_json::from_str(content).map_err(|error| invalid_task(error.to_string()))?;
-            if let ContentItem::ImageArtifact { artifact_id, .. } = &item {
+            if let ContentItem::ImageArtifact { artifact_id, .. }
+            | ContentItem::AudioArtifact { artifact_id, .. } = &item
+            {
                 entry.artifact_refs.push(artifact_id.clone());
             }
             if let CompactionSourceKind::History(id) = &entry.source

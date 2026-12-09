@@ -178,12 +178,26 @@ impl DurableChatSession {
             core_limit.clone(),
             composition.diagnostic_output_enabled(),
         )?);
+        let observer: Option<crate::adapters::tools::MediaObserver> =
+            crate::chat_display::JsonLines::current().map(|display| {
+                std::sync::Arc::new(move |event: crate::adapters::tools::MediaOperationEvent| {
+                    display
+                        .send(crate::chat_display::Event::MediaOperation { event: &event })
+                        .map_err(|error| error.to_string())
+                }) as crate::adapters::tools::MediaObserver
+            });
         ToolRegistry::for_agent_with_mcp(
             self.project.root(),
             self.session_id.clone(),
             crate::cli_agent::memory_scope(&self.binding),
             self.binding.definition().research().is_some(),
             discovered_mcp,
+        )
+        .map_err(ChatError::from)?
+        .with_media_operations(
+            self.session_id.clone(),
+            composition.media_bindings(),
+            observer,
         )
         .map(|tools| {
             tools
@@ -200,7 +214,7 @@ impl DurableChatSession {
                 .with_context_core_limit(core_limit)
                 .with_window_policy(window_policy)
         })
-        .map_err(ChatError::from)
+        .map_err(|message| ChatError::Definition { message })
     }
 
     pub(super) fn preflight_binding(

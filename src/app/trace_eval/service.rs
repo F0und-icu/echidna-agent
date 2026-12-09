@@ -469,6 +469,7 @@ where
                         }
                         ContentItem::Text { .. }
                         | ContentItem::ImageArtifact { .. }
+                        | ContentItem::AudioArtifact { .. }
                         | ContentItem::Reasoning { .. }
                         | ContentItem::OpaqueContinuation { .. }
                         | ContentItem::ToolCall { .. }
@@ -535,6 +536,7 @@ fn model_event_from_history(
         ContentItem::ToolCall { call } => Ok(ModelEvent::ToolCall { call: call.clone() }),
         ContentItem::Text { .. }
         | ContentItem::ImageArtifact { .. }
+        | ContentItem::AudioArtifact { .. }
         | ContentItem::Reasoning { .. }
         | ContentItem::OpaqueContinuation { .. }
         | ContentItem::ToolResult { .. }

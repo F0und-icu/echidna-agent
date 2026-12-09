@@ -4,8 +4,8 @@ use thiserror::Error;
 
 use crate::domain::events::EventId;
 use crate::domain::model::{
-    MODEL_INPUT_IR_SCHEMA_VERSION, MODEL_INPUT_IR_V2_SCHEMA_VERSION,
-    MODEL_INPUT_IR_V3_SCHEMA_VERSION, ModelEvent, ModelInputIR, ModelInputIrSchemaVersion,
+    MODEL_INPUT_IR_V2_SCHEMA_VERSION, MODEL_INPUT_IR_V3_SCHEMA_VERSION,
+    MODEL_INPUT_IR_V4_SCHEMA_VERSION, ModelEvent, ModelInputIR, ModelInputIrSchemaVersion,
 };
 use crate::domain::tools::{ExecutionReceipt, ToolCall, ToolResult, ToolSpec};
 
@@ -92,7 +92,7 @@ impl TraceReplayModelStep {
             // provider continuation. Historical v2/v3 requests cannot contain
             // the new variant, so this is a lossless Replay-only upcast.
             expected_input.schema_version =
-                ModelInputIrSchemaVersion::new(MODEL_INPUT_IR_SCHEMA_VERSION);
+                ModelInputIrSchemaVersion::new(MODEL_INPUT_IR_V4_SCHEMA_VERSION);
         }
         Ok(Self {
             expected_input,

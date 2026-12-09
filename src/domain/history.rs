@@ -47,6 +47,7 @@ impl ConversationHistory {
             }
             ContentItem::Text { .. }
             | ContentItem::ImageArtifact { .. }
+            | ContentItem::AudioArtifact { .. }
             | ContentItem::Unsupported { .. } => {
                 self.append_non_tool_item(item);
                 Ok(())
@@ -138,6 +139,7 @@ impl ConversationHistory {
                 | ContentItem::OpaqueContinuation { .. }
                 | ContentItem::Text { .. }
                 | ContentItem::ImageArtifact { .. }
+                | ContentItem::AudioArtifact { .. }
                 | ContentItem::Unsupported { .. } => None,
             })
             .collect()
@@ -190,6 +192,7 @@ pub(crate) fn normalize_with_recorded_results(
             }
             ContentItem::Text { .. }
             | ContentItem::ImageArtifact { .. }
+            | ContentItem::AudioArtifact { .. }
             | ContentItem::Unsupported { .. } => history.append_content_item(item.clone())?,
             ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. } => {
                 return Err(HistoryError::ProviderContinuationItem);
@@ -209,6 +212,9 @@ pub(crate) fn normalize_with_recorded_results(
                 role: MessageRole::User,
                 ..
             } | ContentItem::ImageArtifact {
+                role: MessageRole::User,
+                ..
+            } | ContentItem::AudioArtifact {
                 role: MessageRole::User,
                 ..
             }
@@ -347,6 +353,7 @@ pub(crate) fn validate_content_items(items: &[ContentItem]) -> Result<(), Histor
             ContentItem::ToolResult { result } => history.append_tool_result(result.clone())?,
             ContentItem::Text { .. }
             | ContentItem::ImageArtifact { .. }
+            | ContentItem::AudioArtifact { .. }
             | ContentItem::Reasoning { .. }
             | ContentItem::OpaqueContinuation { .. }
             | ContentItem::Unsupported { .. } => {}

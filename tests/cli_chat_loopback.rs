@@ -52,6 +52,8 @@ mod host_context;
 mod jsonl_display;
 #[path = "cli_chat_cases/mcp_http.rs"]
 mod mcp_http;
+#[path = "cli_chat_cases/media_hosted.rs"]
+mod media_hosted;
 #[path = "cli_chat_cases/operator_steering.rs"]
 mod operator_steering;
 #[path = "cli_chat_cases/output_budget.rs"]
@@ -1466,6 +1468,188 @@ fn f2a_primary_direct_cli_image_reaches_only_primary_and_keeps_real_tool_receipt
             .count(),
         1
     );
+}
+
+#[test]
+fn media_cli_reads_a_session_image_and_rejects_tampered_bytes() {
+    use task_context::{
+        ScriptedResponse::{InitialSelection, Response},
+        spawn_scripted_responses_server,
+    };
+    let root = TemporaryDirectory::new("media-cli");
+    initialize_project(root.path());
+    let project = Project::discover(root.path()).unwrap();
+    append_research_snapshot(&project, "media-cli");
+    let image = png_bytes(9, 7);
+    fs::write(root.path().join("screen.png"), &image).unwrap();
+    let primary = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(200, text_response("media complete", "media-cli-final")),
+    ]);
+    let config = write_direct_config(root.path(), &primary.base_url);
+    let chat = run_chat(
+        root.path(),
+        &config,
+        "/image screen.png\nDescribe it.\n/exit\n",
+        &["--output-format", "jsonl"],
+    );
+    assert!(
+        chat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&chat.stderr)
+    );
+    let frames: Vec<serde_json::Value> = String::from_utf8(chat.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let frame = frames
+        .iter()
+        .find(|frame| frame["type"] == "media")
+        .unwrap();
+    assert_eq!(frame["role"], "user");
+    let artifact = frame["media"]["artifact_id"].as_str().unwrap();
+    let session = session_id(root.path());
+    assert_eq!(frame["session_id"], session.as_str());
+    let read = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_echidna"))
+            .current_dir(root.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let metadata = read(&["session", "media", session.as_str(), artifact, "--metadata"]);
+    assert!(
+        metadata.status.success(),
+        "{}",
+        String::from_utf8_lossy(&metadata.stderr)
+    );
+    let reference: serde_json::Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    assert_eq!(reference, frame["media"]);
+    let output = root.path().join("media-output.png");
+    let copied = read(&[
+        "session",
+        "media",
+        session.as_str(),
+        artifact,
+        "--output",
+        output.to_str().unwrap(),
+    ]);
+    assert!(
+        copied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copied.stderr)
+    );
+    assert_eq!(fs::read(output).unwrap(), image);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&copied.stdout).unwrap(),
+        reference
+    );
+    let blob = reference["blob_id"].as_str().unwrap();
+    fs::write(
+        root.path()
+            .join(".echidna/artifacts/blobs/sha256")
+            .join(blob),
+        b"tampered",
+    )
+    .unwrap();
+    let damaged = read(&["session", "media", session.as_str(), artifact, "--metadata"]);
+    assert!(!damaged.status.success());
+    f2a_join_server(primary, "media-cli");
+}
+
+#[test]
+fn audio_upload_is_durable_and_reaches_model_as_artifact_reference() {
+    use task_context::{
+        ScriptedResponse::{InitialSelection, Response},
+        spawn_scripted_responses_server,
+    };
+    let root = TemporaryDirectory::new("media-audio-cli");
+    initialize_project(root.path());
+    let project = Project::discover(root.path()).unwrap();
+    append_research_snapshot(&project, "audio-cli");
+    let audio = b"RIFF\x04\x00\x00\x00WAVE";
+    fs::write(root.path().join("audio.wav"), audio).unwrap();
+    let primary = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(
+            200,
+            text_response("audio reference received", "audio-cli-final"),
+        ),
+    ]);
+    let config = write_direct_config(root.path(), &primary.base_url);
+    let configured = fs::read_to_string(&config).unwrap().replacen(
+        "[capability_mappings.text-v1]",
+        "[capability_mappings.text-v1]\naudio_transcription = true",
+        1,
+    );
+    fs::write(
+        &config,
+        format!(
+            "{configured}\n[agent_profiles.default.media]\ntranscription_provider = \"primary\"\n"
+        ),
+    )
+    .unwrap();
+    let chat = run_chat(
+        root.path(),
+        &config,
+        "/audio audio.wav\nTranscribe this audio.\n/exit\n",
+        &["--output-format", "jsonl"],
+    );
+    assert!(
+        chat.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&chat.stdout),
+        String::from_utf8_lossy(&chat.stderr)
+    );
+    let frames: Vec<serde_json::Value> = String::from_utf8(chat.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let frame = frames
+        .iter()
+        .find(|frame| frame["type"] == "media")
+        .unwrap();
+    assert_eq!(frame["role"], "user");
+    assert_eq!(frame["media"]["media_type"], "audio/wav");
+    let artifact = frame["media"]["artifact_id"].as_str().unwrap();
+    let session = session_id(root.path());
+    let state = reduced_session(&project, &session);
+    assert!(state.history().items().iter().any(|item| matches!(item,
+        echidna::domain::model::ContentItem::AudioArtifact { artifact_id, .. } if artifact_id.as_str() == artifact)));
+    let _ = f2a_request_body(&primary.requests, "audio selection");
+    let request = f2a_request_body(&primary.requests, "audio main");
+    assert!(json_contains_text(&request["input"], artifact));
+    f2a_join_server(primary, "audio-cli");
+    let reopened = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .args(["session", "export", session.as_str(), "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        reopened.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reopened.stderr)
+    );
+    assert!(
+        String::from_utf8(reopened.stdout)
+            .unwrap()
+            .contains("audio_artifact")
+    );
+    let resumed = run_chat(
+        root.path(),
+        &config,
+        "/exit\n",
+        &["--resume", session.as_str(), "--output-format", "jsonl"],
+    );
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let resumed_stdout = String::from_utf8(resumed.stdout).unwrap();
+    assert!(resumed_stdout.contains("audio_artifact"));
 }
 
 #[test]

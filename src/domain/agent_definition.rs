@@ -538,7 +538,16 @@ impl AgentDefinition {
                             .get(&spec.name)
                             .copied()
                             .unwrap_or_else(|| {
-                                if spec.name.as_str() == "context_read" {
+                                if spec.name.as_str() == "context_read"
+                                    || (spec.version == "native-media-v1"
+                                        && matches!(
+                                            spec.name.as_str(),
+                                            "generate_image"
+                                                | "edit_image"
+                                                | "generate_speech"
+                                                | "transcribe_audio"
+                                        ))
+                                {
                                     spec.exposure
                                 } else {
                                     ToolExposure::Hidden

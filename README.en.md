@@ -98,6 +98,45 @@ ECHIDNA_BIN="$HOME/.local/bin/echidna"
 "$ECHIDNA_BIN" --config /path/to/provider.toml chat
 ```
 
+## Images and audio
+
+This source version accepts local files through `/image <path>` and `/audio <path>`
+in Chat. Explicitly configured Providers can also generate and edit images,
+synthesize speech, and transcribe audio. The Web workbench displays durable images
+and audio, which remain available when a Session is reopened.
+
+Media capabilities are not inferred from model names. Add only the selections you
+need to an existing configuration. Define each mapping's complete fields first
+using the [configuration templates](examples/README.md), and declare only capabilities
+the selected model actually supports:
+
+```toml
+[agent_profiles.default.media]
+hosted_image_model = "your-hosted-image-model"  # primary mapping: hosted_image_generation = true
+hosted_image_quality = "low"                    # optional: auto, low, medium, high
+image_provider = "primary"
+image_model = "your-image-model"
+image_capability_mapping = "image-mapping"      # image_generation and/or image_edit
+speech_provider = "primary"
+speech_model = "your-speech-model"
+speech_capability_mapping = "speech-mapping"    # speech_generation = true
+transcription_provider = "primary"
+transcription_model = "your-transcription-model"
+transcription_capability_mapping = "audio-mapping" # audio_transcription = true
+```
+
+Dedicated image, speech and transcription endpoints use the selected Provider's
+API key; subscription access does not automatically enable those endpoints.
+Models, formats and access depend on the service. Dedicated image output supports
+PNG/JPEG; speech supports MP3, WAV, Opus, AAC and FLAC. Request records show
+usage actually returned by the service; absent usage is not reported as zero.
+Generated images are limited to 32 MiB each, local audio inputs to 25 MiB, and
+audio content must match its filename extension.
+These capabilities describe this source version and are not in the published
+v0.0.3 binaries.
+Older binaries cannot read the new media events and must not resume Sessions
+that contain them.
+
 ## System map
 
 Run one Native Session from the CLI, or use optional Web coordination outside the

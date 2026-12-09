@@ -78,7 +78,7 @@ fn session_release_rejects_queued_image_then_releases_without_sampling() {
         releases[0]["message"]
             .as_str()
             .unwrap()
-            .contains("queued images")
+            .contains("queued media")
     );
     assert_eq!(releases[1]["status"], "released");
     assert_eq!(releases[1]["session_id"], session_id(root.path()));
@@ -93,6 +93,63 @@ fn session_release_rejects_queued_image_then_releases_without_sampling() {
             .iter()
             .any(|event| event["event_type"] == "session.request_audit_recorded")
     );
+}
+
+#[test]
+fn queued_audio_explains_cancellation_for_idle_commands() {
+    let root = TemporaryDirectory::new("jsonl-audio-queue");
+    initialize_project(root.path());
+    fs::write(root.path().join("audio.wav"), b"RIFF\x04\x00\x00\x00WAVE").unwrap();
+    let server = spawn_f2a_pending_vision_server();
+    let config = write_config(root.path(), &server.base_url);
+    let encoded = fs::read_to_string(&config).unwrap().replacen(
+        "[capability_mappings.text-v1]",
+        "[capability_mappings.text-v1]\naudio_transcription = true",
+        1,
+    );
+    fs::write(
+        &config,
+        format!(
+            "{encoded}\n[agent_profiles.default.media]\ntranscription_provider = \"primary\"\n"
+        ),
+    )
+    .unwrap();
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!(
+            "/audio audio.wav\n/session release\n/model reload {}\n/agent reload\n/audio cancel\n/session release\n",
+            config.display()
+        ),
+        &["--output-format", "jsonl"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(server.shutdown().is_empty());
+    let events = records(&output.stdout);
+    let release = events
+        .iter()
+        .filter(|event| event["type"] == "session_release")
+        .collect::<Vec<_>>();
+    assert_eq!(release.len(), 2);
+    assert_eq!(release[0]["status"], "rejected");
+    assert_eq!(release[1]["status"], "released");
+    let reload = events
+        .iter()
+        .find(|event| event["type"] == "model_reload")
+        .unwrap();
+    assert_eq!(reload["status"], "rejected");
+    for event in [release[0], reload] {
+        let message = event["message"].as_str().unwrap();
+        assert!(message.contains("queued media") && message.contains("/audio cancel"));
+    }
+    assert!(events.iter().any(|event| event["type"] == "message"
+        && event["text"].as_str().is_some_and(|text| {
+            text.contains("Agent changes require no queued media") && text.contains("/audio cancel")
+        })));
 }
 
 #[test]
@@ -284,6 +341,66 @@ fn model_reload_preserves_session_and_uses_new_provider_epoch() {
         "{}",
         String::from_utf8_lossy(&show.stderr)
     );
+}
+
+#[test]
+fn media_reload_applies_selected_tools_to_external_definition_and_next_sample() {
+    let root = TemporaryDirectory::new("jsonl-media-reload");
+    initialize_project(root.path());
+    let agent = super::task_context::definition(root.path(), None);
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(200, text_response("MEDIA_RELOAD_COMPLETE", "media-reload")),
+    ]);
+    let config = write_config(root.path(), &server.base_url);
+    let next = root.path().join("media-next.toml");
+    let text = fs::read_to_string(&config).unwrap().replacen(
+        "[capability_mappings.text-v1]",
+        "[capability_mappings.text-v1]\nspeech_generation = true",
+        1,
+    );
+    fs::write(
+        &next,
+        format!("{text}\n[agent_profiles.default.media]\nspeech_provider = \"primary\"\n"),
+    )
+    .unwrap();
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!(
+            "/model reload {}\nTest available speech capability.\n/exit\n",
+            next.display()
+        ),
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = records(&output.stdout);
+    let reload = events
+        .iter()
+        .find(|event| event["type"] == "model_reload")
+        .unwrap();
+    assert_eq!(reload["status"], "applied");
+    assert_eq!(reload["media"]["speech_provider"], "primary");
+    let _ = f2a_request_body(&server.requests, "media reload selector");
+    let main = f2a_request_body(&server.requests, "media reload main");
+    assert!(
+        main["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "generate_speech")
+    );
+    server.join();
 }
 
 #[test]
@@ -899,6 +1016,8 @@ fn external_consumer_reads_chat_tools_and_model_output_in_both_debug_modes() {
                 assert_eq!(observed["model"], sent["model"]);
                 assert_eq!(observed["content"]["instructions"], sent["instructions"]);
                 assert_eq!(observed["content"]["input"], sent["input"]);
+                assert!(observed["content"].get("hosted_image_tool").is_none());
+                assert!(observed["content"].get("tools").is_none());
                 assert_eq!(observed["phase"], "prepared_for_send");
                 assert_eq!(observed["truncated"], false);
                 assert!(
@@ -968,6 +1087,7 @@ fn jsonl_debug_omits_image_bytes_from_both_structured_and_log_views() {
             .contains("image_payload")
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains("data:image/png;base64,"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("data:image/png;base64,"));
     selector_candidates(&f2a_request_body(&server.requests, "image selection"));
     assert!(
         f2a_request_body(&server.requests, "image request")

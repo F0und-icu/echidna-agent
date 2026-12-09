@@ -51,6 +51,7 @@ pub(crate) enum Event<'a> {
         vision_mode: crate::domain::profile::VisionMode,
         vision_model: Option<&'a str>,
         vision_reasoning_effort: Option<&'a str>,
+        media: &'a crate::provider_composition::MediaSelections,
         model_request_limit_per_turn: usize,
         auto_compact: bool,
         compaction_reasoning_effort: Option<&'a str>,
@@ -63,6 +64,16 @@ pub(crate) enum Event<'a> {
     },
     AssistantDelta {
         text: &'a str,
+    },
+    Media {
+        session_id: &'a str,
+        role: &'a str,
+        call_id: Option<&'a str>,
+        media: crate::cli_session::MediaReference<'a>,
+    },
+    MediaOperation {
+        #[serde(flatten)]
+        event: &'a crate::adapters::tools::MediaOperationEvent,
     },
     Turn {
         state: &'a str,
@@ -109,6 +120,10 @@ pub(crate) enum Event<'a> {
         status: Option<ToolResultStatus>,
         text: &'a str,
     },
+    ToolResult {
+        session_id: &'a str,
+        result: &'a crate::domain::tools::ToolResult,
+    },
     PreviewsSkipped {
         count: u64,
     },
@@ -130,6 +145,12 @@ pub(crate) enum Event<'a> {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ModelResponse<'a> {
+    HostedImage {
+        item_id: &'a str,
+        media_type: &'a str,
+        size_bytes: usize,
+        state: &'static str,
+    },
     TextDelta {
         text: &'a str,
     },

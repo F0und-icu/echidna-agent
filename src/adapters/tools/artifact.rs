@@ -189,6 +189,33 @@ pub(super) fn normalize_for_scope(
 }
 
 pub(super) async fn execute(project_root: &Path, plan: ToolExecutionPlan) -> ToolExecutionOutcome {
+    execute_with_publisher(project_root, plan, |project, arguments| {
+        let source = resolve_path(project.root(), &arguments.source_path);
+        LocalArtifactStore::for_project(project).publish_file(&source)
+    })
+}
+
+/// Publish the bytes already read and validated by an operator intake. The
+/// resulting Artifact and Receipt use the same owner as the ordinary Tool.
+pub(crate) fn execute_bytes(
+    project_root: &Path,
+    plan: ToolExecutionPlan,
+    bytes: &[u8],
+) -> ToolExecutionOutcome {
+    execute_with_publisher(project_root, plan, |project, _| {
+        LocalArtifactStore::for_project(project).publish_bytes(bytes)
+    })
+}
+
+fn execute_with_publisher<Publish, PublishError>(
+    project_root: &Path,
+    plan: ToolExecutionPlan,
+    publish: Publish,
+) -> ToolExecutionOutcome
+where
+    Publish: FnOnce(&Project, &ArtifactStoreArgs) -> Result<StoredBlob, PublishError>,
+    PublishError: std::fmt::Display,
+{
     let arguments: ArtifactStoreArgs =
         match decode_arguments("artifact_store", plan.call.arguments.clone()) {
             Ok(arguments) => arguments,
@@ -198,10 +225,8 @@ pub(super) async fn execute(project_root: &Path, plan: ToolExecutionPlan) -> Too
         return invalid_plan(plan, error);
     }
 
-    let source_path = arguments.source_path.clone();
-    let publication = publish_artifact(project_root, &plan, &arguments, move |project| {
-        let source = resolve_path(project.root(), &source_path);
-        LocalArtifactStore::for_project(project).publish_file(&source)
+    let publication = publish_artifact(project_root, &plan, &arguments, |project| {
+        publish(project, &arguments)
     });
     match publication {
         Ok(publication) => ToolExecutionOutcome::succeeded_with_artifacts(
@@ -238,6 +263,46 @@ where
     Publish: FnOnce(&Project) -> Result<StoredBlob, PublishError>,
     PublishError: std::fmt::Display,
 {
+    let ResearchEvent::Artifact(event) = artifact_event(arguments, plan, zero_blob_id(), 0) else {
+        unreachable!("Artifact construction produces an Artifact Event")
+    };
+    publish_record(
+        project_root,
+        event.record().clone(),
+        OccurredAt::new(arguments.occurred_at.clone()),
+        publish_blob,
+    )
+}
+
+/// Hosted output uses its actual Provider sample as producer; no Tool Call or
+/// Receipt is invented. Blob identity is assigned only from published bytes.
+pub(crate) fn publish_hosted_artifact(
+    project_root: &Path,
+    record: ArtifactRecord,
+    occurred_at: OccurredAt,
+    bytes: &[u8],
+) -> Result<PublishedArtifact, ArtifactPublicationError> {
+    if record.provider_sample.is_none() || record.produced_by_tool_call_id.is_some() {
+        return Err(ArtifactPublicationError {
+            code: "artifact_provenance_rejected",
+            message: "hosted Artifact requires its Provider sample as the sole producer".to_owned(),
+        });
+    }
+    publish_record(project_root, record, occurred_at, |project| {
+        LocalArtifactStore::for_project(project).publish_bytes(bytes)
+    })
+}
+
+fn publish_record<Publish, PublishError>(
+    project_root: &Path,
+    mut record: ArtifactRecord,
+    occurred_at: OccurredAt,
+    publish_blob: Publish,
+) -> Result<PublishedArtifact, ArtifactPublicationError>
+where
+    Publish: FnOnce(&Project) -> Result<StoredBlob, PublishError>,
+    PublishError: std::fmt::Display,
+{
     let project = Project::discover(project_root)
         .map_err(|error| publication_error("artifact_project_unavailable", error))?;
     let mut writer = project
@@ -251,17 +316,24 @@ where
         .map_err(|error| publication_error("artifact_receipts_invalid", error))?;
     let mut state = reduce_store(&store, &reducer, &references)
         .map_err(|error| publication_error("artifact_state_invalid", error))?;
-    validate_preflight(&state, &reducer, plan, arguments)?;
+    record.blob_id = zero_blob_id();
+    record.size_bytes = 0;
+    validate_record_preflight(&state, &reducer, &record)?;
     let blob = publish_blob(&project)
         .map_err(|error| publication_error("artifact_blob_publish_failed", error))?;
-    let event = artifact_event(arguments, plan, blob.blob_id.clone(), blob.size_bytes);
+    record.blob_id = blob.blob_id.clone();
+    record.size_bytes = blob.size_bytes;
+    let event = artifact_record_event(record);
     reducer
         .validate_event_with_references(&state, &event, &references)
         .map_err(|error| publication_error("artifact_provenance_rejected", error))?;
     let sequence = store
         .next_sequence()
         .map_err(|error| publication_error("artifact_sequence_unavailable", error))?;
-    let event_id = EventId::new(arguments.event_id.clone());
+    let ResearchEvent::Artifact(artifact_event) = &event else {
+        unreachable!("Artifact publisher receives Artifact Events")
+    };
+    let event_id = artifact_event.record().created_by_event_id.clone();
     let payload = event
         .encode_payload()
         .map_err(|error| publication_error("artifact_payload_encode_failed", error))?;
@@ -269,7 +341,7 @@ where
         event_id,
         ProjectEventStream::Research.stream_id(),
         sequence,
-        OccurredAt::new(arguments.occurred_at.clone()),
+        occurred_at,
         EventType::new(event.event_type().as_str()),
         payload,
     );
@@ -294,15 +366,26 @@ fn validate_preflight(
     plan: &ToolExecutionPlan,
     arguments: &ArtifactStoreArgs,
 ) -> Result<(), ArtifactPublicationError> {
-    let event_id = EventId::new(arguments.event_id.clone());
-    if state.has_event_id(&event_id) {
+    let ResearchEvent::Artifact(event) = artifact_event(arguments, plan, zero_blob_id(), 0) else {
+        unreachable!("Artifact construction produces an Artifact Event")
+    };
+    validate_record_preflight(state, reducer, event.record())
+}
+
+fn validate_record_preflight(
+    state: &crate::domain::research::ResearchState,
+    reducer: &ResearchReducer,
+    record: &ArtifactRecord,
+) -> Result<(), ArtifactPublicationError> {
+    let event_id = &record.created_by_event_id;
+    if state.has_event_id(event_id) {
         return Err(ArtifactPublicationError {
             code: "artifact_event_id_duplicate",
             message: "event_id already exists in the Research stream; no Blob or Event was created"
                 .to_owned(),
         });
     }
-    let preflight = artifact_event(arguments, plan, zero_blob_id(), 0);
+    let preflight = artifact_record_event(record.clone());
     reducer
         .validate_event(state, &preflight)
         .map_err(|error| publication_error("artifact_provenance_rejected", error))
@@ -328,7 +411,8 @@ fn artifact_event(
         size_bytes,
         source_path: arguments.source_path.clone(),
         created_by_event_id: EventId::new(arguments.event_id.clone()),
-        produced_by_tool_call_id: ToolCallId::new(plan.call.call_id.as_str()),
+        produced_by_tool_call_id: Some(ToolCallId::new(plan.call.call_id.as_str())),
+        provider_sample: None,
         scope: arguments.scope.clone(),
         toolchain_fingerprint: arguments.toolchain_fingerprint.clone(),
         parent_artifact_ids: arguments
@@ -339,6 +423,10 @@ fn artifact_event(
             .collect(),
         transform: arguments.transform.clone(),
     };
+    artifact_record_event(record)
+}
+
+fn artifact_record_event(record: ArtifactRecord) -> ResearchEvent {
     let event = if record.parent_artifact_ids.is_empty() {
         ArtifactEvent::Created(record)
     } else {

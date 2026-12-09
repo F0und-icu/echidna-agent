@@ -310,6 +310,23 @@ impl ContextProvenance {
         )
     }
 
+    pub(crate) fn operator_audio(artifact_id: &ArtifactId) -> Result<Self, ContextPlannerError> {
+        Self::new(
+            ContextSlot::UserInput,
+            ContextOrigin::ArtifactProjection,
+            SemanticClass::AuthoritativeReference,
+            AuthorityLevel::FactReference,
+            RetentionClass::Stable,
+            FreshnessIdentity::new(hash(artifact_id)?)?.with_producer_version("agent-loop:audio:1"),
+            ContextReferences::new(
+                Vec::new(),
+                vec![artifact_id.clone()],
+                Vec::new(),
+                Vec::new(),
+            )?,
+        )
+    }
+
     pub(in crate::domain::context::planner) fn for_fragment_parts(
         source: ContextFragmentSource,
         slot: ContextSlot,
@@ -380,7 +397,8 @@ impl ContextProvenance {
                 freshness,
                 ContextReferences::default(),
             ),
-            ContentItem::ImageArtifact { artifact_id, .. } => Self::new(
+            ContentItem::ImageArtifact { artifact_id, .. }
+            | ContentItem::AudioArtifact { artifact_id, .. } => Self::new(
                 fragment.slot(),
                 ContextOrigin::ArtifactProjection,
                 SemanticClass::AuthoritativeReference,

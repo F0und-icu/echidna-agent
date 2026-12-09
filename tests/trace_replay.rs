@@ -281,7 +281,8 @@ fn research_with_required_artifact(
         size_bytes,
         source_path: "fixture.bin".to_owned(),
         created_by_event_id: EventId::new("artifact-event"),
-        produced_by_tool_call_id: ToolCallId::new("artifact-call"),
+        produced_by_tool_call_id: Some(ToolCallId::new("artifact-call")),
+        provider_sample: None,
         scope: echidna::domain::artifacts::ArtifactScope::Target {
             target_snapshot_id: snapshot_id,
         },

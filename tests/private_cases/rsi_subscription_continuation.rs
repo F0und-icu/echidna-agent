@@ -55,6 +55,14 @@ pub(crate) mod continuation_regression {
         }
     }
 
+    struct ApiKeyFixture;
+
+    impl CredentialSource for ApiKeyFixture {
+        fn read(&self, _: &str) -> Result<Option<String>, CredentialSourceError> {
+            Ok(Some("fixture-api-key".to_owned()))
+        }
+    }
+
     // Observe the real Adapter events; cancellation happens only after it has
     // decoded and staged an actual scoped opaque item, without a timing sleep.
     struct ObservedProvider {
@@ -230,7 +238,7 @@ pub(crate) mod continuation_regression {
         CompactionCancelled,
     }
 
-    async fn isolation(case: Case) {
+    async fn isolation(case: Case, standard: bool) {
         let cancellation = AgentCancellation::new();
         let scope_body = match case {
             Case::NoChange => completed(
@@ -279,23 +287,32 @@ pub(crate) mod continuation_regression {
         }
         bodies.push(completed("next-turn", Vec::new(), Some("parent continued")));
         let (url, mut requests, server) = server(bodies).await;
-        let provider = ObservedProvider {
-            adapter: ResponsesHttpAdapter::new(
-                ResponsesHttpConfig::new(
-                    url,
-                    "fixture-subscription",
-                    "codex_subscription:rsi-isolation",
-                    capabilities(),
-                )
-                .with_codex_subscription_profile(),
+        let config = ResponsesHttpConfig::new(
+            url,
+            "fixture-model",
+            if standard {
+                "CYBER_AGENT_FIXTURE_API_KEY"
+            } else {
+                "codex_subscription:rsi-isolation"
+            },
+            capabilities(),
+        );
+        let adapter = if standard {
+            ResponsesHttpAdapter::new(config, Arc::new(ApiKeyFixture))
+        } else {
+            ResponsesHttpAdapter::new(
+                config.with_codex_subscription_profile(),
                 Arc::new(FixtureCredential),
-            ),
+            )
+        };
+        let provider = ObservedProvider {
+            adapter,
             scoped_references: Arc::new(Mutex::new(Vec::new())),
             cancel: matches!(case, Case::Cancelled | Case::CompactionCancelled)
                 .then(|| cancellation.clone()),
         };
         let root = std::env::temp_dir().join(format!(
-            "echidna-rsi-opaque-{}-{case:?}",
+            "echidna-rsi-opaque-{}-{case:?}-{standard}",
             std::process::id()
         ));
         std::fs::create_dir(&root).unwrap();
@@ -542,7 +559,7 @@ pub(crate) mod continuation_regression {
 
     #[tokio::test]
     async fn encrypted_parent_continues_after_actual_no_change_diagnosis() {
-        isolation(Case::NoChange).await;
+        isolation(Case::NoChange, false).await;
     }
 
     struct BorrowedDiagnosis<'a> {
@@ -737,15 +754,15 @@ pub(crate) mod continuation_regression {
     }
     #[tokio::test]
     async fn encrypted_parent_continues_after_actual_old_new_command_scopes() {
-        isolation(Case::Commands).await;
+        isolation(Case::Commands, false).await;
     }
     #[tokio::test]
     async fn encrypted_parent_continues_after_a_staged_scope_fails() {
-        isolation(Case::Failure).await;
+        isolation(Case::Failure, false).await;
     }
     #[tokio::test]
     async fn encrypted_parent_continues_after_a_staged_scope_is_cancelled() {
-        isolation(Case::Cancelled).await;
+        isolation(Case::Cancelled, false).await;
     }
 
     #[tokio::test]
@@ -755,7 +772,19 @@ pub(crate) mod continuation_regression {
             Case::CompactionInvalid,
             Case::CompactionCancelled,
         ] {
-            isolation(case).await;
+            isolation(case, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn standard_api_opaque_parent_survives_isolated_diagnosis_and_compaction() {
+        for case in [
+            Case::NoChange,
+            Case::CompactionSuccess,
+            Case::CompactionInvalid,
+            Case::CompactionCancelled,
+        ] {
+            isolation(case, true).await;
         }
     }
 

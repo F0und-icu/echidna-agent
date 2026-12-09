@@ -722,7 +722,11 @@ impl ColdIndex {
                     &self.scratch,
                     &self.nonce,
                     &owners,
-                    record.produced_by_tool_call_id.as_str(),
+                    record
+                        .produced_by_tool_call_id
+                        .as_ref()
+                        .expect("target Artifact has a Tool producer")
+                        .as_str(),
                 )? {
                     Some(CallOwner::Unique {
                         session,
@@ -1589,9 +1593,9 @@ impl ColdIndex {
                     write_hash(writer.hashes, key, writer.hash.finalize())?;
                 }
                 let role = match expected_item {
-                    ContentItem::Text { role, .. } | ContentItem::ImageArtifact { role, .. } => {
-                        Some(*role)
-                    }
+                    ContentItem::Text { role, .. }
+                    | ContentItem::ImageArtifact { role, .. }
+                    | ContentItem::AudioArtifact { role, .. } => Some(*role),
                     _ => None,
                 };
                 let peer = id != &runtime.session.session_id;

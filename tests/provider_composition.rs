@@ -47,6 +47,123 @@ fn valid_config() -> String {
 }
 
 #[test]
+fn hosted_default_uses_only_the_declared_primary_and_yields_to_dedicated_images() {
+    let credentials = Arc::new(RecordingCredentialSource::default());
+    let declared = valid_config().replacen(
+        "[capability_mappings.text-v1]",
+        "[capability_mappings.text-v1]\nhosted_image_generation = true",
+        1,
+    );
+    let automatic = load("hosted-default", &declared, credentials.clone()).unwrap();
+    assert!(automatic.primary_provider().hosted_image_default());
+    assert_eq!(automatic.primary_provider().hosted_image_model(), None);
+    assert!(!automatic.primary_provider().capabilities().image_input);
+
+    let explicit = format!(
+        "{declared}\n[agent_profiles.default.media]\nhosted_image_model = \"legacy-image\"\nhosted_image_quality = \"low\"\n"
+    );
+    let legacy = load("hosted-explicit", &explicit, credentials.clone()).unwrap();
+    assert!(!legacy.primary_provider().hosted_image_default());
+    assert_eq!(
+        legacy.primary_provider().hosted_image_model(),
+        Some("legacy-image")
+    );
+    assert_eq!(
+        legacy.primary_provider().hosted_image_quality(),
+        Some("low")
+    );
+
+    for image_capability in ["image_generation", "image_edit"] {
+        let dedicated = explicit
+            .replace(
+                "hosted_image_generation = true",
+                &format!("hosted_image_generation = true\n{image_capability} = true"),
+            )
+            .replace(
+                "[agent_profiles.default.media]",
+                "[agent_profiles.default.media]\nimage_provider = \"primary\"",
+            );
+        let selected = load("dedicated-priority", &dedicated, credentials.clone()).unwrap();
+        assert!(!selected.primary_provider().hosted_image_default());
+        assert_eq!(selected.primary_provider().hosted_image_model(), None);
+        assert_eq!(selected.primary_provider().hosted_image_quality(), None);
+        let stale = dedicated.replace(
+            "hosted_image_generation = true",
+            "hosted_image_generation = false",
+        );
+        let selected = load("dedicated-stale-hosted", &stale, credentials.clone()).unwrap();
+        assert!(!selected.primary_provider().hosted_image_default());
+        assert_eq!(selected.primary_provider().hosted_image_model(), None);
+    }
+
+    let stale_without_dedicated = explicit.replace(
+        "hosted_image_generation = true",
+        "hosted_image_generation = false",
+    );
+    assert!(
+        load(
+            "stale-hosted-active",
+            &stale_without_dedicated,
+            credentials.clone()
+        )
+        .is_err()
+    );
+
+    let absent = load("hosted-undeclared", &valid_config(), credentials.clone()).unwrap();
+    assert!(!absent.primary_provider().hosted_image_default());
+    assert_eq!(absent.primary_provider().hosted_image_model(), None);
+    assert!(credentials.references().is_empty());
+}
+
+#[test]
+fn media_selection_requires_explicit_model_capabilities_without_reading_credentials() {
+    let credentials = Arc::new(RecordingCredentialSource::default());
+    let media_mapping = r#"
+[capability_mappings.media]
+version = 1
+text_input = false
+image_input = false
+streaming = false
+tool_call = false
+structured_output = false
+incremental_input = false
+usage_reporting = false
+context_window = 272000
+image_generation = true
+image_edit = true
+
+[agent_profiles.default.media]
+image_provider = "primary"
+image_model = "fixture-image-model"
+image_capability_mapping = "media"
+"#;
+    let config = format!("{}\n{media_mapping}", valid_config());
+    load("media-config", &config, credentials.clone()).unwrap();
+    assert!(credentials.references().is_empty());
+    let missing_mapping = config.replace("image_capability_mapping = \"media\"\n", "");
+    assert!(
+        load(
+            "media-without-mapping",
+            &missing_mapping,
+            credentials.clone()
+        )
+        .is_err()
+    );
+    let missing_capability = config
+        .replace("image_generation = true", "image_generation = false")
+        .replace("image_edit = true", "image_edit = false");
+    assert!(
+        load(
+            "media-without-capability",
+            &missing_capability,
+            credentials.clone()
+        )
+        .is_err()
+    );
+    assert!(credentials.references().is_empty());
+}
+
+#[test]
 fn invalid_compaction_effort_fails_offline_without_credentials() {
     for effort in ["", "not valid", "invalid!"] {
         let credentials = Arc::new(RecordingCredentialSource::default());

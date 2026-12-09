@@ -415,7 +415,7 @@ impl SessionState {
                         SemanticClass::DerivedProjection,
                         AuthorityLevel::DerivedNonEvidence,
                     ),
-                    ContentItem::ImageArtifact { .. } => (
+                    ContentItem::ImageArtifact { .. } | ContentItem::AudioArtifact { .. } => (
                         ContextOrigin::ArtifactProjection,
                         SemanticClass::AuthoritativeReference,
                         AuthorityLevel::FactReference,
@@ -620,6 +620,9 @@ impl SessionState {
                     role: MessageRole::User,
                     ..
                 } | ContentItem::ImageArtifact {
+                    role: MessageRole::User,
+                    ..
+                } | ContentItem::AudioArtifact {
                     role: MessageRole::User,
                     ..
                 }
@@ -1486,6 +1489,9 @@ impl SessionState {
                     } | ContentItem::ImageArtifact {
                         role: MessageRole::User,
                         ..
+                    } | ContentItem::AudioArtifact {
+                        role: MessageRole::User,
+                        ..
                     }
                 )
             })
@@ -1500,6 +1506,9 @@ impl SessionState {
                         role: MessageRole::User,
                         ..
                     } | ContentItem::ImageArtifact {
+                        role: MessageRole::User,
+                        ..
+                    } | ContentItem::AudioArtifact {
                         role: MessageRole::User,
                         ..
                     }
@@ -1543,6 +1552,9 @@ impl SessionState {
                 } | ContentItem::ImageArtifact {
                     role: MessageRole::User,
                     ..
+                } | ContentItem::AudioArtifact {
+                    role: MessageRole::User,
+                    ..
                 }
             )
         });
@@ -1553,6 +1565,9 @@ impl SessionState {
                     role: MessageRole::User,
                     ..
                 } | ContentItem::ImageArtifact {
+                    role: MessageRole::User,
+                    ..
+                } | ContentItem::AudioArtifact {
                     role: MessageRole::User,
                     ..
                 }
@@ -1630,6 +1645,9 @@ impl SessionState {
                     } | ContentItem::ImageArtifact {
                         role: MessageRole::User,
                         ..
+                    } | ContentItem::AudioArtifact {
+                        role: MessageRole::User,
+                        ..
                     }
                 )
             })
@@ -1644,6 +1662,9 @@ impl SessionState {
                         role: MessageRole::User,
                         ..
                     } | ContentItem::ImageArtifact {
+                        role: MessageRole::User,
+                        ..
+                    } | ContentItem::AudioArtifact {
                         role: MessageRole::User,
                         ..
                     }
@@ -1829,6 +1850,9 @@ fn completion_anchors(
             Some(ContentItem::Text {
                 role: MessageRole::Assistant,
                 ..
+            }) | Some(ContentItem::ImageArtifact {
+                role: MessageRole::Assistant,
+                ..
             })
         )
     {
@@ -1999,6 +2023,9 @@ fn validate_accepted(
                 } | ContentItem::ImageArtifact {
                     role: MessageRole::User,
                     ..
+                } | ContentItem::AudioArtifact {
+                    role: MessageRole::User,
+                    ..
                 }
             )
             || previous_sequence.is_none_or(|last| {
@@ -2045,6 +2072,16 @@ fn validate_accepted(
                 {
                     return Err(invalid(
                         "operator image provenance does not match a durable Vision route",
+                    ));
+                }
+            }
+            ContentItem::AudioArtifact { artifact_id, .. } => {
+                if *p
+                    != ContextProvenance::operator_audio(artifact_id)
+                        .map_err(|error| invalid(error.to_string()))?
+                {
+                    return Err(invalid(
+                        "operator audio provenance does not match its Artifact",
                     ));
                 }
             }

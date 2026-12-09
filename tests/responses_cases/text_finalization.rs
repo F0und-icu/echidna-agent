@@ -151,6 +151,23 @@ async fn reasoning_content_part_finalization_stays_out_of_assistant_text() {
 }
 
 #[tokio::test]
+async fn standard_plaintext_reasoning_keeps_redundant_empty_sidecars() {
+    for sidecar in [json!([]), json!({})] {
+        let reasoning = json!({"type":"reasoning", "id":"plaintext-sidecar",
+            "content":[{"type":"reasoning_text","text":"supported plaintext"}],
+            "encrypted_content":sidecar});
+        let outcome = consume(vec![
+            json!({"type":"response.output_item.done", "output_index":0, "item":reasoning}),
+            completed(json!([reasoning])),
+        ])
+        .await
+        .unwrap();
+        assert!(matches!(outcome, ModelStreamOutcome::Completed {events, ..}
+            if matches!(events.as_slice(), [ModelEvent::ReasoningItem {text}] if text == "supported plaintext")));
+    }
+}
+
+#[tokio::test]
 async fn nullable_reasoning_content_matches_missing_and_empty_without_reconstructing_deltas() {
     for (case, status, content) in [
         ("missing", None, None),
@@ -248,7 +265,7 @@ async fn nullable_reasoning_content_preserves_strict_content_validation() {
             "encrypted-only".to_owned(),
             json!({"type":"reasoning","status":null,"content":null,
                 "encrypted_content":"opaque"}),
-            "completed reasoning item contains only unsupported encrypted content",
+            "requires a non-empty string `id`",
             None,
         ),
     ]);

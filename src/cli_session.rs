@@ -125,6 +125,107 @@ struct ExecutionReceiptExport<'receipt> {
     receipt: &'receipt crate::domain::tools::ExecutionReceipt,
 }
 
+#[derive(Serialize)]
+pub(crate) struct MediaReference<'a> {
+    artifact_id: &'a crate::domain::artifacts::ArtifactId,
+    media_type: &'a str,
+    size_bytes: u64,
+    blob_id: &'a crate::domain::artifacts::BlobId,
+    name: Option<&'a str>,
+}
+
+impl<'a> MediaReference<'a> {
+    pub(crate) fn from_record(record: &'a crate::domain::artifacts::ArtifactRecord) -> Self {
+        Self {
+            artifact_id: &record.id,
+            media_type: &record.media_type,
+            size_bytes: record.size_bytes,
+            blob_id: &record.blob_id,
+            name: Path::new(&record.source_path)
+                .file_name()
+                .and_then(|name| name.to_str()),
+        }
+    }
+}
+
+pub(crate) fn media(
+    requested: &str,
+    artifact: &str,
+    output: Option<&Path>,
+) -> Result<(), CliError> {
+    use crate::domain::artifacts::{ArtifactId, ArtifactScope};
+    use crate::ports::artifact::ArtifactStore;
+
+    let project = discover_current_project()?;
+    let session_id = require_session(&project, requested)?;
+    let session = reduce(&project, &session_id).map_err(session_error)?;
+    let id = ArtifactId::new(artifact);
+    let project_state = crate::adapters::research_projection::load_research_state(&project)
+        .map_err(|error| session_error(error.to_string()))?;
+    let record = project_state.artifact(&id).ok_or_else(|| {
+        session_error(format!(
+            "Artifact `{artifact}` does not exist in this project"
+        ))
+    })?;
+    let belongs = matches!(&record.scope, ArtifactScope::Session { session_id: owner } if owner == &session_id)
+        || session.history().items().iter().any(|item| match item {
+            ContentItem::ImageArtifact { artifact_id, .. }
+            | ContentItem::AudioArtifact { artifact_id, .. } => artifact_id == &id,
+            ContentItem::ToolResult { result } => result
+                .output
+                .get("media")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|media| {
+                    media.iter().any(|entry| {
+                        entry.get("artifact_id").and_then(serde_json::Value::as_str)
+                            == Some(artifact)
+                    })
+                }),
+            _ => false,
+        });
+    if !belongs {
+        return Err(session_error(format!(
+            "Artifact `{artifact}` is not referenced by Session `{session_id}`"
+        )));
+    }
+    if !record.media_type.starts_with("image/") && !record.media_type.starts_with("audio/") {
+        return Err(session_error(format!(
+            "Artifact `{artifact}` is not image or audio media"
+        )));
+    }
+    let bytes = crate::adapters::artifact_store::LocalArtifactStore::for_project(&project)
+        .read_blob(&record.blob_id)
+        .map_err(|error| session_error(error.to_string()))?;
+    if bytes.len() as u64 != record.size_bytes {
+        return Err(session_error(format!(
+            "Artifact `{artifact}` size does not match its Blob"
+        )));
+    }
+    if let Some(path) = output {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|error| {
+                session_error(format!(
+                    "cannot create media output `{}`: {error}",
+                    path.display()
+                ))
+            })?;
+        file.write_all(&bytes).map_err(|error| {
+            session_error(format!(
+                "cannot write media output `{}`: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    println!(
+        "{}",
+        serde_json::to_string(&MediaReference::from_record(record))?
+    );
+    Ok(())
+}
+
 pub(crate) fn resolve_resume_target(
     project: &Project,
     requested: Option<&str>,
@@ -394,6 +495,9 @@ fn render_markdown(export: &SessionExport<'_>) -> Result<String, CliError> {
                     "\n### {:?} image\n\n- Artifact reference: `{}`\n",
                     role, artifact_id
                 ));
+            }
+            ContentItem::AudioArtifact { role, artifact_id } => {
+                output.push_str(&format!("\n### {:?} audio\n\n- Artifact reference: `{}`\n", role, artifact_id));
             }
             ContentItem::ToolCall { call } => {
                 output.push_str(&format!(

@@ -125,6 +125,15 @@ pub(crate) struct TaskMemoryDocument {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaskCompileCapture {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::domain::agent_evolution::is_false"
+    )]
+    pub(crate) hosted_image_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hosted_image_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hosted_image_quality: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) selection_prompt_version: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

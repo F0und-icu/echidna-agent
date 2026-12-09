@@ -111,13 +111,26 @@ pub struct ArtifactRecord {
     /// This may be a local absolute path and is never telemetry.
     pub source_path: String,
     pub created_by_event_id: EventId,
-    pub produced_by_tool_call_id: ToolCallId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub produced_by_tool_call_id: Option<ToolCallId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_sample: Option<ProviderArtifactProducer>,
     pub scope: ArtifactScope,
     pub toolchain_fingerprint: String,
     #[serde(default)]
     pub parent_artifact_ids: Vec<ArtifactId>,
     #[serde(default)]
     pub transform: Option<String>,
+}
+
+/// The actual completed Provider sample that produced a hosted Artifact.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderArtifactProducer {
+    pub request_audit_event_id: EventId,
+    pub output_item_id: String,
+    /// Digest of the resolved endpoint and authentication binding, never the credential itself.
+    pub provider_binding: String,
 }
 
 impl ArtifactRecord {
@@ -130,10 +143,36 @@ impl ArtifactRecord {
             "Artifact created_by_event_id",
             self.created_by_event_id.as_str(),
         )?;
-        require_nonempty(
-            "Artifact produced_by_tool_call_id",
-            self.produced_by_tool_call_id.as_str(),
-        )?;
+        match (&self.produced_by_tool_call_id, &self.provider_sample) {
+            (Some(call), None) => {
+                require_nonempty("Artifact produced_by_tool_call_id", call.as_str())?
+            }
+            (None, Some(sample)) => {
+                require_nonempty(
+                    "Artifact request_audit_event_id",
+                    sample.request_audit_event_id.as_str(),
+                )?;
+                require_nonempty("Artifact output_item_id", &sample.output_item_id)?;
+                require_nonempty("Artifact provider_binding", &sample.provider_binding)?;
+                BlobId::new(sample.provider_binding.clone()).map_err(|_| {
+                    ArtifactError::InvalidRecord {
+                        message:
+                            "Artifact provider_binding must be a lowercase 64-character digest"
+                                .to_owned(),
+                    }
+                })?;
+                if !matches!(self.scope, ArtifactScope::Session { .. }) {
+                    return Err(ArtifactError::InvalidRecord {
+                        message: "provider-produced Artifact must be Session scoped".to_owned(),
+                    });
+                }
+            }
+            _ => {
+                return Err(ArtifactError::InvalidRecord {
+                    message: "Artifact requires exactly one Tool or Provider producer".to_owned(),
+                });
+            }
+        }
         self.scope.validate()?;
         require_nonempty(
             "Artifact toolchain_fingerprint",

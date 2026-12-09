@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::adapters::mcp::McpServerConfig;
 use crate::domain::context::{ModelIdentity, ModelProfile};
@@ -302,6 +302,16 @@ pub(super) struct CapabilityMappingDefinition {
     max_output_tokens: Option<u32>,
     #[serde(default)]
     reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub(super) hosted_image_generation: bool,
+    #[serde(default)]
+    pub(super) image_generation: bool,
+    #[serde(default)]
+    pub(super) image_edit: bool,
+    #[serde(default)]
+    pub(super) speech_generation: bool,
+    #[serde(default)]
+    pub(super) audio_transcription: bool,
 }
 
 impl CapabilityMappingDefinition {
@@ -329,6 +339,24 @@ pub(super) struct AgentProfileDefinition {
     pub(super) vision: Option<String>,
     pub(super) vision_mode: VisionMode,
     pub(super) generation: u64,
+    #[serde(default)]
+    pub(super) media: MediaSelections,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MediaSelections {
+    pub(super) hosted_image_model: Option<String>,
+    pub(super) hosted_image_quality: Option<String>,
+    pub(super) image_provider: Option<String>,
+    pub(super) image_model: Option<String>,
+    pub(super) image_capability_mapping: Option<String>,
+    pub(super) speech_provider: Option<String>,
+    pub(super) speech_model: Option<String>,
+    pub(super) speech_capability_mapping: Option<String>,
+    pub(super) transcription_provider: Option<String>,
+    pub(super) transcription_model: Option<String>,
+    pub(super) transcription_capability_mapping: Option<String>,
 }
 
 fn configuration_decode_diagnostic(error: &toml::de::Error) -> String {

@@ -297,7 +297,8 @@ impl ContextPlanner {
                 message: error.to_string(),
             }
         })?;
-        let fixed_input_tokens = fixed_input_tokens(&canonical_tools);
+        let fixed_input_tokens = fixed_input_tokens(&canonical_tools)
+            .saturating_add(hosted_image_tool_tokens(&requirements)?);
         let mut requirements =
             requirements.normalized_for_tool_specs(!canonical_tools.ordered_specs.is_empty());
         requirements.reasoning_effort =
@@ -430,13 +431,32 @@ impl ContextPlanner {
                 message: error.to_string(),
             }
         })?;
-        Ok(fixed_input_tokens(&canonical_tools).saturating_add(
-            estimator::estimate_rendered_channels_tokens(
+        Ok(fixed_input_tokens(&canonical_tools)
+            .saturating_add(hosted_image_tool_tokens(&model_input.requirements)?)
+            .saturating_add(estimator::estimate_rendered_channels_tokens(
                 &model_input.instructions,
                 &model_input.content_items,
-            )?,
-        ))
+            )?))
     }
+}
+
+fn hosted_image_tool_tokens(
+    requirements: &ModelRequestRequirements,
+) -> Result<u32, ContextPlannerError> {
+    if !requirements.hosted_image_enabled() {
+        return Ok(0);
+    }
+    let encoded = serde_json::to_vec(&(
+        &requirements.hosted_image_model,
+        &requirements.hosted_image_quality,
+    ))
+    .map_err(|error| ContextPlannerError::CanonicalEncoding {
+        message: error.to_string(),
+    })?;
+    // Charge fixed field and container overhead as well as the configured values.
+    Ok(estimator::estimate_encoded_tokens(
+        encoded.len().saturating_add(64),
+    ))
 }
 
 fn fixed_input_tokens(canonical_tools: &super::canonical::CanonicalToolSchemas) -> u32 {

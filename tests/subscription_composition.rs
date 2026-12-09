@@ -66,6 +66,38 @@ fn load(path: &Path, encoded: &str) -> Result<ProviderComposition, String> {
 }
 
 #[test]
+fn subscriptions_do_not_enable_hosted_from_a_declared_mapping() {
+    let directory = TemporaryDirectory::new("subscription-no-hosted");
+    let store = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("uncreated-auth");
+    let path = directory.path().join("config.toml");
+    for encoded in [config(&store), codex_config(&store)] {
+        let encoded = encoded.replacen(
+            "[capability_mappings.text-v1]",
+            "[capability_mappings.text-v1]\nhosted_image_generation = true",
+            1,
+        );
+        let composition = load(&path, &encoded).unwrap();
+        assert!(!composition.primary_provider().hosted_image_default());
+        assert_eq!(composition.primary_provider().hosted_image_model(), None);
+    }
+    let dedicated = format!(
+        "{}\n[agent_profiles.default.media]\nimage_provider = \"vision\"\nhosted_image_model = \"legacy-image\"\n",
+        config(&store).replacen(
+            "[capability_mappings.vision-v1]",
+            "[capability_mappings.vision-v1]\nimage_generation = true",
+            1,
+        )
+    );
+    let composition = load(&path, &dedicated).unwrap();
+    assert!(!composition.primary_provider().hosted_image_default());
+    assert_eq!(composition.primary_provider().hosted_image_model(), None);
+}
+
+#[test]
 fn subscription_composition_and_doctor_are_offline_and_preserve_explicit_capabilities() {
     let directory = TemporaryDirectory::new("subscription-composition");
     let store = directory

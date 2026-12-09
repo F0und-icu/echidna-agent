@@ -150,6 +150,22 @@ enum SessionCommand {
         #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
     },
+    /// Read a durable media Artifact belonging to a Session.
+    Media {
+        #[arg(value_name = "SESSION_ID")]
+        session: String,
+        #[arg(value_name = "ARTIFACT_ID")]
+        artifact: String,
+        #[arg(long, conflicts_with = "output", required_unless_present = "output")]
+        metadata: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "metadata",
+            required_unless_present = "metadata"
+        )]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -551,6 +567,12 @@ where
             SessionCommand::Show { session } => cli_session::print_show(&session),
             SessionCommand::End { session } => cli_session::end(&session),
             SessionCommand::Delete { session, check } => cli_session::delete(&session, check),
+            SessionCommand::Media {
+                session,
+                artifact,
+                metadata: _,
+                output,
+            } => cli_session::media(&session, &artifact, output.as_deref()),
             SessionCommand::Export {
                 session,
                 format,

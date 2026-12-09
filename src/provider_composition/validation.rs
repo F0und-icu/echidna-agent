@@ -71,12 +71,120 @@ impl ProviderConfigV1 {
         for (name, agent) in &self.agent_profiles {
             validate_identifier("agent_profile", name)?;
             agent.validate(name, &self.providers)?;
+            self.validate_media(name, agent)?;
         }
         for name in self.agent_profiles.keys() {
             self.agent_model_profile(name)?;
         }
         for (id, server) in &self.mcp_servers {
             validate_mcp_server(id, server)?;
+        }
+        Ok(())
+    }
+
+    fn validate_media(
+        &self,
+        name: &str,
+        agent: &AgentProfileDefinition,
+    ) -> Result<(), ProviderCompositionError> {
+        let invalid = |message: String| ProviderCompositionError::InvalidMedia {
+            agent_profile: name.to_owned(),
+            message,
+        };
+        if let Some(quality) = agent.media.hosted_image_quality.as_deref()
+            && (agent.media.hosted_image_model.is_none()
+                || !matches!(quality, "auto" | "low" | "medium" | "high"))
+        {
+            return Err(invalid(
+                "hosted_image_quality requires a hosted image model and auto, low, medium, or high"
+                    .to_owned(),
+            ));
+        }
+        if let Some(model) = &agent.media.hosted_image_model {
+            if model.trim().is_empty() {
+                return Err(invalid("hosted_image_model must not be empty".to_owned()));
+            }
+            if agent.media.image_provider.is_none() {
+                let primary = &self.providers[&agent.primary];
+                if !self.capability_mappings[&primary.capability_mapping].hosted_image_generation {
+                    return Err(invalid(
+                        "primary Provider does not declare hosted_image_generation".to_owned(),
+                    ));
+                }
+                if !matches!(
+                    primary.credential(),
+                    super::config::ProviderCredential::Reference(_)
+                        | super::config::ProviderCredential::Inline(_)
+                ) {
+                    return Err(invalid(
+                        "hosted image generation requires standard API-key Responses".to_owned(),
+                    ));
+                }
+            }
+        }
+        for (role, provider_id, model, mapping_id) in [
+            (
+                "image",
+                agent.media.image_provider.as_deref(),
+                agent.media.image_model.as_deref(),
+                agent.media.image_capability_mapping.as_deref(),
+            ),
+            (
+                "speech",
+                agent.media.speech_provider.as_deref(),
+                agent.media.speech_model.as_deref(),
+                agent.media.speech_capability_mapping.as_deref(),
+            ),
+            (
+                "transcription",
+                agent.media.transcription_provider.as_deref(),
+                agent.media.transcription_model.as_deref(),
+                agent.media.transcription_capability_mapping.as_deref(),
+            ),
+        ] {
+            let Some(provider_id) = provider_id else {
+                if model.is_some() || mapping_id.is_some() {
+                    return Err(invalid(format!(
+                        "{role} model and mapping require a Provider"
+                    )));
+                }
+                continue;
+            };
+            let provider = self
+                .providers
+                .get(provider_id)
+                .ok_or_else(|| invalid(format!("unknown {role} Provider `{provider_id}`")))?;
+            if model.is_some_and(|model| model.trim().is_empty())
+                || (model.is_some() && mapping_id.is_none())
+            {
+                return Err(invalid(format!(
+                    "{role} model override requires a nonempty model and explicit capability mapping"
+                )));
+            }
+            let mapping_id = mapping_id.unwrap_or(&provider.capability_mapping);
+            let mapping = self.capability_mappings.get(mapping_id).ok_or_else(|| {
+                invalid(format!("unknown {role} capability mapping `{mapping_id}`"))
+            })?;
+            let supported = match role {
+                "image" => mapping.image_generation || mapping.image_edit,
+                "speech" => mapping.speech_generation,
+                "transcription" => mapping.audio_transcription,
+                _ => unreachable!(),
+            };
+            if !supported {
+                return Err(invalid(format!(
+                    "Provider `{provider_id}` does not declare {role} capability"
+                )));
+            }
+            if !matches!(
+                provider.credential(),
+                super::config::ProviderCredential::Reference(_)
+                    | super::config::ProviderCredential::Inline(_)
+            ) {
+                return Err(invalid(format!(
+                    "Provider `{provider_id}` requires an API-key credential for dedicated media operations"
+                )));
+            }
         }
         Ok(())
     }
@@ -380,6 +488,11 @@ fn validate_credential_reference(
 
 #[derive(Debug, Error)]
 pub enum ProviderCompositionError {
+    #[error("Agent profile `{agent_profile}` media configuration is invalid: {message}")]
+    InvalidMedia {
+        agent_profile: String,
+        message: String,
+    },
     #[error("invalid runtime.context_budget: {message}")]
     InvalidContextBudgetPolicy { message: &'static str },
     #[error("MCP server `{server}` is invalid: {message}")]

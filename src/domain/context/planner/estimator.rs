@@ -97,6 +97,25 @@ fn estimate_content_items_tokens(items: &[ContentItem]) -> Result<u32, ContextPl
     let charged_bytes = items.iter().try_fold(
         encoded.len(),
         |total, item| -> Result<usize, ContextPlannerError> {
+            if let ContentItem::AudioArtifact { role, artifact_id } = item {
+                let original = serde_json::to_vec(item).map_err(|error| {
+                    ContextPlannerError::CanonicalEncoding {
+                        message: error.to_string(),
+                    }
+                })?;
+                let projected = ContentItem::Text {
+                    role: *role,
+                    text: ContentItem::audio_reference_text(artifact_id),
+                };
+                let rendered = serde_json::to_vec(&projected).map_err(|error| {
+                    ContextPlannerError::CanonicalEncoding {
+                        message: error.to_string(),
+                    }
+                })?;
+                return Ok(total
+                    .saturating_sub(original.len())
+                    .saturating_add(rendered.len()));
+            }
             let ContentItem::OpaqueContinuation { reference } = item else {
                 return Ok(total);
             };

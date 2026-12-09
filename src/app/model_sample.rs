@@ -1,7 +1,11 @@
 //! Atomic decoding and local commit of one completed model sample.
 
+use crate::domain::artifacts::ArtifactId;
 use crate::domain::history::{ConversationHistory, HistoryError};
-use crate::domain::model::{ContentItem, ModelEvent, ModelUsage, OpaqueContinuationReference};
+use crate::domain::model::{
+    ContentItem, HostedImageOutput, MessageRole, ModelEvent, ModelUsage,
+    OpaqueContinuationReference,
+};
 use crate::domain::tools::ToolCall;
 
 enum SampleItem {
@@ -9,6 +13,8 @@ enum SampleItem {
     Reasoning(String),
     OpaqueContinuation(OpaqueContinuationReference),
     ToolCall(ToolCall),
+    PendingHostedImage(HostedImageOutput),
+    HostedImage(ArtifactId),
 }
 
 pub(super) struct ModelSample {
@@ -43,6 +49,12 @@ impl ModelSample {
                     }
                     items.push(SampleItem::ToolCall(call));
                 }
+                ModelEvent::HostedImage { item } => {
+                    if !text.is_empty() {
+                        items.push(SampleItem::AssistantText(std::mem::take(&mut text)));
+                    }
+                    items.push(SampleItem::PendingHostedImage(item));
+                }
                 ModelEvent::Usage { usage: reported } => usage = Some(reported),
             }
         }
@@ -63,9 +75,32 @@ impl ModelSample {
                 SampleItem::ToolCall(call) => Some(call.clone()),
                 SampleItem::AssistantText(_)
                 | SampleItem::Reasoning(_)
-                | SampleItem::OpaqueContinuation(_) => None,
+                | SampleItem::OpaqueContinuation(_)
+                | SampleItem::PendingHostedImage(_)
+                | SampleItem::HostedImage(_) => None,
             })
             .collect()
+    }
+
+    pub(super) fn has_hosted_images(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(
+                item,
+                SampleItem::PendingHostedImage(_) | SampleItem::HostedImage(_)
+            )
+        })
+    }
+
+    pub(super) fn publish_hosted_images<E>(
+        &mut self,
+        mut publish: impl FnMut(&HostedImageOutput) -> Result<ArtifactId, E>,
+    ) -> Result<(), E> {
+        for item in &mut self.items {
+            if let SampleItem::PendingHostedImage(output) = item {
+                *item = SampleItem::HostedImage(publish(output)?);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn commit(&self, history: &mut ConversationHistory) -> Result<(), HistoryError> {
@@ -75,6 +110,15 @@ impl ModelSample {
                 SampleItem::AssistantText(text) => staged.append_assistant_text(text.clone()),
                 SampleItem::Reasoning(_) | SampleItem::OpaqueContinuation(_) => {}
                 SampleItem::ToolCall(call) => staged.append_tool_call(call.clone())?,
+                SampleItem::HostedImage(artifact_id) => {
+                    staged.append_content_item(ContentItem::ImageArtifact {
+                        role: MessageRole::Assistant,
+                        artifact_id: artifact_id.clone(),
+                    })?
+                }
+                SampleItem::PendingHostedImage(_) => {
+                    unreachable!("hosted media must be published before sample commit")
+                }
             }
         }
         *history = staged;
@@ -88,7 +132,9 @@ impl ModelSample {
                 SampleItem::AssistantText(text) => Some(text.as_str()),
                 SampleItem::Reasoning(_)
                 | SampleItem::OpaqueContinuation(_)
-                | SampleItem::ToolCall(_) => None,
+                | SampleItem::ToolCall(_)
+                | SampleItem::PendingHostedImage(_)
+                | SampleItem::HostedImage(_) => None,
             })
             .collect()
     }
@@ -103,6 +149,13 @@ impl ModelSample {
                     reference: reference.clone(),
                 },
                 SampleItem::ToolCall(call) => ContentItem::ToolCall { call: call.clone() },
+                SampleItem::HostedImage(artifact_id) => ContentItem::ImageArtifact {
+                    role: MessageRole::Assistant,
+                    artifact_id: artifact_id.clone(),
+                },
+                SampleItem::PendingHostedImage(_) => {
+                    unreachable!("hosted media must be published before delivery")
+                }
             })
             .collect()
     }

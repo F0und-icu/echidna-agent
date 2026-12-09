@@ -25,7 +25,6 @@ use crate::adapters::credentials::{
 use crate::adapters::http_error_body::{
     HttpErrorBody, MAX_HTTP_ERROR_BODY_BYTES, read_bounded_http_error_body,
 };
-use crate::adapters::image::resolve_project_image_artifact;
 use crate::domain::artifacts::ArtifactId;
 use crate::domain::model::{
     ContentItem, ModelCapabilities, OpaqueContinuationReference, OpaqueContinuationScope,
@@ -95,6 +94,9 @@ pub struct ResponsesHttpConfig {
     read_timeout: Duration,
     wire_profile: ResponsesWireProfile,
     codex_reasoning_summary_supported: bool,
+    hosted_image_model: Option<String>,
+    hosted_image_default: bool,
+    hosted_image_quality: Option<String>,
 }
 
 impl ResponsesHttpConfig {
@@ -113,6 +115,9 @@ impl ResponsesHttpConfig {
             read_timeout: Duration::from_millis(DEFAULT_READ_TIMEOUT_MS),
             wire_profile: ResponsesWireProfile::Standard,
             codex_reasoning_summary_supported: true,
+            hosted_image_model: None,
+            hosted_image_default: false,
+            hosted_image_quality: None,
         }
     }
 
@@ -182,10 +187,30 @@ pub struct ResponsesHttpAdapter {
     debug: bool,
 }
 
-pub(crate) type ImageArtifactResolver =
-    dyn Fn(&ArtifactId) -> Result<(String, Vec<u8>), ModelProviderError> + Send + Sync;
+pub(crate) type ImageArtifactResolver = dyn Fn(
+        &ArtifactId,
+    ) -> Result<
+        (
+            String,
+            Vec<u8>,
+            Option<crate::domain::artifacts::ProviderArtifactProducer>,
+        ),
+        ModelProviderError,
+    > + Send
+    + Sync;
 
 impl ResponsesHttpAdapter {
+    pub(crate) fn with_hosted_image_model(
+        mut self,
+        default: bool,
+        model: Option<String>,
+        quality: Option<String>,
+    ) -> Self {
+        self.config.hosted_image_model = model;
+        self.config.hosted_image_default = default;
+        self.config.hosted_image_quality = quality;
+        self
+    }
     /// Returns the fixed RequestAudit identity for this concrete wire
     /// implementation. Runtime consumers receive it from ProviderComposition
     /// instead of encoding protocol knowledge themselves.
@@ -219,7 +244,11 @@ impl ResponsesHttpAdapter {
         project: crate::adapters::project_event_store::Project,
     ) -> Self {
         self.image_resolver = Some(Arc::new(move |artifact_id| {
-            resolve_project_image_artifact(&project, artifact_id).map_err(request_encoding_error)
+            crate::adapters::image::resolve_project_image_artifact_with_provenance(
+                &project,
+                artifact_id,
+            )
+            .map_err(request_encoding_error)
         }));
         self
     }
@@ -373,6 +402,18 @@ impl ModelProvider for ResponsesHttpAdapter {
         self.config.capabilities.clone()
     }
 
+    fn hosted_image_default(&self) -> bool {
+        self.config.hosted_image_default
+    }
+
+    fn hosted_image_model(&self) -> Option<&str> {
+        self.config.hosted_image_model.as_deref()
+    }
+
+    fn hosted_image_quality(&self) -> Option<&str> {
+        self.config.hosted_image_quality.as_deref()
+    }
+
     fn stream(&self, request: ModelRequest) -> Result<ModelEventStream, ModelProviderError> {
         self.prepare(request)?.stream()
     }
@@ -382,6 +423,23 @@ impl ModelProvider for ResponsesHttpAdapter {
         request: ModelRequest,
     ) -> Result<Box<dyn PreparedModelRequest + '_>, ModelProviderError> {
         request.validate_capabilities(&self.config.capabilities)?;
+        let requirements = &request.input().requirements;
+        let selected_hosted = requirements.hosted_image_enabled();
+        let configured_hosted =
+            self.config.hosted_image_default || self.config.hosted_image_model.is_some();
+        if selected_hosted
+            && (requirements.hosted_image_default != self.config.hosted_image_default
+                || requirements.hosted_image_model != self.config.hosted_image_model
+                || requirements.hosted_image_quality != self.config.hosted_image_quality)
+            || !selected_hosted
+                && configured_hosted
+                && request.continuation_retention() != ContinuationRetention::SingleSample
+        {
+            return Err(request_encoding_error(
+                "sample hosted image selection does not match configured Provider",
+            ));
+        }
+        let hosted_image = selected_hosted;
 
         let credential_reference = self.config.credential_reference.clone();
         let usage_required = request.input().requirements.usage_reporting;
@@ -389,18 +447,24 @@ impl ModelProvider for ResponsesHttpAdapter {
         let continuation_requested = request.is_incremental();
         let opaque_scope = request.opaque_continuation_scope().cloned();
         let presentation = request.presentation();
-        let retained_opaque = OpaqueContinuationStore::references_in(request.input());
         let opaque_continuations = match request.continuation_retention() {
             ContinuationRetention::Session => self.opaque_continuations.clone(),
             ContinuationRetention::SingleSample => Arc::new(OpaqueContinuationStore::default()),
         };
+        let retained_opaque = opaque_continuations.references_in(
+            request.input(),
+            opaque_scope.as_ref(),
+            continuation_requested,
+        )?;
         let profile = self.config.wire_profile;
+        let mut expected_image_bindings = Vec::new();
         let request = request::encode_request(
             request,
             self.config.model.clone(),
             self.image_resolver.as_deref(),
             profile,
             self.config.codex_reasoning_summary_supported,
+            &mut expected_image_bindings,
             &|reference, scope| opaque_continuations.resolve(reference, scope),
         )?;
         let request = serde_json::to_value(request).map_err(request_encoding_error)?;
@@ -426,6 +490,8 @@ impl ModelProvider for ResponsesHttpAdapter {
             partial_text: Arc::new(AtomicBool::new(false)),
 
             full_debug: self.debug,
+            hosted_image,
+            expected_image_bindings,
         }))
     }
 }
@@ -450,9 +516,14 @@ struct PreparedResponsesRequest {
     partial_text: Arc<AtomicBool>,
 
     full_debug: bool,
+    hosted_image: bool,
+    expected_image_bindings: Vec<String>,
 }
 
 impl PreparedModelRequest for PreparedResponsesRequest {
+    fn retryable_after_dispatch(&self) -> bool {
+        !self.hosted_image
+    }
     fn stream(&self) -> Result<ModelEventStream, ModelProviderError> {
         let client = self.client.clone();
         let endpoint = self.endpoint.clone();
@@ -471,6 +542,8 @@ impl PreparedModelRequest for PreparedResponsesRequest {
         let presentation = self.presentation;
         let failure_capture = self.failure_capture.clone();
         let partial_text = Arc::clone(&self.partial_text);
+        let hosted_image = self.hosted_image;
+        let expected_image_bindings = self.expected_image_bindings.clone();
 
         let full_debug = self.full_debug;
 
@@ -480,6 +553,18 @@ impl PreparedModelRequest for PreparedResponsesRequest {
                 authorization,
                 account_id,
             } = credential;
+            let mut binding_hasher = blake3::Hasher::new();
+            binding_hasher.update(endpoint.as_bytes());
+            binding_hasher.update(&[0]);
+            binding_hasher.update(authorization.as_bytes());
+            if let Some(account) = &account_id {
+                binding_hasher.update(&[0]);
+                binding_hasher.update(account.as_bytes());
+            }
+            let provider_binding = binding_hasher.finalize().to_hex().to_string();
+            if expected_image_bindings.iter().any(|expected| expected != &provider_binding) {
+                Err(request_encoding_error("hosted image belongs to a different endpoint or authentication binding"))?;
+            }
             let capture = failure_capture.map(|directory| failure_capture::FailedRequestCapture::new(
                 directory,
                 observer.as_ref().map(|observer| match presentation {
@@ -491,7 +576,7 @@ impl PreparedModelRequest for PreparedResponsesRequest {
             ));
             let request_observer = observer.clone();
             let attempt = try_stream! {
-            let mut decoder = response::ResponseDecoder::new(profile, opaque_scope);
+            let mut decoder = response::ResponseDecoder::new(profile, opaque_scope, provider_binding, hosted_image);
             let mut diagnostics = request_observer.as_ref().map(|observer| presentation::RequestOutput::new(observer, presentation));
 
             if let Some(diagnostics) = &mut diagnostics {
@@ -758,28 +843,42 @@ fn validate_account_bound_credential(
 
 #[derive(Default)]
 struct OpaqueContinuationStore {
-    items: Mutex<BTreeMap<OpaqueContinuationReference, request::SubscriptionOpaqueReasoning>>,
+    items: Mutex<BTreeMap<OpaqueContinuationReference, request::OpaqueReasoning>>,
 }
 
 impl OpaqueContinuationStore {
     fn references_in(
+        &self,
         input: &crate::domain::model::ModelInputIR,
-    ) -> BTreeSet<OpaqueContinuationReference> {
-        input
+        scope: Option<&OpaqueContinuationScope>,
+        incremental: bool,
+    ) -> Result<BTreeSet<OpaqueContinuationReference>, ModelProviderError> {
+        let mut retained = input
             .content_items
             .iter()
             .filter_map(|item| match item {
                 ContentItem::OpaqueContinuation { reference } => Some(reference.clone()),
                 _ => None,
             })
-            .collect()
+            .collect::<BTreeSet<_>>();
+        // Incremental input contains only the delta. Earlier output remains in
+        // the committed delivery baseline and may be needed for a Full retry.
+        if incremental && let Some(scope) = scope {
+            retained.extend(
+                self.lock_items()?
+                    .keys()
+                    .filter(|reference| reference.scope() == scope)
+                    .cloned(),
+            );
+        }
+        Ok(retained)
     }
 
     fn resolve(
         &self,
         reference: &OpaqueContinuationReference,
         scope: &OpaqueContinuationScope,
-    ) -> Result<request::SubscriptionOpaqueReasoning, ModelProviderError> {
+    ) -> Result<request::OpaqueReasoning, ModelProviderError> {
         if reference.scope() != scope {
             return Err(request_encoding_error(
                 "opaque provider continuation belongs to another delivery session",
@@ -800,15 +899,14 @@ impl OpaqueContinuationStore {
     fn stage(
         &self,
         retained: &BTreeSet<OpaqueContinuationReference>,
-        staged: &mut BTreeMap<OpaqueContinuationReference, request::SubscriptionOpaqueReasoning>,
+        staged: &mut BTreeMap<OpaqueContinuationReference, request::OpaqueReasoning>,
         reference: OpaqueContinuationReference,
-        item: request::SubscriptionOpaqueReasoning,
+        item: request::OpaqueReasoning,
     ) -> Result<(), ModelProviderError> {
         if let Some(prior) = staged.get(&reference) {
             if prior != &item {
                 return Err(ModelProviderError::ProtocolFailure {
-                    message: "subscription reasoning reference changed within one response"
-                        .to_owned(),
+                    message: "reasoning reference changed within one response".to_owned(),
                 });
             }
             return Ok(());
@@ -824,7 +922,7 @@ impl OpaqueContinuationStore {
     fn commit(
         &self,
         retained: &BTreeSet<OpaqueContinuationReference>,
-        staged: BTreeMap<OpaqueContinuationReference, request::SubscriptionOpaqueReasoning>,
+        staged: BTreeMap<OpaqueContinuationReference, request::OpaqueReasoning>,
     ) -> Result<(), ModelProviderError> {
         let mut items = self.lock_items()?;
         let next = Self::next_items(&items, retained, staged)?;
@@ -835,24 +933,22 @@ impl OpaqueContinuationStore {
     fn lock_items(
         &self,
     ) -> Result<
-        MutexGuard<'_, BTreeMap<OpaqueContinuationReference, request::SubscriptionOpaqueReasoning>>,
+        MutexGuard<'_, BTreeMap<OpaqueContinuationReference, request::OpaqueReasoning>>,
         ModelProviderError,
     > {
         self.items
             .lock()
             .map_err(|_| ModelProviderError::ProtocolFailure {
-                message: "subscription opaque continuation store lock is poisoned".to_owned(),
+                message: "opaque continuation store lock is poisoned".to_owned(),
             })
     }
 
     fn next_items(
-        items: &BTreeMap<OpaqueContinuationReference, request::SubscriptionOpaqueReasoning>,
+        items: &BTreeMap<OpaqueContinuationReference, request::OpaqueReasoning>,
         retained: &BTreeSet<OpaqueContinuationReference>,
-        staged: BTreeMap<OpaqueContinuationReference, request::SubscriptionOpaqueReasoning>,
-    ) -> Result<
-        BTreeMap<OpaqueContinuationReference, request::SubscriptionOpaqueReasoning>,
-        ModelProviderError,
-    > {
+        staged: BTreeMap<OpaqueContinuationReference, request::OpaqueReasoning>,
+    ) -> Result<BTreeMap<OpaqueContinuationReference, request::OpaqueReasoning>, ModelProviderError>
+    {
         let mut next = items
             .iter()
             .filter(|(reference, _)| retained.contains(*reference))
@@ -868,8 +964,7 @@ impl OpaqueContinuationStore {
         }
         if next.len() > MAX_OPAQUE_CONTINUATION_ITEMS {
             return Err(ModelProviderError::ProtocolFailure {
-                message: "subscription opaque continuation store reached its bounded item limit"
-                    .to_owned(),
+                message: "opaque continuation store reached its bounded item limit".to_owned(),
             });
         }
         let encoded_bytes = next.values().try_fold(0usize, |total, item| {
@@ -878,8 +973,7 @@ impl OpaqueContinuationStore {
         })?;
         if encoded_bytes > MAX_OPAQUE_CONTINUATION_STORE_BYTES {
             return Err(ModelProviderError::ProtocolFailure {
-                message: "subscription opaque continuation store reached its bounded byte limit"
-                    .to_owned(),
+                message: "opaque continuation store reached its bounded byte limit".to_owned(),
             });
         }
         Ok(next)

@@ -514,6 +514,7 @@ fn collect_json_response(events: Vec<ModelEvent>) -> Result<String, VisionAnalys
             ModelEvent::OpaqueContinuation { .. } => {}
             ModelEvent::Usage { .. } => {}
             ModelEvent::ToolCall { .. } => return Err(VisionAnalysisError::ToolCallRejected),
+            ModelEvent::HostedImage { .. } => return Err(VisionAnalysisError::HostedImageRejected),
         }
     }
     if response.trim().is_empty() {
@@ -718,6 +719,8 @@ pub enum VisionAnalysisError {
     Cancelled,
     #[error("Vision model emitted a Tool Call despite the fixed no-tool contract")]
     ToolCallRejected,
+    #[error("Vision model emitted hosted image output despite the fixed no-tool contract")]
+    HostedImageRejected,
     #[error("Vision model returned no structured text")]
     EmptyResponse,
     #[error("Vision model reply is not the fixed JSON object: {message}")]

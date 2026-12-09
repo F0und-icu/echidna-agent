@@ -102,6 +102,54 @@ where
     verify_vision_sources(state.protected_vision_sources()?, blobs)
 }
 
+/// Verifies hosted output against its actual Session audit and immutable Blob.
+pub(crate) fn verify_hosted_image_output<Store: crate::ports::artifact::ArtifactStore>(
+    items: &[crate::domain::model::ContentItem],
+    audit_id: &EventId,
+    session_id: &crate::domain::events::StreamId,
+    research: &crate::domain::research::ResearchState,
+    blobs: &Store,
+) -> Result<(), SessionError>
+where
+    Store::Error: std::fmt::Debug,
+{
+    use crate::domain::artifacts::ArtifactScope;
+    use crate::domain::model::{ContentItem, MessageRole};
+    for item in items {
+        let ContentItem::ImageArtifact {
+            role: MessageRole::Assistant,
+            artifact_id,
+        } = item
+        else {
+            continue;
+        };
+        let error = || SessionError::CompactionContextProvenance {
+            message: format!(
+                "hosted image Artifact `{artifact_id}` does not match its accepted Session audit and Blob"
+            ),
+        };
+        let record = research.artifact(artifact_id).ok_or_else(error)?;
+        let producer = record.provider_sample.as_ref().ok_or_else(error)?;
+        if producer.request_audit_event_id != *audit_id
+            || !matches!(&record.scope, ArtifactScope::Session { session_id: owner } if format!("session:{}", owner.as_str()) == session_id.as_str())
+            || !matches!(record.media_type.as_str(), "image/png" | "image/jpeg")
+        {
+            return Err(error());
+        }
+        let bytes = blobs.read_blob(&record.blob_id).map_err(|source| {
+            SessionError::CompactionContextProvenance {
+                message: format!(
+                    "hosted image Artifact `{artifact_id}` Blob read failed: {source:?}"
+                ),
+            }
+        })?;
+        if bytes.len() as u64 != record.size_bytes {
+            return Err(error());
+        }
+    }
+    Ok(())
+}
+
 fn verify_vision_sources<'a, Store: crate::ports::artifact::ArtifactStore>(
     sources: impl IntoIterator<
         Item = (
@@ -314,6 +362,17 @@ impl SessionProjection {
                             }
                         }
                         pending.first = false;
+                    }
+                    if event.event_type.as_str() == "session.model_delivery_committed"
+                        && state.current_model_output().iter().any(|item| matches!(item, crate::domain::model::ContentItem::ImageArtifact { role: crate::domain::model::MessageRole::Assistant, .. }))
+                        && let SessionEvent::ModelDeliveryCommitted { delivery } = SessionEvent::decode(&event.event_type, event.payload.clone())?
+                    {
+                        if research_references.is_none() { research_references = Some(load_research_references()?); }
+                        let research = crate::domain::research::ResearchReducer
+                            .reduce_with_references(project_events.iter().cloned(), research_references.as_ref().expect("Research catalog was loaded"))
+                            .map_err(|error| SessionError::CompactionContextProvenance { message: format!("hosted image Artifact replay failed: {error}") })?;
+                        let session_id = state.stream_id().ok_or_else(|| SessionError::CompactionContextProvenance { message: "hosted image Session identity is missing".to_owned() })?;
+                        verify_hosted_image_output(state.current_model_output(), delivery.audit_event_id(), session_id, &research, blobs)?;
                     }
                     if !recent_only && event.event_type.as_str() == "session.model_delivery_committed" && let SessionEvent::ModelDeliveryCommitted { delivery } = SessionEvent::decode(&event.event_type, event.payload.clone())?
                         && pending_task_plan.as_ref().is_some_and(|pending| {

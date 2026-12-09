@@ -225,7 +225,8 @@ fn append_artifact_for(project: &Project, artifact_id: &str, snapshot_id: &str) 
         size_bytes: 2,
         source_path: "fixture/artifact.json".to_owned(),
         created_by_event_id: event_id.clone(),
-        produced_by_tool_call_id: ToolCallId::new("artifact-tool-call"),
+        produced_by_tool_call_id: Some(ToolCallId::new("artifact-tool-call")),
+        provider_sample: None,
         scope: echidna::domain::artifacts::ArtifactScope::Target {
             target_snapshot_id: echidna::domain::research::TargetSnapshotId::new(snapshot_id),
         },
@@ -250,7 +251,8 @@ fn append_session_artifact(project: &Project, artifact_id: &str) {
         size_bytes: 2,
         source_path: "fixture/generic-artifact.json".to_owned(),
         created_by_event_id: event_id.clone(),
-        produced_by_tool_call_id: ToolCallId::new("generic-artifact-tool-call"),
+        produced_by_tool_call_id: Some(ToolCallId::new("generic-artifact-tool-call")),
+        provider_sample: None,
         scope: echidna::domain::artifacts::ArtifactScope::Session {
             session_id: StreamId::new("generic-session"),
         },

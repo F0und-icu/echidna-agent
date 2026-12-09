@@ -406,7 +406,7 @@ fn generic_agent_queues_two_session_images_and_blocks_binding_changes_until_subm
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
         stdout
-            .matches("Agent changes require no queued images")
+            .matches("Agent changes require no queued media")
             .count(),
         2
     );
@@ -980,7 +980,7 @@ fn pending_image_and_running_job_reject_agent_switching() {
     assert!(output.status.success());
     assert!(image_server.shutdown().is_empty());
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("Agent changes require no queued image")
+        String::from_utf8_lossy(&output.stdout).contains("Agent changes require no queued media")
     );
     assert_eq!(session_ids(image_root.path()).len(), 1);
 

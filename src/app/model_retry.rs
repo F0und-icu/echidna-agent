@@ -58,6 +58,7 @@ where
             Ok(outcome) => return Ok(outcome),
             Err(error)
                 if retry < RETRY_BACKOFFS.len()
+                    && prepared.retryable_after_dispatch()
                     && retryable(&error, &mut compaction_size_retried) =>
             {
                 continue;

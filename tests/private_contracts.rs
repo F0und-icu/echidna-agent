@@ -19,6 +19,8 @@ mod mcp_http;
 mod mcp_stdio;
 #[path = "private_cases/model_request_budget.rs"]
 mod model_request_budget;
+#[path = "private_cases/model_sample_usage.rs"]
+mod model_sample_usage;
 #[path = "private_cases/model_selection_picker.rs"]
 mod model_selection_picker;
 #[path = "private_cases/model_transport_retry.rs"]
@@ -31,12 +33,17 @@ mod rsi_subscription_continuation;
 mod session_incremental_durability;
 #[path = "private_cases/session_recovered_completion.rs"]
 mod session_recovered_completion;
+#[path = "private_cases/standard_api_opaque_cli.rs"]
+mod standard_api_opaque_cli;
 
 #[path = "private_cases/research_turn.rs"]
 mod research_turn;
 
 #[path = "private_cases/tool_catalog.rs"]
 mod tool_catalog;
+
+#[path = "private_cases/media_tools.rs"]
+mod media_tools;
 
 #[path = "private_cases/command_interruption.rs"]
 mod command_interruption;

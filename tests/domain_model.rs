@@ -31,6 +31,56 @@ fn text_input(requirements: ModelRequestRequirements) -> ModelInputIR {
 }
 
 #[test]
+fn hosted_default_uses_v6_without_changing_legacy_v4_or_v5_encoding() {
+    let ordinary = text_input(ModelRequestRequirements::default());
+    let explicit = text_input(ModelRequestRequirements {
+        hosted_image_model: Some("legacy-image".to_owned()),
+        hosted_image_quality: Some("low".to_owned()),
+        ..Default::default()
+    });
+    let automatic = text_input(ModelRequestRequirements {
+        hosted_image_default: true,
+        ..Default::default()
+    });
+    let ordinary_json = serde_json::to_value(&ordinary).unwrap();
+    let explicit_json = serde_json::to_value(&explicit).unwrap();
+    let automatic_json = serde_json::to_value(&automatic).unwrap();
+    assert_eq!(ordinary_json["schema_version"], 4);
+    assert!(
+        ordinary_json["requirements"]
+            .get("hosted_image_default")
+            .is_none()
+    );
+    assert_eq!(explicit_json["schema_version"], 5);
+    assert_eq!(
+        explicit_json["requirements"]["hosted_image_model"],
+        "legacy-image"
+    );
+    assert!(
+        explicit_json["requirements"]
+            .get("hosted_image_default")
+            .is_none()
+    );
+    assert_eq!(automatic_json["schema_version"], 6);
+    assert_eq!(automatic_json["requirements"]["hosted_image_default"], true);
+    assert!(
+        automatic_json["requirements"]
+            .get("hosted_image_model")
+            .is_none()
+    );
+    for (value, original) in [
+        (ordinary_json, ordinary),
+        (explicit_json, explicit),
+        (automatic_json, automatic),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<ModelInputIR>(value).unwrap(),
+            original
+        );
+    }
+}
+
+#[test]
 fn model_usage_preserves_legacy_shape_and_optional_provider_subsets() {
     let legacy = json!({"input_tokens": 21, "output_tokens": 34});
     let usage: ModelUsage = serde_json::from_value(legacy.clone()).unwrap();
@@ -215,6 +265,9 @@ fn model_input_ir_json_has_a_stable_current_version_and_content_shape() {
             usage_reporting: true,
             reasoning_effort: None,
             max_output_tokens: None,
+            hosted_image_model: None,
+            hosted_image_default: false,
+            hosted_image_quality: None,
         },
     );
 
@@ -269,21 +322,22 @@ fn capability_validation_uses_explicit_input_and_fixture_fields() {
 fn capability_validation_rejects_image_and_unknown_content_explicitly() {
     let mut fixture = capabilities();
     fixture.image_input = false;
-    let image = ModelInputIR::current(
-        "test instructions",
-        vec![ContentItem::ImageArtifact {
-            role: MessageRole::User,
-            artifact_id: ArtifactId::new("artifact-1"),
-        }],
-        ModelRequestRequirements::default(),
-    );
-
-    assert_eq!(
-        fixture.validate_input(&image),
-        Err(ModelCapabilityError::ImageInputUnsupported {
-            artifact_id: ArtifactId::new("artifact-1"),
-        })
-    );
+    for role in [MessageRole::User, MessageRole::Assistant] {
+        let image = ModelInputIR::current(
+            "test instructions",
+            vec![ContentItem::ImageArtifact {
+                role,
+                artifact_id: ArtifactId::new("artifact-1"),
+            }],
+            ModelRequestRequirements::default(),
+        );
+        assert_eq!(
+            fixture.validate_input(&image),
+            Err(ModelCapabilityError::ImageInputUnsupported {
+                artifact_id: ArtifactId::new("artifact-1"),
+            })
+        );
+    }
 
     let unknown = ModelInputIR::current(
         "test instructions",

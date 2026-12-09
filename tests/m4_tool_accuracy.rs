@@ -453,6 +453,7 @@ async fn only_changed_arguments_in_the_immediately_following_sample_count_as_a_c
             ContentItem::ToolResult { result } => Some((result.call_id.clone(), result.clone())),
             ContentItem::Text { .. }
             | ContentItem::ImageArtifact { .. }
+            | ContentItem::AudioArtifact { .. }
             | ContentItem::ToolCall { .. }
             | ContentItem::Unsupported { .. } => None,
             ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. } => {
@@ -637,6 +638,7 @@ async fn controlled_accuracy_fixture() -> ToolAccuracyFixture {
             }
             ContentItem::Text { .. }
             | ContentItem::ImageArtifact { .. }
+            | ContentItem::AudioArtifact { .. }
             | ContentItem::ToolCall { .. }
             | ContentItem::ToolResult { .. }
             | ContentItem::Unsupported { .. } => None,
@@ -653,6 +655,7 @@ async fn controlled_accuracy_fixture() -> ToolAccuracyFixture {
             ContentItem::ToolResult { result } => Some((result.call_id.clone(), result.clone())),
             ContentItem::Text { .. }
             | ContentItem::ImageArtifact { .. }
+            | ContentItem::AudioArtifact { .. }
             | ContentItem::ToolCall { .. }
             | ContentItem::Unsupported { .. } => None,
             ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. } => {
@@ -814,6 +817,7 @@ fn model_events(items: &[ContentItem]) -> Vec<ModelEvent> {
             } => ModelEvent::TextDelta { text: text.clone() },
             ContentItem::Text { .. }
             | ContentItem::ImageArtifact { .. }
+            | ContentItem::AudioArtifact { .. }
             | ContentItem::ToolResult { .. }
             | ContentItem::Unsupported { .. }
             | ContentItem::Reasoning { .. }

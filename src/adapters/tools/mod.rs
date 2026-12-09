@@ -10,6 +10,7 @@ mod filesystem;
 mod http_request;
 mod job;
 mod mcp;
+mod media;
 mod memory;
 mod operation_time;
 mod output;
@@ -23,7 +24,12 @@ mod snapshot;
 mod tool_search;
 mod view_image;
 
+pub(crate) use artifact::execute_bytes as execute_artifact_bytes;
+pub(crate) use artifact::publish_hosted_artifact;
 pub(crate) use command::read_attested_input;
+pub(crate) use media::{
+    MediaBinding, MediaBindings, MediaCredential, MediaObserver, MediaOperationEvent,
+};
 pub(crate) use view_image::ViewImageToolInput;
 
 use std::collections::BTreeMap;
@@ -57,6 +63,7 @@ enum BuiltinTool {
     Pty(pty::Tool),
     Memory(memory::Tool),
     Research(research::Tool),
+    Media(media::Tool),
     SearchFiles,
     ReadOutput,
     ContextRead,
@@ -85,6 +92,9 @@ pub struct ToolRegistry {
     ptys: pty::PtySessions,
     active_leases: ActiveProcessLeases,
     artifact_scope: artifact::ArtifactScopeBinding,
+    media_bindings: std::sync::RwLock<Option<MediaBindings>>,
+    media_session_id: Option<StreamId>,
+    media_observer: Option<MediaObserver>,
     memory_scope: Option<MemoryScope>,
     receipt_cache:
         Arc<std::sync::Mutex<crate::adapters::research_projection::SessionReceiptCatalogCache>>,
@@ -190,6 +200,9 @@ impl ToolRegistry {
             ptys: pty::PtySessions::new(),
             active_leases: ActiveProcessLeases::new(),
             artifact_scope,
+            media_bindings: std::sync::RwLock::new(None),
+            media_session_id: None,
+            media_observer: None,
             memory_scope,
             receipt_cache: Arc::new(std::sync::Mutex::new(Default::default())),
             context_reader: None,
@@ -203,6 +216,60 @@ impl ToolRegistry {
     pub(crate) fn with_input_verification(mut self, enabled: bool) -> Self {
         self.input_verification_enabled = enabled;
         self
+    }
+
+    pub(crate) fn with_media_operations(
+        mut self,
+        session_id: StreamId,
+        bindings: MediaBindings,
+        observer: Option<MediaObserver>,
+    ) -> Result<Self, String> {
+        let tools = self.tools.get_mut().expect("tool catalog lock poisoned");
+        for tool in media::Tool::ALL {
+            if bindings.get(tool).is_some() {
+                let name = ToolName::new(tool.name());
+                if tools.contains_key(&name) {
+                    return Err(format!(
+                        "media tool `{name}` collides with an existing tool"
+                    ));
+                }
+                tools.insert(name, RegisteredTool::Builtin(BuiltinTool::Media(tool)));
+            }
+        }
+        *self
+            .media_bindings
+            .get_mut()
+            .expect("media bindings lock poisoned") = Some(bindings);
+        self.media_session_id = Some(session_id);
+        self.media_observer = observer;
+        Ok(self)
+    }
+
+    pub(crate) fn replace_media_from(&self, candidate: &Self) {
+        let bindings = candidate
+            .media_bindings
+            .read()
+            .expect("media bindings lock poisoned")
+            .clone();
+        let mut tools = self.tools.write().expect("tool catalog lock poisoned");
+        let mut current = self
+            .media_bindings
+            .write()
+            .expect("media bindings lock poisoned");
+        tools.retain(|_, registered| {
+            !matches!(registered, RegisteredTool::Builtin(BuiltinTool::Media(_)))
+        });
+        if let Some(bindings) = &bindings {
+            for tool in media::Tool::ALL {
+                if bindings.get(tool).is_some() {
+                    tools.insert(
+                        ToolName::new(tool.name()),
+                        RegisteredTool::Builtin(BuiltinTool::Media(tool)),
+                    );
+                }
+            }
+        }
+        *current = bindings;
     }
 
     pub(crate) fn with_context_reader(
@@ -579,10 +646,13 @@ impl ToolRegistry {
                 // original execution deadline must not drop its wait/drain/ack.
                 () = cancellation.wait(), if matches!(tool, BuiltinTool::Command(_)) => execution.await,
                 outcome = &mut execution => outcome,
-                () = tokio::time::sleep(Duration::from_millis(timeout_plan.timeout_ms)) => Ok(ToolExecutionOutcome::cancelled(
-                    timeout_plan,
-                    "tool_timeout",
-                )),
+                () = tokio::time::sleep(Duration::from_millis(timeout_plan.timeout_ms)) => {
+                    if matches!(tool, BuiltinTool::Media(_)) {
+                        Err(crate::ports::tool::ToolExecutionError::OutcomeUnknown { safe_reason: "media Tool deadline elapsed without a terminal response".to_owned() })
+                    } else {
+                        Ok(ToolExecutionOutcome::cancelled(timeout_plan, "tool_timeout"))
+                    }
+                },
             }
         })
     }
@@ -626,6 +696,7 @@ impl BuiltinTool {
             Self::Pty(tool) => tool.name(),
             Self::Memory(tool) => tool.name(),
             Self::Research(tool) => tool.name(),
+            Self::Media(tool) => tool.name(),
             Self::SearchFiles => search::NAME,
             Self::ReadOutput => read_output::NAME,
             Self::ContextRead => context_read::NAME,
@@ -646,6 +717,7 @@ impl BuiltinTool {
             Self::Pty(tool) => tool.spec(),
             Self::Memory(tool) => tool.spec(registry),
             Self::Research(tool) => tool.spec(),
+            Self::Media(tool) => tool.spec(),
             Self::SearchFiles => search::spec(),
             Self::ReadOutput => read_output::spec(registry),
             Self::ContextRead => context_read::spec(registry),
@@ -674,6 +746,7 @@ impl BuiltinTool {
             Self::Pty(tool) => tool.normalize(registry, arguments),
             Self::Memory(tool) => tool.normalize(registry, arguments),
             Self::Research(tool) => tool.normalize(registry, arguments),
+            Self::Media(tool) => tool.normalize(registry, arguments),
             Self::SearchFiles => search::normalize(project_root, arguments),
             Self::ReadOutput => read_output::normalize(arguments, window_policy),
             Self::ContextRead => context_read::normalize(arguments, window_policy),
@@ -712,6 +785,7 @@ impl BuiltinTool {
             Self::Pty(tool) => tool.execute(registry, plan).await,
             Self::Memory(tool) => tool.execute(registry, plan).await,
             Self::Research(tool) => tool.execute(registry, plan).await,
+            Self::Media(tool) => return tool.execute(registry, plan).await,
             Self::SearchFiles => search::execute(&registry.project_root, plan).await,
             Self::ReadOutput => {
                 read_output::execute(&registry.project_root, plan, registry.window_policy()).await
