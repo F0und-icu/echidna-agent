@@ -136,7 +136,10 @@ fn tool_guidance_keeps_time_provenance_visibility_and_rerun_boundaries_explicit(
         );
     }
     for name in ["inspect_project", "memory_read", "memory_write"] {
-        assert_eq!(spec(name).version, "2");
+        assert_eq!(
+            spec(name).version,
+            if name == "inspect_project" { "3" } else { "2" }
+        );
         assert!(!spec(name).description.contains("run_command argv"));
         assert!(
             !spec(name)

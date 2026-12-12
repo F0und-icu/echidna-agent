@@ -366,6 +366,7 @@ impl DurableChatSession {
                 let state = projection.state();
                 self.validate_protected_sources(state)?;
                 agent.validate_compaction_session(state)?;
+                let events = crate::adapters::project_event_store::read_existing_session_events(&self.project, &self.session_id)?;
                 match state.latest_task_context_selection() {
                     Some((_, selection)) => {
                         let bytes = self.artifacts.read_blob(&selection.capture_blob).map_err(|error| ChatError::CompactionSummarySource { message: format!("task capture read failed: {error}") })?;
@@ -378,7 +379,6 @@ impl DurableChatSession {
                             if hash != selection.source.project_stream_hash() { return Err(ChatError::CompactionSummarySource { message: "selected Research source changed".to_owned() }); }
                             state.task_research_units(&hash, &task_capture.compile, &read.events[..end], read.references(), &selection.selected_research)?
                         } else { Vec::new() };
-                        let events = crate::adapters::project_event_store::read_existing_session_events(&self.project, &self.session_id)?;
                         crate::app::agent_loop::verify_task_compaction_capture(state, selection, &events, &task_capture, &capture, &research_units)?;
                     }
                     None if capture.is_task_scoped() => return Err(ChatError::CompactionSummarySource { message: "task Compaction has no selected source".to_owned() }),
@@ -400,7 +400,7 @@ impl DurableChatSession {
                         (Some(active), None) => {
                             agent.preflight_tool_batch_compaction(candidate, active, &protected)
                         }
-                        (None, _) => agent.preflight_compaction(candidate, true, &protected),
+                        (None, _) => agent.preflight_compaction(candidate, state, &events, &protected),
                     }
                     .map_err(ChatError::from)
                 })?;
@@ -528,7 +528,12 @@ impl DurableChatSession {
                         (Some(active), None) => {
                             agent.preflight_tool_batch_compaction(candidate, active, &protected)
                         }
-                        (None, _) => agent.preflight_compaction(candidate, true, &protected),
+                        (None, _) => agent.preflight_compaction(
+                            candidate,
+                            projection.state(),
+                            &events,
+                            &protected,
+                        ),
                     }
                     .map_err(ChatError::from)
                 },
@@ -768,12 +773,16 @@ impl ContextPressure {
 
     pub(super) fn message(&self) -> String {
         let guidance = if self.should_remind() {
-            " Consider /compact before a long next Turn."
+            "Consider /compact before a long next Turn."
         } else {
-            " No Compaction is suggested."
+            "No Compaction is suggested."
         };
+        format!("{} {guidance}", self.estimate())
+    }
+
+    pub(super) fn estimate(&self) -> String {
         format!(
-            "[context pressure: {}] planner demand estimate={}/{} input tokens; window={}, output reserve={}, tool-loop reserve={}, fixed input={}; artifact_refs={}, truncations={}, exclusions={}. Provider usage is not inferred. Image token cost is unknown.{guidance}",
+            "[context pressure: {}] planner demand estimate={}/{} input tokens; window={}, output reserve={}, tool-loop reserve={}, fixed input={}; artifact_refs={}, truncations={}, exclusions={}. Provider usage is not inferred. Image token cost is unknown.",
             self.level.as_str(),
             self.estimated_demand,
             self.input_limit,

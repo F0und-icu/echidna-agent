@@ -794,7 +794,7 @@ pub(crate) fn verify_task_compaction_capture(
         .any(|event| event.event_type.as_str() == "session.resumed");
     let history = if resumed {
         state
-            .task_resume_projection(selection_id, selection, events)?
+            .task_resume_projection(selection_id, selection, events, None)?
             .0
     } else {
         state.task_resume_history(

@@ -223,7 +223,7 @@ where
         require_reduction: bool,
         protected: &crate::domain::session::ProtectedOperatorContext,
     ) -> Result<Option<CompactionFit>, AgentLoopError> {
-        use crate::domain::context::{ContextDecision, ContextPlannerError};
+        use crate::domain::context::ContextPlannerError;
         let retained = candidate.retained_history();
         // A historical compaction may have omitted the latest complete batch.
         // Its durable suffix cannot be reintroduced inside an active Turn.
@@ -318,12 +318,7 @@ where
                 )) => return Ok(None),
                 Err(error) => return Err(error),
             };
-        if !candidate
-            .context_decision_manifest()
-            .candidates()
-            .iter()
-            .all(|item| matches!(item.decision(), ContextDecision::Include))
-        {
+        if !candidate.includes_all_fragments() {
             return Ok(None);
         }
         let demand = plan_demand(&candidate);
@@ -383,7 +378,7 @@ where
             },
             &self.protected_input,
             true,
-            None,
+            self.selected_history.as_ref(),
         )
     }
 
@@ -402,16 +397,32 @@ where
     pub(crate) fn preflight_compaction(
         &self,
         compaction: &SessionCompaction,
-        require_reduction: bool,
+        state: &SessionState,
+        events: &[crate::domain::events::EventEnvelope<serde_json::Value>],
         protected: &crate::domain::session::ProtectedOperatorContext,
     ) -> Result<Option<CompactionFit>, AgentLoopError> {
         use crate::domain::context::{ContextDecision, ContextFragmentSource};
+        let selected = if let Some((id, selection)) = state.latest_task_context_selection() {
+            let (history, _) = state.task_resume_projection(
+                id,
+                selection,
+                events,
+                Some((compaction, protected)),
+            )?;
+            Some(context_state::SelectedHistory::from_resume(
+                &history,
+                selection.source.stream_hash(),
+                "task-context-resume:1",
+            )?)
+        } else {
+            None
+        };
         let candidate = match self.compile_compaction_context(
             compaction.retained_history(),
             Some(compaction.summary()),
             protected,
             false,
-            Some(compaction),
+            selected.as_ref(),
         ) {
             Ok(Ok(plan)) => plan,
             Ok(Err(_)) => return Ok(None),
@@ -431,7 +442,7 @@ where
             return Ok(None);
         }
         let demand = plan_demand(&candidate);
-        if require_reduction && let Some(previous) = self.fresh_compaction_context_probe()? {
+        if let Some(previous) = self.fresh_compaction_context_probe()? {
             let previous_demand =
                 plan_demand(&previous).max(u64::from(self.delivery_input_estimate()?.unwrap_or(0)));
             if demand >= previous_demand {
@@ -443,11 +454,7 @@ where
             .default_budget(&self.provider.capabilities())?;
         Ok(Some(CompactionFit {
             demand,
-            target: if require_reduction {
-                budget.compaction_target_input_tokens()
-            } else {
-                u32::MAX
-            },
+            target: budget.compaction_target_input_tokens(),
         }))
     }
 
@@ -457,7 +464,7 @@ where
         summary: Option<&SessionSummary>,
         protected: &crate::domain::session::ProtectedOperatorContext,
         collect_breakdown: bool,
-        candidate: Option<&SessionCompaction>,
+        selected: Option<&context_state::SelectedHistory>,
     ) -> Result<
         Result<
             crate::domain::context::ContextPlan,
@@ -470,10 +477,6 @@ where
     > {
         use crate::domain::context::ContextPlannerError;
         let capabilities = self.provider.capabilities();
-        let selected_history = match (self.selected_history.as_ref(), candidate) {
-            (Some(selected), Some(candidate)) => Some(selected.retained_for_compaction(candidate)?),
-            _ => None,
-        };
         let budget = self.context_planner.default_budget(&capabilities)?;
         let prompt = self
             .pending_prompt_composition
@@ -484,7 +487,6 @@ where
             .tools
             .resolve_tool_plan(&exposure, &DeferredActivationSet::default())?;
         let mut history = items.to_vec();
-        let selected = selected_history.as_ref().or(self.selected_history.as_ref());
         let preview = context_state::preview_operator_context(&mut history, protected, selected)?;
         let mut breakdown = None;
         match context_state::compile_context(context_state::ContextCompilationInput {

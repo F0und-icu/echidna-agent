@@ -1109,6 +1109,7 @@ impl SessionState {
         selection_event: &EventId,
         selection: &TaskContextSelected,
         events: &[crate::domain::events::EventEnvelope<serde_json::Value>],
+        candidate: Option<(&super::SessionCompaction, &super::ProtectedOperatorContext)>,
     ) -> Result<(Vec<TaskResumeHistoryItem>, Option<String>), SessionError> {
         let end = events.partition_point(|event| event.sequence <= selection.source.watermark());
         let start = events
@@ -1151,7 +1152,10 @@ impl SessionState {
                 }
             }
         } else {
-            for event in &events[start + 1..] {
+            for event in events[start + 1..]
+                .iter()
+                .filter(|event| event.event_type.as_str() == "session.compaction_created")
+            {
                 if let super::SessionEvent::CompactionCreated { compaction } =
                     super::SessionEvent::decode(&event.event_type, event.payload.clone())?
                     && compaction.summary().schema_version() == 7
@@ -1174,8 +1178,23 @@ impl SessionState {
                 }
             }
         }
-        let protected = self.current_protected_operator_context()?;
-        if let Some(start) = protected.retained_provenance.keys().next_back().copied() {
+        // A completed reply or settled batch can postdate the selection.
+        // Check exactly the suffix that an immediate Resume would put back
+        // into History, excluding items delivered as active Turn updates.
+        if let Some((compaction, protected)) = candidate {
+            let retained = compaction.task_history_retention()?;
+            wanted.retain(|id| retained.retains(std::slice::from_ref(id)));
+            if let Some(&start) = protected.retained_provenance.keys().next_back() {
+                for id in compaction.retained_event_ids()[start..].iter().flatten() {
+                    wanted.remove(id);
+                }
+            }
+        } else if let Some(&start) = self
+            .current_protected_operator_context()?
+            .retained_provenance
+            .keys()
+            .next_back()
+        {
             let ids = self.normalized_history_event_ids()?;
             let current = self.compaction_source_history()?;
             let offset = ids

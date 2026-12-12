@@ -174,17 +174,24 @@ fn resumed_new_generic_chat_revalidates_peer_before_next_task() {
         .write_all(b"Second synthetic task.\n")
         .unwrap();
     drop(child.stdin.take());
+    let mut remaining = Vec::new();
+    output.read_to_end(&mut remaining).unwrap();
     let result = child.wait_with_output().unwrap();
     assert!(
         !result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    let errors = super::jsonl_display::records(&remaining)
+        .into_iter()
+        .filter(|record| record["type"] == "error")
+        .collect::<Vec<_>>();
+    assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(
-        String::from_utf8_lossy(&result.stderr).contains("unrelated"),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+        errors[0]["text"].as_str().unwrap().contains("unrelated"),
+        "{errors:?}"
     );
+    assert!(result.stderr.is_empty());
     for _ in 0..2 {
         f2a_request_body(&server.requests, "generic resume");
     }

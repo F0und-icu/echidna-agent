@@ -38,7 +38,8 @@ Domain guidance does not install analysis tools automatically.
 | `/paste` | Follow the prompt to enter a multiline task or additional material. |
 | `/image PATH` | Append one local image to the next Turn's queue; repeated commands preserve order. |
 | `/compact` | Ask the configured primary model for a tool-free handoff, then validate and compact context using a command-scoped request budget; unavailable while images are queued. |
-| `/resume` | Explicitly rebuild the model session after a recoverable stop, then enter a task. |
+| `/resume` | Rebuild the model session after a recoverable stop, keeping execution records intact. |
+| `/context` | Inspect the local context estimate and the last successful plan. |
 | `/exit` | Leave the interactive interface. |
 
 Interrupting `run_command` / `run_commands` terminates and reaps the directly owned
@@ -71,11 +72,19 @@ and the Research spine remain validated without inventing completion.
 On Resume after append-only Research updates, references refresh offline while
 the previous derived handoff is retained; this refresh sends no model request.
 
-A valid oversized Session can explicitly resume into a command-capable recovery
-state for `/context`, `/compact` or `/exit`. Required content that still cannot fit
-fails explicitly. Corrupt facts, missing outcomes and unknown execution effects
-remain integrity failures. A failed automatic compaction sample suppresses further
+A failed automatic compaction sample suppresses further
 automatic sampling that Turn, but local capacity evaluation continues.
+
+After a recoverable stop, use `/resume` when prompted. If context recovery is
+already active, inspect the local estimate with `/context` and use `/compact`
+to summarize earlier work. Each handoff must fit the frozen snapshot in full.
+The replacement budget accounts for the same recent tool results as a restart.
+Send a new instruction when ready. The stopped task and tools are never replayed.
+
+If fixed instructions, protected inputs and the latest tool batch still exceed
+the input budget, use `/exit` and reopen with `chat --resume <session-id>`
+and a configuration whose larger window is supported by the service. Corrupt
+facts, missing outcomes and unknown execution effects remain integrity failures.
 
 Optionally set `[runtime].compaction_reasoning_effort = "high"` for the isolated
 compaction request. Omit it to inherit the primary setting. Compaction uses the

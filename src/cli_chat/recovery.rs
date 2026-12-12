@@ -48,7 +48,7 @@ pub(super) fn report_budget(budget: &ModelRequestBudget) {
     );
 }
 
-pub(super) fn report_stop(error: &AgentLoopError, budget: &ModelRequestBudget) {
+pub(super) fn report_stop(error: &AgentLoopError, budget: &ModelRequestBudget) -> RecoveryState {
     if let Some(display) = crate::chat_display::JsonLines::current() {
         let _ = display.send(crate::chat_display::Event::Turn { state: "stopped" });
     }
@@ -64,9 +64,16 @@ pub(super) fn report_stop(error: &AgentLoopError, budget: &ModelRequestBudget) {
             "Protocol sample was rejected before completion; its streamed output was not committed and no Tool from this sample was dispatched."
         );
     }
+    let capacity = is_capacity_error(error);
+    let next = if capacity {
+        "Use /resume, then /context to inspect the input budget and /compact to reduce context before sending another task."
+    } else {
+        "Use /resume to rebuild ProviderSession explicitly, then enter a new task."
+    };
     console_println!(
-        "Durable checkpoint retained. Use /resume to rebuild ProviderSession explicitly, then enter a new task. No further automatic retry or reasoning discard."
+        "Durable checkpoint retained. {next} No further automatic retry or reasoning discard."
     );
+    RecoveryState::ResumeRequired { capacity }
 }
 
 pub(super) fn exit_status(state: RecoveryState) -> Result<(), ChatError> {

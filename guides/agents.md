@@ -52,8 +52,13 @@ Hidden 始终保持隐藏。工具可见性用于控制上下文，不是权限�
 运行时会向模型明确提供当前 Agent ID 和 Memory 作用域。Memory 逻辑路径
 相对于该作用域；读取不存在的文档返回 content/hash 为 null，新建时用
 expected_hash:null，更新时使用 memory_read 返回的当前哈希。
-memory_read、memory_write、inspect_project 的 v2 契约由运行时填写本次操作
-时间；调用参数不再接受 occurred_at/observed_at。历史会话与来源时间保持原样。
+`memory_read`、`memory_write`（v2）和 `inspect_project`（v3）由运行时填写操作时间。
+调用参数不接受 `occurred_at` 或 `observed_at`。历史会话与来源时间保持原样。
+
+项目文件较多时，`inspect_project` 会保留完整的本地清单。若完整回复超过工具输出预算，
+返回的清单只包含这次通过 `hash_paths` 指定并核验的文件，`omitted_entries` 给出省略项数。
+`snapshot.file_count` 和 `snapshot.file_manifest_hash` 始终描述完整清单。浏览目录可用
+`list_files`。如果指定的哈希和必要元数据仍放不下，工具会报错，可缩小路径范围。
 
 在 chat 输入 `/memory` 查看实际保存目录、作用域、`core.md` 是否存在及记忆工具
 配置。项目记忆位于 `.echidna/memory/`，Agent 记忆位于

@@ -273,71 +273,69 @@ impl super::DurableChatSession {
     }
 }
 
+/// Split only the leaf that failed preflight. Source offsets are bytes, but
+/// both children must be nonempty and every excerpt must remain valid UTF-8.
+fn split_source(
+    ranges: &mut Vec<CompactionSourceRange>,
+    contents: &[String],
+) -> Result<Vec<CompactionSourceRange>, ChatError> {
+    let count = ranges.len();
+    let total = ranges.iter().map(|r| r.end - r.start).sum::<usize>();
+    let mut remaining = total / 2;
+    for (index, range) in ranges.iter_mut().enumerate() {
+        let text = &contents[range.entry][range.start..range.end];
+        if remaining >= text.len() {
+            remaining -= text.len();
+            continue;
+        }
+        let mut split = text.floor_char_boundary(remaining);
+        if split == 0 && index == 0 {
+            split = text.ceil_char_boundary(1);
+        }
+        if split == text.len() && index + 1 == count {
+            return Err(AgentLoopError::CompactionSummaryRejected {
+                reason: "a minimum source interval cannot fit a handoff request".to_owned(),
+            }
+            .into());
+        }
+        if split == 0 || split == text.len() {
+            return Ok(ranges.split_off(index + usize::from(split != 0)));
+        }
+        let mut tail = range.clone();
+        range.end = range.start + split;
+        tail.start = range.end;
+        let mut right = ranges.split_off(index + 1);
+        right.insert(0, tail);
+        return Ok(right);
+    }
+    unreachable!("nonempty source leaf contains its midpoint")
+}
+
 async fn build_plan(
     source: &SessionSourceIdentity,
     entries: &[CompactionSourceEntry],
     contents: &[String],
     selection_event: Option<&EventId>,
-    chunk_bytes: usize,
+    sources: &[Vec<CompactionSourceRange>],
     output_limit: usize,
     cancellation: &crate::app::cancellation::AgentCancellation,
 ) -> Result<CompactionSourcePlan, ChatError> {
     let mut nodes = Vec::new();
     let mut level = Vec::new();
-    let mut ranges = Vec::new();
-    let mut used = 0usize;
-    for (index, _entry) in entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| !entry.protected_exact)
-    {
-        let text = &contents[index];
-        let mut start = 0;
-        while start < text.len() {
-            tokio::task::yield_now().await;
-            if cancellation.is_cancelled() {
-                return Err(AgentLoopError::CompactionCancelled.into());
-            }
-            let mut end = start
-                .saturating_add(chunk_bytes.saturating_sub(used))
-                .min(text.len());
-            while end < text.len() && !text.is_char_boundary(end) {
-                end += 1;
-            }
-            ranges.push(CompactionSourceRange {
-                entry: index,
-                start,
-                end,
-            });
-            used += end - start;
-            start = end;
-            if used >= chunk_bytes {
-                let id = format!("source-{}", nodes.len());
-                nodes.push(CompactionSourceNode {
-                    id: id.clone(),
-                    input: CompactionSourceNodeInput::Source(std::mem::take(&mut ranges)),
-                    is_root: false,
-                    output_limit,
-                    template_hash: None,
-                });
-                level.push(id);
-                used = 0;
-            }
+    for ranges in sources {
+        tokio::task::yield_now().await;
+        if cancellation.is_cancelled() {
+            return Err(AgentLoopError::CompactionCancelled.into());
         }
-    }
-    if !ranges.is_empty() {
         let id = format!("source-{}", nodes.len());
         nodes.push(CompactionSourceNode {
             id: id.clone(),
-            input: CompactionSourceNodeInput::Source(ranges),
+            input: CompactionSourceNodeInput::Source(ranges.clone()),
             is_root: false,
             output_limit,
             template_hash: None,
         });
         level.push(id);
-    }
-    if level.is_empty() {
-        return Err(ChatError::CompactionNotUseful);
     }
     while level.len() > 1 {
         tokio::task::yield_now().await;
@@ -392,22 +390,35 @@ pub(super) async fn plan(
         }
         .into());
     }
-    let mut chunk = contents.iter().map(String::len).sum::<usize>().max(1);
+    let ranges = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !entry.protected_exact && entry.byte_len > 0)
+        .map(|(entry, item)| CompactionSourceRange {
+            entry,
+            start: 0,
+            end: item.byte_len,
+        })
+        .collect::<Vec<_>>();
+    if ranges.is_empty() {
+        return Err(ChatError::CompactionNotUseful);
+    }
+    let mut sources = vec![ranges];
     loop {
         let plan = build_plan(
             source,
             entries,
             contents,
             selection_event,
-            chunk,
+            &sources,
             output_limit,
             cancellation,
         )
         .await?;
-        let mut source_failed = false;
+        let mut failed_sources = Vec::new();
         let mut merge_failed = false;
         let mut templates = BTreeMap::new();
-        for node in plan.nodes() {
+        for (index, node) in plan.nodes().iter().enumerate() {
             tokio::task::yield_now().await;
             if cancellation.is_cancelled() {
                 return Err(AgentLoopError::CompactionCancelled.into());
@@ -436,7 +447,9 @@ pub(super) async fn plan(
                 references,
                 node.output_limit,
             ) {
-                Ok(compiled) => {
+                // A normal Context plan may shorten or omit lower-priority
+                // snapshots. A handoff must deliver the frozen capture exactly.
+                Ok(compiled) if compiled.includes_all_fragments() => {
                     templates.insert(
                         node.id.clone(),
                         crate::domain::session::node_template_hash(
@@ -446,7 +459,8 @@ pub(super) async fn plan(
                         )?,
                     );
                 }
-                Err(AgentLoopError::ContextPlanner(
+                Ok(_)
+                | Err(AgentLoopError::ContextPlanner(
                     crate::domain::context::ContextPlannerError::FixedInputExceedsBudget { .. }
                     | crate::domain::context::ContextPlannerError::RequiredFragmentsExceedBudget {
                         ..
@@ -455,13 +469,13 @@ pub(super) async fn plan(
                         ..
                     },
                 )) => match node.input {
-                    CompactionSourceNodeInput::Source(_) => source_failed = true,
+                    CompactionSourceNodeInput::Source(_) => failed_sources.push(index),
                     CompactionSourceNodeInput::Merge(_) => merge_failed = true,
                 },
                 Err(error) => return Err(error.into()),
             }
         }
-        if !source_failed && !merge_failed {
+        if failed_sources.is_empty() && !merge_failed {
             return Ok(plan.with_node_templates(templates, contents)?);
         }
         if merge_failed {
@@ -473,14 +487,11 @@ pub(super) async fn plan(
             }
             output_limit = (output_limit / 2).max(minimum_output);
         }
-        if source_failed {
-            if chunk == 1 {
-                return Err(AgentLoopError::CompactionSummaryRejected {
-                    reason: "a minimum source interval cannot fit a handoff request".to_owned(),
-                }
-                .into());
-            }
-            chunk = (chunk / 2).max(1);
+        // Source leaves precede merge nodes. Insert from the back so the
+        // remaining indices continue to address the original leaves.
+        for index in failed_sources.into_iter().rev() {
+            let right = split_source(&mut sources[index], contents)?;
+            sources.insert(index + 1, right);
         }
     }
 }

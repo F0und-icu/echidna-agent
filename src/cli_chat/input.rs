@@ -103,7 +103,7 @@ impl ChatInput {
         })
     }
 
-    pub(super) fn prompt(&self, mode: InputMode) -> io::Result<()> {
+    pub(super) fn prompt(&self, mode: InputMode, recovery: Option<&str>) -> io::Result<()> {
         if let Some(stream) = crate::chat_display::JsonLines::current() {
             return stream.send(crate::chat_display::Event::Input {
                 mode: match mode {
@@ -111,6 +111,7 @@ impl ChatInput {
                     InputMode::Paste => "paste",
                     InputMode::Processing => "processing",
                 },
+                recovery,
             });
         }
         match self {
@@ -125,7 +126,7 @@ impl ChatInput {
     }
 
     pub(super) fn processing(&self, follow_up: bool) -> io::Result<()> {
-        self.prompt(InputMode::Processing)?;
+        self.prompt(InputMode::Processing, None)?;
         if follow_up && matches!(self, Self::Terminal { .. }) {
             use std::io::Write;
             writeln!(

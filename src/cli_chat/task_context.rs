@@ -163,7 +163,7 @@ impl TaskContextRuntime<'_> {
                 &research_units,
             )?;
             let (history, selected_summary) =
-                state.task_resume_projection(selection_event, selection, &events)?;
+                state.task_resume_projection(selection_event, selection, &events, None)?;
             let constraints = source_state.constraint_contents(selection)?;
             let excerpts = source_state.excerpt_contents(selection)?;
             let progress = source_state.selected_task_progress(

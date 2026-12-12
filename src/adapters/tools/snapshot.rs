@@ -5,6 +5,7 @@ use crate::domain::tools::{
     ToolDeterminism, ToolEffect, ToolExposure, ToolParallelism, ToolRetryPolicy,
 };
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::adapters::project_event_store::Project;
 use crate::adapters::project_snapshot::{CacheDisposition, LocalProjectSnapshot};
+use crate::domain::snapshot::FileManifestEntry;
 use crate::domain::tools::{ResourceKey, ToolExecutionOutcome, ToolExecutionPlan, ToolSpec};
 use crate::ports::tool::{ToolExecutor, ToolExecutorError};
 
@@ -59,7 +61,7 @@ async fn execute(
         Ok(writer) => writer,
         Err(error) => return snapshot_failure(plan, "snapshot_writer_unavailable", error),
     };
-    let result = match LocalProjectSnapshot::new(&project).inspect(
+    let mut result = match LocalProjectSnapshot::new(&project).inspect(
         specs,
         &arguments.hash_paths,
         &observed_at,
@@ -74,17 +76,51 @@ async fn execute(
         }
         CacheDisposition::FullRebuild { reason } => ("full_rebuild", Some(reason.clone())),
     };
-    ToolExecutionOutcome::succeeded(
-        plan,
-        json!({
-            "status": status,
-            "rebuild_reason": rebuild_reason,
-            "snapshot": result.snapshot,
-            "file_manifest": result.manifest,
-            "tool_capabilities": result.tool_capabilities,
-            "hashed_paths": result.hashed_paths,
-        }),
-    )
+    // The cache and its hash always cover every entry. Size the reply before
+    // materializing the full manifest as a second, model-visible JSON tree.
+    let mut entries = std::mem::take(&mut result.manifest.entries);
+    let mut output = json!({
+        "status": status,
+        "rebuild_reason": rebuild_reason,
+        "snapshot": result.snapshot,
+        "file_manifest": result.manifest,
+        "tool_capabilities": result.tool_capabilities,
+        "hashed_paths": result.hashed_paths,
+        "omitted_entries": 0,
+    });
+    let limit = plan.output_policy.max_bytes;
+    if !manifest_fits(&output, &entries, limit) {
+        let requested = result.hashed_paths.iter().collect::<BTreeSet<_>>();
+        entries.retain(|entry| requested.contains(&entry.relative_path));
+        output["omitted_entries"] = json!(result.snapshot.file_count - entries.len());
+        if !manifest_fits(&output, &entries, limit) {
+            return snapshot_failure(
+                plan,
+                "snapshot_output_exceeds_budget",
+                format!(
+                    "Snapshot metadata and requested hashes exceed the {limit}-byte output limit. Request fewer hash_paths."
+                ),
+            );
+        }
+    }
+    output["file_manifest"]["entries"] = json!(entries);
+    ToolExecutionOutcome::succeeded(plan, output)
+}
+
+fn manifest_fits(envelope: &Value, entries: &[FileManifestEntry], limit: usize) -> bool {
+    // The envelope already includes the empty array brackets. Count commas
+    // and encoded entries, reusing one buffer and stopping at the first excess.
+    let mut buffer = serde_json::to_vec(envelope).expect("JSON value serializes");
+    let mut bytes = buffer.len() + entries.len().saturating_sub(1);
+    for entry in entries {
+        if bytes > limit {
+            break;
+        }
+        buffer.clear();
+        serde_json::to_writer(&mut buffer, entry).expect("manifest entry serializes");
+        bytes += buffer.len();
+    }
+    bytes <= limit
 }
 
 fn snapshot_failure(
@@ -115,12 +151,12 @@ pub(super) const NAME: &str = "inspect_project";
 pub(super) fn spec() -> ToolSpec {
     super::spec(
         NAME,
-        "2",
+        "3",
         super::description(
             "current project metadata",
             "file content or evidence is needed.",
             "reuse delivered Project facts; inspect only missing or stale metadata. tool_capabilities lists this Step's advertised tools, not all discoverable tools. Use tool_search for a missing capability before declaring it unavailable.",
-            "Snapshot metadata, current advertised Tool capabilities and explicitly verified hash_paths.",
+            "Snapshot metadata, advertised Tool capabilities and verified hash_paths. If omitted_entries is positive, the manifest lists only explicitly hashed paths. Use list_files to browse.",
             false,
         ),
         ToolExposure::Direct,
@@ -159,9 +195,11 @@ fn output_schema() -> Value {
                 "tool_capability_hash": {"type": "string", "minLength": 1}, "file_count": {"type": "integer", "minimum": 0}
             }, "required": ["cache_schema_version", "project_id", "source_fingerprint", "created_at", "rebuild_reason", "file_manifest_hash", "tool_capability_hash", "file_count"], "additionalProperties": false},
             "file_manifest": file_manifest_schema(), "tool_capabilities": tool_capability_cache_schema(),
+            "omitted_entries": {"type": "integer", "minimum": 0,
+                "description": "Number of entries omitted from this reply. snapshot.file_count and file_manifest_hash cover the complete cached manifest."},
             "hashed_paths": {"type": "array", "items": {"type": "string"},
                 "description": "Normalized paths whose bytes were hashed in this invocation; may be nonempty with status hit when verification found no cache change."}
-        }, "required": ["status", "rebuild_reason", "snapshot", "file_manifest", "tool_capabilities", "hashed_paths"], "additionalProperties": false
+        }, "required": ["status", "rebuild_reason", "snapshot", "file_manifest", "tool_capabilities", "hashed_paths", "omitted_entries"], "additionalProperties": false
     })
 }
 

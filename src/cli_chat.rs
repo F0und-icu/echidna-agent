@@ -258,6 +258,9 @@ pub(crate) async fn run(
         let mut pending_images: Vec<vision::PendingImage> = Vec::new();
         let mut pending_audio: Vec<crate::domain::artifacts::ArtifactId> = Vec::new();
         let mut recovery_state = if capacity_required {
+            console_println!(
+                "Restored Context exceeds available capacity. Before sending a task, use /context, /compact or /exit."
+            );
             recovery::RecoveryState::ContextChangeRequired
         } else {
             recovery::RecoveryState::Ready
@@ -269,7 +272,12 @@ pub(crate) async fn run(
         let tool_output = std::cell::RefCell::new(tool_output::ToolOutput::default());
         loop {
             let composition = &active_composition;
-            lines.prompt(crate::terminal_console::InputMode::Task)?;
+            let recovery = match recovery_state {
+                recovery::RecoveryState::Ready => None,
+                recovery::RecoveryState::ResumeRequired { .. } => Some("resume"),
+                recovery::RecoveryState::ContextChangeRequired => Some("context"),
+            };
+            lines.prompt(crate::terminal_console::InputMode::Task, recovery)?;
             let follow_up = pending_input.is_some();
             let line = if pending_input.is_some() {
                 pending_input.take()
@@ -308,7 +316,7 @@ pub(crate) async fn run(
                 console_println!("Paste mode; finish with /end on its own line.");
                 let mut pasted = Vec::new();
                 let pasted = loop {
-                    lines.prompt(crate::terminal_console::InputMode::Paste)?;
+                    lines.prompt(crate::terminal_console::InputMode::Paste, None)?;
                     let next = tokio::select! {
                         line = lines.next_line() => match line {
                             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
@@ -642,10 +650,15 @@ pub(crate) async fn run(
                     let current = session.refresh_context(&mut context_cache, &tools)?;
                     agent.refresh_current_context(current)?;
                     match agent.fresh_compaction_context_diagnostic()? {
-                        Ok(plan) => console_println!(
-                            "[current refreshed candidate] {}",
-                            compaction::ContextPressure::from_plan(&plan).message()
-                        ),
+                        Ok(plan) => {
+                            let pressure = compaction::ContextPressure::from_plan(&plan);
+                            let report = if recovery_state == recovery::RecoveryState::Ready {
+                                pressure.message()
+                            } else {
+                                pressure.estimate()
+                            };
+                            console_println!("[current refreshed candidate] {report}");
+                        }
                         Err((error, breakdown)) => {
                             let budget = agent.context_budget()?;
                             console_println!(
@@ -695,12 +708,21 @@ pub(crate) async fn run(
                     Some(context) => {
                         console_println!(
                             "[last successful plan] {}",
-                            compaction::ContextPressure::from_plan(context.plan()).message()
+                            compaction::ContextPressure::from_plan(context.plan()).estimate()
                         )
                     }
                     None => console_println!(
                         "No successful model plan is available; Provider usage is not inferred."
                     ),
+                }
+                match recovery_state {
+                    recovery::RecoveryState::Ready => {}
+                    recovery::RecoveryState::ContextChangeRequired => console_println!(
+                        "Use /compact or reopen with a supported larger context window."
+                    ),
+                    recovery::RecoveryState::ResumeRequired { .. } => {
+                        console_println!("Use /resume to rebuild the ProviderSession.")
+                    }
                 }
                 continue;
             }
@@ -1015,13 +1037,17 @@ pub(crate) async fn run(
                 match result {
                     Ok(summary) => {
                         console_println!("{}", summary.message());
-                        if recovery_state == recovery::RecoveryState::ContextChangeRequired
-                            && agent.fresh_compaction_context_probe()?.is_some()
-                        {
-                            recovery_state = recovery::RecoveryState::Ready;
-                            console_println!(
-                                "Context is locally admissible; enter a new instruction when ready."
-                            );
+                        if recovery_state == recovery::RecoveryState::ContextChangeRequired {
+                            // Detaching the stopped input moves the latest Tool
+                            // batch from Turn updates into resumed task History.
+                            task_context::TaskContextRuntime::new(&session)
+                                .restore_after_resume(&mut agent)?;
+                            if agent.fresh_compaction_context_probe()?.is_some() {
+                                recovery_state = recovery::RecoveryState::Ready;
+                                console_println!(
+                                    "Context is locally admissible; enter a new instruction when ready."
+                                );
+                            }
                         }
                     }
                     Err(ChatError::CompactionNotUseful)
@@ -1112,7 +1138,7 @@ pub(crate) async fn run(
             // Show local preparation immediately; a follow-up is only accepted
             // after its current sources and durable Session have been checked.
             completed_turn_boundary = false;
-            lines.prompt(crate::terminal_console::InputMode::Processing)?;
+            lines.prompt(crate::terminal_console::InputMode::Processing, None)?;
             let timing = timing::TurnTiming::new(composition.diagnostic_output_enabled());
             if research_enabled {
                 let (domain, phase) = session.prepare_research_for_turn(
@@ -1179,10 +1205,7 @@ pub(crate) async fn run(
                         let error = vision::follow_up_error(error);
                         if agent.permits_explicit_recovery(&error) {
                             session.validate_stopped_runtime(&agent)?;
-                            recovery_state = recovery::RecoveryState::ResumeRequired {
-                                capacity: recovery::is_capacity_error(&error),
-                            };
-                            recovery::report_stop(&error, &request_budget);
+                            recovery_state = recovery::report_stop(&error, &request_budget);
                             input::reject_pending(&mut pending_input);
                             console_println!(
                                 "Initial images/task were not submitted to Primary; reattach each image explicitly after /resume if needed."
@@ -1647,10 +1670,7 @@ pub(crate) async fn run(
                         return Err(ChatError::Agent(error));
                     }
                     session.validate_stopped_runtime(&agent)?;
-                    recovery_state = recovery::RecoveryState::ResumeRequired {
-                        capacity: recovery::is_capacity_error(&error),
-                    };
-                    recovery::report_stop(&error, &request_budget);
+                    recovery_state = recovery::report_stop(&error, &request_budget);
                 }
             }
             if recovery_state == recovery::RecoveryState::Ready {

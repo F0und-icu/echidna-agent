@@ -160,12 +160,71 @@ async fn changed_case(case: &str) {
         serde_json::from_slice(&fs::read(root.join(".echidna/cache/file-manifest.json")).unwrap())
             .unwrap();
     assert_eq!(persisted, result["file_manifest"]);
+    assert_eq!(result["omitted_entries"], 0);
     let bytes = cache_contents(root);
     let warm = inspect(root, json!([path])).await;
     assert_eq!(warm["status"], "hit");
     assert_eq!(warm["hashed_paths"], json!([path]));
     assert_eq!(entry(&warm, path), entry(&result, path));
     assert_eq!(cache_contents(root), bytes);
+}
+
+#[tokio::test]
+async fn oversized_manifest_keeps_explicit_hashes_and_the_complete_cache() {
+    let (_temp, project) = initialized_project("bounded-inspection");
+    let root = project.root();
+    let paths = (0..300)
+        .map(|i| format!("source-{i:03}.txt"))
+        .collect::<Vec<_>>();
+    for path in &paths {
+        fs::write(root.join(path), "test").unwrap();
+    }
+    let tools = ToolRegistry::for_project(root);
+    let limit = tools
+        .specs()
+        .into_iter()
+        .find(|spec| spec.name.as_str() == "inspect_project")
+        .unwrap()
+        .output_policy
+        .max_bytes;
+    let last = paths.last().unwrap();
+    let hashed = inspect(root, json!([last, last])).await;
+    let persisted: Value =
+        serde_json::from_slice(&fs::read(root.join(".echidna/cache/file-manifest.json")).unwrap())
+            .unwrap();
+    let count = persisted["entries"].as_array().unwrap().len();
+    assert!(count >= paths.len());
+    assert!(serde_json::to_vec(&hashed).unwrap().len() <= limit);
+    assert_eq!(hashed["snapshot"]["file_count"], count);
+    assert_eq!(hashed["omitted_entries"], count - 1);
+    assert_eq!(hashed["hashed_paths"], json!([last]));
+    assert_eq!(
+        hashed["file_manifest"]["entries"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        entry(&hashed, last)["blake3"],
+        blake3::hash(b"test").to_hex().to_string()
+    );
+    let cache = cache_contents(root);
+    let metadata = inspect(root, json!([])).await;
+    assert_eq!(metadata["status"], "hit");
+    assert_eq!(metadata["omitted_entries"], count);
+    assert_eq!(metadata["file_manifest"]["entries"], json!([]));
+    assert_eq!(cache_contents(root), cache);
+
+    let oversized = execute(
+        &tools,
+        "all",
+        "inspect_project",
+        json!({"hash_paths":paths}),
+    )
+    .await;
+    assert_eq!(oversized.result.status, ToolResultStatus::Failed);
+    assert_eq!(
+        oversized.result.output["error_code"],
+        "snapshot_output_exceeds_budget"
+    );
 }
 
 #[tokio::test]

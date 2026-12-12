@@ -54,9 +54,16 @@ Generic image, HTTP, and artifact tools bind materials to the current Session wi
 The runtime supplies the current Agent ID and Memory scope to the model.
 Logical Memory paths resolve within that scope. Missing documents return null
 content/hash; create with expected_hash:null and update with the current hash
-returned by memory_read. Version 2 of memory_read, memory_write and inspect_project
-uses runtime operation timestamps and rejects caller occurred_at/observed_at
-arguments. Historical sessions and source timestamps remain unchanged.
+returned by memory_read. The runtime timestamps `memory_read` and `memory_write`
+(v2) and `inspect_project` (v3). They reject caller `occurred_at` and
+`observed_at` arguments. Historical sessions and source timestamps remain unchanged.
+
+If the full `inspect_project` reply exceeds its tool output budget, the returned
+manifest contains just the files verified through `hash_paths` on this call.
+`omitted_entries` counts excluded entries. The cache, `snapshot.file_count`
+and `snapshot.file_manifest_hash` still cover the entire manifest. Use
+`list_files` to browse directories. If the requested hashes and required
+metadata still exceed the limit, the tool reports an error. Request fewer paths.
 
 Use `/memory` in chat to inspect the actual directory, scope, `core.md` presence
 and configured memory tools. Project memory lives in `.echidna/memory/`; Agent

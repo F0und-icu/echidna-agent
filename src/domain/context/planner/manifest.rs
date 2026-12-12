@@ -323,6 +323,13 @@ pub struct ContextPlan {
 }
 
 impl ContextPlan {
+    pub(crate) fn includes_all_fragments(&self) -> bool {
+        self.context_decision_manifest
+            .candidates()
+            .iter()
+            .all(|entry| matches!(entry.decision(), ContextDecision::Include))
+    }
+
     pub fn context_fingerprint(&self) -> &str {
         &self.context_fingerprint
     }

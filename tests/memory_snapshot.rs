@@ -1082,7 +1082,10 @@ fn memory_and_snapshot_tool_specs_are_fixed_and_non_cacheable() {
             .iter()
             .find(|spec| spec.name.as_str() == name)
             .unwrap();
-        assert_eq!(spec.version, "2");
+        assert_eq!(
+            spec.version,
+            if name == "inspect_project" { "3" } else { "2" }
+        );
         assert_eq!(spec.parallelism, ToolParallelism::ResourceLocked);
         assert_eq!(spec.effect, ToolEffect::LocalMutation);
         assert_eq!(spec.retry_policy, ToolRetryPolicy::NeverAutoRetry);

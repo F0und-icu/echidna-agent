@@ -175,6 +175,41 @@ fn session_release_rejects_stopped_turn() {
     assert_eq!(events[index]["status"], "rejected");
     assert_eq!(events[index]["session_id"], session_id(root.path()));
     assert_eq!(events[index + 1]["type"], "input");
+    assert_eq!(events[index + 1]["recovery"], "resume");
+}
+
+#[test]
+fn task_prompts_distinguish_resume_from_context_recovery() {
+    let root = TemporaryDirectory::new("jsonl-capacity");
+    initialize_project(root.path());
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(
+            400,
+            r#"{"error":{"code":"context_length_exceeded","message":"too long"}}"#.to_owned(),
+        ),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Review the document.\n/resume\n/context\n/exit\n",
+        &["--output-format", "jsonl"],
+    );
+    server.join();
+    assert!(!output.status.success());
+    let events = records(&output.stdout);
+    let prompts = events
+        .iter()
+        .filter(|event| event["type"] == "input" && event["mode"] == "task")
+        .map(|event| event.get("recovery").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        prompts,
+        [None, Some("resume"), Some("context"), Some("context")]
+    );
+    assert_eq!(events.iter().filter(|e| e["type"] == "error").count(), 1);
+    assert!(output.stderr.is_empty());
 }
 
 #[test]
@@ -889,7 +924,7 @@ fn model_reload_uses_new_provider_endpoint_and_credential() {
     next.join();
 }
 
-fn records(bytes: &[u8]) -> Vec<Value> {
+pub(super) fn records(bytes: &[u8]) -> Vec<Value> {
     assert!(bytes.ends_with(b"\n"));
     std::str::from_utf8(bytes)
         .unwrap()
@@ -1269,6 +1304,20 @@ fn startup_failure_is_one_error_record_and_a_failing_exit_code() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["type"], "error");
     assert!(events[0]["text"].as_str().unwrap().contains("--config"));
+    assert!(
+        output.stderr.is_empty(),
+        "the JSONL error was already flushed"
+    );
+
+    let text = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .arg("chat")
+        .output()
+        .unwrap();
+    assert!(!text.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&text.stderr).trim(),
+        events[0]["text"].as_str().unwrap()
+    );
 }
 
 #[test]

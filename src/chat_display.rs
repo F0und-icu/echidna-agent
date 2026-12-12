@@ -61,6 +61,8 @@ pub(crate) enum Event<'a> {
     },
     Input {
         mode: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recovery: Option<&'a str>,
     },
     AssistantDelta {
         text: &'a str,
@@ -269,8 +271,10 @@ impl JsonLines {
             }
             result
         });
-        let written = worker.join().expect("Chat display writer panicked");
-        result.and(written.map_err(CliError::ChatDisplay))
+        match worker.join().expect("Chat display writer panicked") {
+            Ok(()) => result.map_err(|error| CliError::ChatReported(Box::new(error))),
+            Err(error) => result.and(Err(CliError::ChatDisplay(error))),
+        }
     }
 }
 

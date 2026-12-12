@@ -312,6 +312,9 @@ pub enum CliError {
     ChatRuntime(#[source] io::Error),
     #[error("Chat display failed: {0}")]
     ChatDisplay(#[source] io::Error),
+    /// The JSONL writer flushed this error to the external display.
+    #[error(transparent)]
+    ChatReported(Box<CliError>),
     #[error("chat failed: {message}")]
     Chat { message: String },
     #[error("Session `{session_id}` does not exist in the current project")]

@@ -221,6 +221,132 @@ view_image = "direct"
 }
 
 #[test]
+fn compaction_repartitions_before_a_frozen_snapshot_would_be_truncated() {
+    let root = TemporaryDirectory::new("compaction-snapshot-fit");
+    initialize_project(root.path());
+    let definition = writer_definition(root.path());
+    // At 272k the source alone fits, but the old planner left only about
+    // 44 tokens for the Project Snapshot and rejected the already sampled root.
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(200, text_response(&"a".repeat(949_312), "first")),
+        Response(200, compaction_summary_response("First section.", "left")),
+        Response(200, compaction_summary_response("Second section.", "right")),
+        Response(200, compaction_summary_response("Both sections.", "root")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Write the document.\n/compact\n/exit\n",
+        &["--agent", definition.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Compaction revision 1 applied"));
+    server.join();
+    let events = session_events(root.path(), &session_id(root.path()));
+    let mut nodes = 0;
+    for event in events
+        .iter()
+        .filter(|e| e["event_type"] == "session.request_audit_recorded")
+    {
+        let items = event["payload"]["full_context_delivery_map"]["content_items"]
+            .as_array()
+            .unwrap();
+        if items
+            .iter()
+            .any(|e| e["fragment_id"] == "compaction:source")
+        {
+            nodes += 1;
+            let project = items
+                .iter()
+                .find(|e| e["fragment_id"] == "project-snapshot:full")
+                .unwrap();
+            assert_eq!(project["transform"]["kind"], "identity");
+        }
+    }
+    assert_eq!(nodes, 3);
+    let resumed = run_chat(
+        root.path(),
+        &config,
+        "/context\n/exit\n",
+        &["--resume", "latest"],
+    );
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+}
+
+#[test]
+fn recovered_compaction_counts_the_latest_tool_batch_before_and_after_restart() {
+    let root = TemporaryDirectory::new("compaction-retained-batch");
+    initialize_project(root.path());
+    let definition = writer_definition(root.path());
+    let mut manifest = fs::read_to_string(&definition).unwrap();
+    manifest.push_str("read_file = \"direct\"\n");
+    fs::write(&definition, manifest).unwrap();
+    fs::write(root.path().join("report.txt"), "report ".repeat(2_000)).unwrap();
+    // The long draft can be summarized. The read belongs to the most
+    // recent complete batch and must still count after the input detaches.
+    let draft = json!({"type": "response.output_text.delta", "delta": "a".repeat(820_000)});
+    let call = tool_calls_response(
+        &[("read-once", "read_file", json!({"path":"report.txt"}))],
+        "first",
+    );
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(200, format!("data: {draft}\n\n{call}")),
+        Response(200, compaction_summary_response("Read the report.", "root")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let initial = run_chat(
+        root.path(),
+        &config,
+        "Review the report.\n/resume\n/compact\n/context\n/exit\n",
+        &["--agent", definition.to_str().unwrap()],
+    );
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    assert!(String::from_utf8_lossy(&initial.stdout).contains("Compaction revision 1 applied"));
+    server.join();
+    let resumed = run_chat(
+        root.path(),
+        &config,
+        "/context\n/exit\n",
+        &["--resume", "latest"],
+    );
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let demand = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .split_once("planner demand estimate=")
+            .unwrap()
+            .1
+            .split_once('/')
+            .unwrap()
+            .0
+            .parse::<u32>()
+            .unwrap()
+    };
+    assert_eq!(demand(&initial.stdout), demand(&resumed.stdout));
+    let project = Project::discover(root.path()).unwrap();
+    let state = reduced_session(&project, &session_id(root.path()));
+    assert_eq!(state.execution_receipt_count(), 1);
+}
+
+#[test]
 fn long_completed_source_uses_bounded_nodes_and_one_verified_root() {
     let root = TemporaryDirectory::new("context2-segmented-handoff");
     initialize_project(root.path());
@@ -432,6 +558,9 @@ fn explicit_capacity_rejection_resumes_to_commands_without_replaying_or_saving_n
     );
     assert!(!output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Use /resume, then /context"), "{stdout}");
+    assert!(!stdout.contains("No Compaction is suggested."), "{stdout}");
+    assert!(stdout.contains("Use /compact or reopen"), "{stdout}");
     assert!(
         stdout.contains("use /context, /compact or /exit"),
         "{stdout}"
@@ -488,6 +617,7 @@ fn context_keeps_accepted_plan_after_a_later_capacity_rejection() {
         .collect::<Vec<_>>();
     assert_eq!(plans.len(), 2, "{stdout}");
     assert_eq!(plans[0], plans[1], "{stdout}");
+    assert!(!plans[1].contains("No Compaction is suggested."));
     for index in 0..4 {
         let request = f2a_request_body(&server.requests, "accepted plan request");
         if index == 0 || index == 2 {

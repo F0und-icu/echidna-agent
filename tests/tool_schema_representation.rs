@@ -83,10 +83,9 @@ fn complete_catalog_preserves_baseline_outside_explicit_tool_and_file_contract_a
         // Preserve the frozen R6 oracle. Reverse only explicitly checked
         // current-contract deltas before comparing all historical constraints.
         let schema = historical_input_schema(spec.name.as_str(), &spec.input_schema);
-        if matches!(
-            spec.name.as_str(),
-            "memory_read" | "memory_write" | "inspect_project"
-        ) {
+        if spec.name.as_str() == "inspect_project" {
+            assert_eq!(spec.version, "3");
+        } else if matches!(spec.name.as_str(), "memory_read" | "memory_write") {
             assert_eq!(spec.version, "2");
         }
         let expanded = expanded(&schema, &schema, 0);
