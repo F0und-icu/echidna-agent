@@ -242,6 +242,15 @@ impl TerminalReader {
                     }
                     Edit::Delete
                 }
+                KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => Edit::Home,
+                KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => Edit::End,
+                KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => Edit::EraseBefore,
+                KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => Edit::EraseAfter,
+                KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => Edit::EraseWord,
+                KeyCode::Char('b') if key.modifiers == KeyModifiers::ALT => Edit::WordLeft,
+                KeyCode::Char('f') if key.modifiers == KeyModifiers::ALT => Edit::WordRight,
+                KeyCode::Left if key.modifiers == KeyModifiers::CONTROL => Edit::WordLeft,
+                KeyCode::Right if key.modifiers == KeyModifiers::CONTROL => Edit::WordRight,
                 KeyCode::Char(text)
                     if !key
                         .modifiers

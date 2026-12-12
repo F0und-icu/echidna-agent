@@ -1,12 +1,13 @@
 //! One Chat-scoped terminal draft and presentation owner. No persistent input.
 
+use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::{cursor, execute, terminal};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 static ACTIVE: Mutex<Weak<Mutex<Console>>> = Mutex::new(Weak::new());
@@ -55,7 +56,6 @@ impl PreviewSender {
 struct Console {
     draft: String,
     cursor: usize,
-    start: usize,
     columns: usize,
     mode: InputMode,
     // `columns` retains a pending wrap already advanced to reserve the draft row.
@@ -78,7 +78,6 @@ impl Terminal {
         let console = Arc::new(Mutex::new(Console {
             draft: String::new(),
             cursor: 0,
-            start: 0,
             columns: usize::from(columns.max(2)),
             mode: InputMode::Task,
             output_column: 0,
@@ -117,29 +116,41 @@ impl TerminalEditor {
                 let at = state.cursor;
                 state.draft.insert_str(at, &text);
                 state.cursor += text.len();
-                state.align_grapheme_boundaries();
+                state.align_cursor();
             }
             Edit::Left => state.cursor = state.previous(),
             Edit::Right => state.cursor = state.next(),
+            Edit::WordLeft => state.cursor = state.previous_word(),
+            Edit::WordRight => {
+                let right = &state.draft[state.cursor..];
+                state.cursor += word_span(right.graphemes(true));
+            }
             Edit::Home => state.cursor = 0,
             Edit::End => state.cursor = state.draft.len(),
-            Edit::Backspace => {
-                let previous = state.previous();
+            Edit::Backspace | Edit::EraseWord | Edit::EraseBefore => {
+                let previous = match edit {
+                    Edit::EraseBefore => 0,
+                    Edit::EraseWord => state.previous_word(),
+                    _ => state.previous(),
+                };
                 let cursor = state.cursor;
                 state.draft.replace_range(previous..cursor, "");
                 state.cursor = previous;
-                state.align_grapheme_boundaries();
+                state.align_cursor();
             }
-            Edit::Delete => {
-                let next = state.next();
+            Edit::Delete | Edit::EraseAfter => {
+                let next = if matches!(edit, Edit::EraseAfter) {
+                    state.draft.len()
+                } else {
+                    state.next()
+                };
                 let cursor = state.cursor;
                 state.draft.replace_range(cursor..next, "");
-                state.align_grapheme_boundaries();
+                state.align_cursor();
             }
             Edit::Submit => {
                 let line = std::mem::take(&mut state.draft);
                 state.cursor = 0;
-                state.start = 0;
                 if state.mode != InputMode::Paste && line.trim().is_empty() {
                     state.redraw()?;
                     // The consumer may already be entering Paste mode while
@@ -167,7 +178,6 @@ impl TerminalEditor {
             Edit::Clear => {
                 state.draft.clear();
                 state.cursor = 0;
-                state.start = 0;
             }
         }
         state.redraw()?;
@@ -214,32 +224,62 @@ pub(crate) enum Edit {
     Insert(String),
     Left,
     Right,
+    WordLeft,
+    WordRight,
     Home,
     End,
     Backspace,
     Delete,
+    EraseBefore,
+    EraseAfter,
+    EraseWord,
     Submit,
     Resize(u16),
     Clear,
 }
 
+// Keep paths and command arguments together. Never split a grapheme at whitespace.
+fn word_span<'a>(graphemes: impl Iterator<Item = &'a str>) -> usize {
+    let mut bytes = 0;
+    let mut in_word = false;
+    for grapheme in graphemes {
+        let space = grapheme.chars().all(char::is_whitespace);
+        if space && in_word {
+            break;
+        }
+        in_word = !space;
+        bytes += grapheme.len();
+    }
+    bytes
+}
+
+fn visible_span<'a>(graphemes: impl Iterator<Item = &'a str>, capacity: usize) -> (usize, usize) {
+    let (mut bytes, mut cells) = (0, 0);
+    for grapheme in graphemes {
+        let width = draft_display(grapheme).width();
+        if cells + width > capacity {
+            break;
+        }
+        cells += width;
+        bytes += grapheme.len();
+    }
+    (bytes, cells)
+}
+
 impl Console {
-    fn align_grapheme_boundaries(&mut self) {
-        // Insertion or deletion can join adjacent graphemes, including ZWJ
-        // and regional-indicator pairs. Neither cursor nor viewport may split one.
-        self.cursor = self
-            .draft
-            .grapheme_indices(true)
-            .map(|(at, _)| at)
-            .find(|at| *at >= self.cursor)
-            .unwrap_or(self.draft.len());
-        self.start = self
-            .draft
-            .grapheme_indices(true)
-            .map(|(at, _)| at)
-            .take_while(|at| *at <= self.start.min(self.cursor))
-            .last()
-            .unwrap_or(0);
+    fn previous_word(&self) -> usize {
+        self.cursor - word_span(self.draft[..self.cursor].graphemes(true).rev())
+    }
+
+    fn align_cursor(&mut self) {
+        // A splice can join adjacent graphemes, e.g. two regional indicators.
+        let mut cursor = GraphemeCursor::new(self.cursor, self.draft.len(), true);
+        if !cursor.is_boundary(&self.draft, 0).expect("complete draft") {
+            self.cursor = cursor
+                .next_boundary(&self.draft, 0)
+                .expect("complete draft")
+                .expect("inside a grapheme");
+        }
     }
 
     fn previous(&self) -> usize {
@@ -263,31 +303,21 @@ impl Console {
             ">"
         };
         let capacity = self.columns.saturating_sub(prompt.width() + 1);
-        self.start = self.start.min(self.cursor);
-        let mut cursor_cells = draft_display(&self.draft[self.start..self.cursor]).width();
-        for grapheme in self.draft[self.start..self.cursor].graphemes(true) {
-            if cursor_cells <= capacity {
-                break;
-            }
-            cursor_cells -= draft_display(grapheme).width();
-            self.start += grapheme.len();
-        }
-        let mut end = self.start;
-        let mut cells = 0;
-        for grapheme in self.draft[self.start..].graphemes(true) {
-            let width = draft_display(grapheme).width();
-            if cells + width > capacity {
-                break;
-            }
-            cells += width;
-            end += grapheme.len();
-        }
+        // Reserve up to half a row for text after the cursor. Refill from the
+        // left on backspace and resize without scanning a long pasted prefix.
+        let right = self.draft[self.cursor..].graphemes(true);
+        let (_, reserved) = visible_span(right.clone(), capacity / 2);
+        let (before, cursor_cells) = visible_span(
+            self.draft[..self.cursor].graphemes(true).rev(),
+            capacity - reserved,
+        );
+        let (after, _) = visible_span(right, capacity - cursor_cells);
         let column = prompt.width() + cursor_cells;
         let mut stdout = io::stdout().lock();
         write!(
             stdout,
             "\r\x1b[2K{prompt}{}\r",
-            draft_display(&self.draft[self.start..end])
+            draft_display(&self.draft[self.cursor - before..self.cursor + after])
         )?;
         execute!(stdout, cursor::MoveToColumn(column as u16))?;
         stdout.flush()
@@ -387,10 +417,20 @@ impl Console {
     }
 }
 
-fn draft_display(text: &str) -> String {
-    text.replace('\r', "\\r")
-        .replace('\n', "\\n")
-        .replace('\t', "\\t")
+fn draft_display(text: &str) -> Cow<'_, str> {
+    let mut breaks = text.match_indices(['\r', '\n', '\t']).peekable();
+    if breaks.peek().is_none() {
+        return Cow::Borrowed(text);
+    }
+    let mut rendered = String::with_capacity(text.len());
+    let mut start = 0;
+    for (at, whitespace) in breaks {
+        rendered.push_str(&text[start..at]);
+        rendered.extend(whitespace.escape_default());
+        start = at + whitespace.len();
+    }
+    rendered.push_str(&text[start..]);
+    Cow::Owned(rendered)
 }
 
 fn poisoned<T>(_: std::sync::PoisonError<T>) -> io::Error {

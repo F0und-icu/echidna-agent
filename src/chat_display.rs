@@ -100,7 +100,7 @@ pub(crate) enum Event<'a> {
         phase: &'static str,
         model: &'a str,
         delivery: &'static str,
-        content: serde_json::Value,
+        content: RequestContent<'a>,
         omitted: &'a [&'static str],
         truncated: bool,
     },
@@ -140,6 +140,18 @@ pub(crate) enum Event<'a> {
     Error {
         text: &'a str,
     },
+}
+
+// Serialize directly from the observer's prepared view. A long input can be
+// several megabytes, and the display line already owns the serialized bytes.
+#[derive(Serialize)]
+pub(crate) struct RequestContent<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) hosted_image_tool: Option<&'a serde_json::Value>,
+    pub(crate) input: &'a serde_json::Value,
+    pub(crate) instructions: &'a serde_json::Value,
+    pub(crate) previous_response_id: Option<&'a serde_json::Value>,
+    pub(crate) text: Option<&'a serde_json::Value>,
 }
 
 #[derive(Serialize)]

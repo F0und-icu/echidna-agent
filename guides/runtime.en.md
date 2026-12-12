@@ -8,6 +8,17 @@
 
 ## Interaction and Sessions
 
+In an interactive terminal these shortcuts edit the current draft. Press Enter
+to submit it. Word movement and deletion use whitespace as a separator, so you
+can move across a path in one step.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+A / Ctrl+E | Go to the start or end of the draft. |
+| Ctrl+← / Ctrl+→ or Alt+B / Alt+F | Move one word left or right. |
+| Ctrl+W | Erase adjacent whitespace on the left and the preceding word. |
+| Ctrl+U / Ctrl+K | Erase from the cursor to the start or end of the draft. |
+
 An external TUI or Web backend can consume Chat over stdin and stdout with `chat --output-format jsonl`. [Event fields and runnable Python example](chat-events.md)
 
 List prior sessions or continue the latest session in a new process:

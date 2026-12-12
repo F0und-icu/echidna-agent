@@ -8,6 +8,27 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::{app, terminal_console};
 
+#[test]
+fn full_content_and_preview_agree_on_controls_and_preserve_unicode() {
+    use crate::terminal_content::ContentView;
+    let text = format!(
+        "中文\t🙂\n{}e\u{301}",
+        (0..=159).filter_map(char::from_u32).collect::<String>()
+    );
+    let value = serde_json::Value::String(text.clone());
+    let full = ContentView::full(&value);
+    assert_eq!(full, ContentView::preview(&value));
+    assert_eq!(
+        full,
+        format!("{}\n", crate::diagnostic_text::escaped_text(&text))
+    );
+    assert!(!full.contains(['\r', '\x1b', '\u{85}']));
+    assert!(full.starts_with("中文\t🙂\n"));
+    let long = serde_json::Value::String(text.repeat(100));
+    assert!(ContentView::preview(&long).contains("preview only"));
+    assert!(ContentView::full(&long).ends_with("e\u{301}\n"));
+}
+
 macro_rules! console_eprintln {
     ($($arg:tt)*) => {{
         use std::io::Write as _;

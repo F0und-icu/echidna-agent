@@ -692,6 +692,43 @@ fn terminal_editor_left_right_insert_submits_only_the_edited_text() {
 }
 
 #[test]
+fn terminal_word_and_line_shortcuts_edit_only_the_draft() {
+    let root = TemporaryDirectory::new("terminal-draft-shortcuts");
+    let harness = TemporaryDirectory::new("terminal-shortcuts-config");
+    initialize_project(root.path());
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(200, text_response("EDIT_ACCEPTED", "shortcuts")),
+    ]);
+    let config = write_config(harness.path(), &server.base_url);
+    let mut chat = TerminalChat::new(root.path(), &config);
+    chat.send("drop 中e\u{301} 路径/a  ");
+    chat.send("\x17"); // Ctrl+W skips trailing space and erases the whole path.
+    chat.assert_draft("you> drop 中e\u{301} ", 14);
+    chat.send("\x1b[1;5D\x15"); // Ctrl+Left, Ctrl+U
+    chat.assert_draft("you> 中e\u{301} ", 5);
+    chat.send("\x1b[1;5C\x0b"); // Ctrl+Right, Ctrl+K
+    chat.assert_draft("you> 中e\u{301}", 8);
+    chat.send("\x01go \x05 now\x1bb\x1bf!");
+    chat.assert_draft("you> go 中e\u{301} now!", 16);
+    assert!(server.requests.try_recv().is_err());
+    chat.send("\n");
+    chat.wait_for("EDIT_ACCEPTED");
+    chat.exit();
+    let project = Project::discover(root.path()).unwrap();
+    let state = reduced_session(&project, &session_id(root.path()));
+    assert!(
+        state
+            .history()
+            .items()
+            .contains(&echidna::domain::model::ContentItem::user_text(
+                "go 中e\u{301} now!"
+            ))
+    );
+    f2a_join_server(server, "edited task");
+}
+
+#[test]
 fn terminal_editor_unicode_erase_and_long_viewport_leave_no_visible_ghosts() {
     let root = TemporaryDirectory::new("terminal-editor-display");
     let harness = TemporaryDirectory::new("terminal-editor-config");
@@ -720,6 +757,13 @@ fn terminal_editor_unicode_erase_and_long_viewport_leave_no_visible_ghosts() {
     assert!(screen.cursor_position().1 < 24);
     chat.resize(80);
     chat.send(&"\x7f".repeat(100));
+    chat.assert_draft("you> ", 5);
+    chat.send(&format!("\x1b[200~{}\x1b[201~", "草稿 ".repeat(2400)));
+    chat.send("e\u{301}X\x7f\x7f尾");
+    let screen = chat.screen();
+    assert!(screen.contents().ends_with('尾'));
+    assert!(screen.cursor_position().1 < 80);
+    chat.send("\x15");
     chat.assert_draft("you> ", 5);
     chat.send("final 中文\n");
     chat.wait_for("UNICODE_REPLY");
@@ -811,8 +855,8 @@ fn terminal_editor_paste_whitespace_is_visible_and_preserves_exact_text() {
     ]);
     let config = write_config(harness.path(), &server.base_url);
     let mut chat = TerminalChat::new(root.path(), &config);
-    chat.send("\x1b[200~line一\nline二\tend\x1b[201~");
-    chat.assert_draft("you> line一\\nline二\\tend", 24);
+    chat.send("\x1b[200~line一\r\nline二\tend\x1b[201~");
+    chat.assert_draft("you> line一\\r\\nline二\\tend", 26);
     assert!(server.requests.try_recv().is_err());
     chat.send("\n");
     chat.wait_for("PASTE_DONE");
@@ -823,9 +867,9 @@ fn terminal_editor_paste_whitespace_is_visible_and_preserves_exact_text() {
         state
             .history()
             .items()
-            .iter()
-            .any(|item| *item
-                == echidna::domain::model::ContentItem::user_text("line一\nline二\tend"))
+            .contains(&echidna::domain::model::ContentItem::user_text(
+                "line一\r\nline二\tend"
+            ))
     );
     f2a_join_server(server, "bracketed paste");
 }
@@ -970,6 +1014,13 @@ fn terminal_editor_large_paste_remains_responsive_in_a_narrow_viewport() {
     );
     let screen = chat.screen();
     assert!(screen.cursor_position().1 < 24);
+    chat.send(&"\x7f".repeat(20));
+    chat.assert_draft(&format!("you> {}", "a".repeat(18)), 23);
+    chat.send("\x17");
+    chat.assert_draft("you> ", 5);
+    chat.send("中e\u{301} 0123456789abcdef");
+    chat.send("\x17");
+    chat.assert_draft("you> 中e\u{301} ", 9);
     chat.send("\x03");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

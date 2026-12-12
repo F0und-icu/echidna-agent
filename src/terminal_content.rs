@@ -38,6 +38,10 @@ impl ContentView {
     }
 
     fn push(&mut self, text: &str) {
+        if self.remaining_bytes == usize::MAX {
+            crate::diagnostic_text::push_escaped(&mut self.text, text);
+            return;
+        }
         for character in text.chars() {
             if self.truncated || self.remaining_bytes == 0 || self.remaining_lines == 0 {
                 self.truncated = true;

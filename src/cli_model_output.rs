@@ -3,7 +3,7 @@
 use crate::adapters::responses::presentation::{
     RequestObserver, ResponseNotice, ResponsePresentation, ResponsesObserver,
 };
-use crate::chat_display::{Event, JsonLines, LogWriter, ModelResponse, model_log};
+use crate::chat_display::{Event, JsonLines, LogWriter, ModelResponse, RequestContent, model_log};
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,7 +69,7 @@ impl RequestOutput {
         }
     }
 
-    fn request(&self, value: &Value, omitted: &[&'static str]) {
+    fn request(&self, mut value: Value, mut omitted: Vec<&'static str>) {
         if !self.full {
             return;
         }
@@ -78,10 +78,11 @@ impl RequestOutput {
         } else {
             "Full"
         };
-        let mut omitted = omitted.to_vec();
-        let visible_input = self.stream.as_ref().map(|_| {
-            let mut input = value["input"].clone();
-            for item in input.as_array_mut().expect("encoded input is an array") {
+        if let Some(stream) = &self.stream {
+            for item in value["input"]
+                .as_array_mut()
+                .expect("encoded input is an array")
+            {
                 if let Some(item) = item.as_object_mut()
                     && item.get("type").and_then(Value::as_str) == Some("image_generation_call")
                     && item.remove("result").is_some()
@@ -105,19 +106,6 @@ impl RequestOutput {
                     }
                 }
             }
-            input
-        });
-        let input = visible_input.as_ref().unwrap_or(&value["input"]);
-        if let Some(stream) = &self.stream {
-            let mut content = json!({
-                "instructions": value["instructions"],
-                "input": input,
-                "text": value.get("text"),
-                "previous_response_id": value.get("previous_response_id"),
-            });
-            if let Some(tool) = value.get("hosted_image_tool") {
-                content["hosted_image_tool"] = tool.clone();
-            }
             let _ = stream.send(Event::ModelRequest {
                 role: self.role,
                 request_id: self.request_id,
@@ -130,7 +118,13 @@ impl RequestOutput {
                 } else {
                     "full"
                 },
-                content,
+                content: RequestContent {
+                    hosted_image_tool: value.get("hosted_image_tool"),
+                    input: &value["input"],
+                    instructions: &value["instructions"],
+                    previous_response_id: value.get("previous_response_id"),
+                    text: value.get("text"),
+                },
                 omitted: &omitted,
                 truncated: false,
             });
@@ -150,12 +144,7 @@ impl RequestOutput {
             ("input", "Input"),
             ("text", "Response format"),
         ] {
-            let content = if key == "input" {
-                Some(input)
-            } else {
-                value.get(key)
-            };
-            if let Some(content) = content {
+            if let Some(content) = value.get(key) {
                 let _ = writeln!(stderr, "── {label} ──\n{}", ContentView::full(content));
             }
         }
@@ -496,7 +485,7 @@ impl ResponsesObserver for CliModelOutput {
 impl RequestObserver for RequestOutput {
     fn observe(&mut self, event: ResponsePresentation) {
         match event {
-            ResponsePresentation::Request { value, omitted } => self.request(&value, &omitted),
+            ResponsePresentation::Request { value, omitted } => self.request(value, omitted),
 
             ResponsePresentation::Status(status) => {
                 self.response(ModelResponse::ResponseStatus { status });

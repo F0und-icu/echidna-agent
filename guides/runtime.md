@@ -8,6 +8,15 @@
 
 ## 交互与会话
 
+在支持交互编辑的终端中，下列快捷键只修改当前草稿。按 Enter 才会提交。按词移动和删除以空白分隔，因此一段路径也可以一次处理。
+
+| 快捷键 | 操作 |
+| --- | --- |
+| Ctrl+A / Ctrl+E | 移到草稿开头或末尾。 |
+| Ctrl+← / Ctrl+→ 或 Alt+B / Alt+F | 向左或向右移动一个词。 |
+| Ctrl+W | 删除光标左侧相邻的空白和前一个词。 |
+| Ctrl+U / Ctrl+K | 从光标处向前删除到开头，或向后删除到末尾。 |
+
 外部 TUI 或 Web 后端可以用 `echidna --config provider.toml chat --output-format jsonl` 启动子进程，从 stdout 逐行读取显示事件。stdin 接收现有聊天指令，stderr 单独接收进程诊断。[事件字段与可运行的 Python 示例](chat-events.md)
 
 查看历史会话，或者在新进程中继续最近的会话：

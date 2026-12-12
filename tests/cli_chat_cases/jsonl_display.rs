@@ -1016,6 +1016,9 @@ fn external_consumer_reads_chat_tools_and_model_output_in_both_debug_modes() {
                 assert_eq!(observed["model"], sent["model"]);
                 assert_eq!(observed["content"]["instructions"], sent["instructions"]);
                 assert_eq!(observed["content"]["input"], sent["input"]);
+                for key in ["text", "previous_response_id"] {
+                    assert_eq!(observed["content"].get(key), Some(&sent[key]));
+                }
                 assert!(observed["content"].get("hosted_image_tool").is_none());
                 assert!(observed["content"].get("tools").is_none());
                 assert_eq!(observed["phase"], "prepared_for_send");
