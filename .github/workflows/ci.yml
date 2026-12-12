@@ -31,10 +31,18 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install --no-self-update
 
-      - name: Install external test tools
+      - name: Install pinned ripgrep for Intel macOS
         run: |
-          brew install ripgrep
-          rg --version
+          # Building Homebrew dependencies from source exhausted the Intel job's hour.
+          cd "$RUNNER_TEMP"
+          version=15.2.0
+          package="ripgrep-$version-x86_64-apple-darwin"
+          curl --fail --silent --show-error --location --max-time 120 \
+            "https://github.com/BurntSushi/ripgrep/releases/download/$version/$package.tar.gz" -o "$package.tar.gz"
+          echo "af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1  $package.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$package.tar.gz" "$package/rg"
+          "$package/rg" --version
+          echo "$RUNNER_TEMP/$package" >> "$GITHUB_PATH"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
