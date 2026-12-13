@@ -74,7 +74,8 @@ fn source_tree_requires_exact_utf8_coverage_and_a_single_reachable_root() {
     ];
     let (source, _) =
         SessionSourceIdentity::from_events(ProjectId::new("context2"), &events, &[]).unwrap();
-    let (entries, contents) = CompactionSourcePlan::source_entries(&source, &events, &[]).unwrap();
+    let (entries, contents) =
+        CompactionSourcePlan::source_entries_for_selection(&source, &events, &[], None).unwrap();
     let chinese = contents[1].find('中').unwrap();
     let split = chinese + '中'.len_utf8();
     let nodes = vec![

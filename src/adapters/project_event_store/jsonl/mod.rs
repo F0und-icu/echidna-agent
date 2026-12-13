@@ -266,6 +266,97 @@ pub(crate) fn read_existing_research_events(
     scan_stream(&path, &stream_id, &registry)?.into_complete(&path)
 }
 
+/// Capture one Session while holding the writer. Parsing the immutable bytes
+/// and reducing its history can then run without blocking other Chats.
+pub(crate) struct SessionSnapshot {
+    path: PathBuf,
+    stream: StreamId,
+    bytes: Vec<u8>,
+    revision: FileRevision,
+}
+
+impl SessionSnapshot {
+    pub(crate) fn read(project: &Project, id: &StreamId) -> Result<Self, ProjectEventStoreError> {
+        let path = project.session_stream_path_existing(id)?;
+        let revision = || {
+            std::fs::metadata(&path)
+                .and_then(|metadata| FileRevision::of(&metadata))
+                .map_err(|source| ProjectEventStoreError::Io {
+                    operation: "inspect Session snapshot",
+                    path: path.clone(),
+                    source,
+                })
+        };
+        let before = revision()?;
+        let bytes = std::fs::read(&path).map_err(|source| ProjectEventStoreError::Io {
+            operation: "read Session snapshot",
+            path: path.clone(),
+            source,
+        })?;
+        if revision()? != before {
+            return Err(ProjectEventStoreError::ValidatedPrefixChanged { path });
+        }
+        Ok(Self {
+            path,
+            stream: ProjectEventStream::Session(id.clone()).stream_id(),
+            bytes,
+            revision: before,
+        })
+    }
+
+    pub(crate) fn resume(
+        self,
+    ) -> Result<(SessionStreamCursor, Vec<EventEnvelope<Value>>), ProjectEventStoreError> {
+        self.scan(None).map_err(|error| match error {
+            ProjectEventStoreError::UnrecoveredTail { path, offset } => {
+                ProjectEventStoreError::RecoveryMetadataRequired { path, offset }
+            }
+            error => error,
+        })
+    }
+
+    pub(crate) fn scan(
+        &self,
+        after: Option<&SessionStreamCheckpoint>,
+    ) -> Result<(SessionStreamCursor, Vec<EventEnvelope<Value>>), ProjectEventStoreError> {
+        let mut hash = blake3::Hasher::new();
+        let mut reader = std::io::Cursor::new(&self.bytes);
+        if let Some(prefix) = after {
+            if self.bytes.len() <= prefix.bytes
+                || hash
+                    .update(&self.bytes[..prefix.bytes])
+                    .finalize()
+                    .as_bytes()
+                    != &prefix.hash
+            {
+                return Err(ProjectEventStoreError::ValidatedPrefixChanged {
+                    path: self.path.clone(),
+                });
+            }
+            reader.set_position(prefix.bytes as u64);
+        }
+        let events = scan::scan_stream_reader(
+            &mut reader,
+            &self.path,
+            &self.stream,
+            &EventUpcasterRegistry::current(),
+            after.map_or(0, |p| p.bytes),
+            after.and_then(|p| p.last_sequence),
+            &mut hash,
+        )?
+        .into_complete(&self.path)?;
+        let cursor = SessionStreamCursor {
+            path: self.path.clone(),
+            stream_id: self.stream.clone(),
+            revision: self.revision.clone(),
+            bytes: self.bytes.len(),
+            hash,
+            last_sequence: events.last().map(|event| event.sequence),
+        };
+        Ok((cursor, events))
+    }
+}
+
 /// Reads an already-created Session stream without acquiring a Writer or
 /// creating the stream. Cache validation treats every read failure as a miss.
 pub(crate) fn read_existing_session_events(

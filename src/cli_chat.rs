@@ -114,6 +114,7 @@ pub(crate) async fn run(
             Some(session_id) => StreamId::new(session_id),
             None => new_session_id(),
         };
+        let mut receipts = Default::default();
         let (binding, projection) = match next_binding.take() {
             Some(binding) => (binding, None),
             None => definition::initial_binding(
@@ -123,6 +124,7 @@ pub(crate) async fn run(
                 requested_agent.take().as_deref(),
                 composition,
                 &discovered_mcp,
+                &mut receipts,
             )?,
         };
         let research_enabled = binding.definition().research().is_some();
@@ -136,6 +138,7 @@ pub(crate) async fn run(
         session.driver = shared.then(std::sync::OnceLock::new);
         session.new_generic_sampling = !explicit_resume && !research_enabled;
         session.projection = Arc::new(std::sync::Mutex::new(projection));
+        session.receipt_cache = Arc::new(std::sync::Mutex::new(receipts));
         crate::adapters::agent_evolution::EvolutionStore::new(&session.project, &session.binding)
             .prepare(&session.binding)?;
         let (
@@ -537,7 +540,6 @@ pub(crate) async fn run(
                 };
                 let candidate = match candidate {
                     Ok(candidate) => {
-                        let state = session.durable_state()?;
                         let preparation = async {
                             let discovered = if composition.mcp_changed(&candidate) {
                                 candidate
@@ -555,36 +557,27 @@ pub(crate) async fn run(
                                 .definition()
                                 .validate_for_catalog(&candidate_tools.catalog())
                                 .map_err(|error| error.to_string())?;
-                            session
-                                .preflight_binding(&state, &candidate, &discovered)
-                                .map_err(|error| error.to_string())?;
-                            let prompt = definition::prompt_for_state(
-                                &session.project,
-                                &session.binding,
-                                &state,
-                                session_id.as_str(),
-                            )
-                            .map_err(|error| error.to_string())?;
-                            Ok::<_, String>((discovered, candidate_tools, prompt))
+                            Ok::<_, String>((discovered, candidate_tools))
                         }
                         .await;
-                        preparation.map(|prepared| (candidate, Some(prepared)))
+                        match preparation {
+                            Ok((discovered, candidate_tools)) => session
+                                .replace_provider_session(&agent, &candidate, &candidate_tools)?
+                                .map(|replacement| {
+                                    (candidate, discovered, candidate_tools, replacement)
+                                }),
+                            Err(error) => Err(error),
+                        }
                     }
                     Err(error) => Err(error),
                 };
                 let (status, message) = match candidate {
-                    Ok((candidate, prepared_mcp)) => {
-                        let window_policy = candidate
-                            .runtime()
-                            .context_budget
-                            .for_capabilities(candidate.agent_profile().primary().capabilities())
-                            .map_err(AgentLoopError::from)?;
-                        let provider_session = session.replace_provider_session(&agent)?;
-                        tools.set_window_policy(window_policy);
+                    Ok((candidate, discovered, candidate_tools, replacement)) => {
+                        tools.set_window_policy(candidate_tools.window_policy());
                         agent.replace_primary_provider(
                             candidate.primary_provider_shared(),
                             candidate.agent_profile().clone(),
-                            provider_session,
+                            replacement.provider,
                         );
                         audit_context = RequestAuditRunContext::new(
                             RequestAuditBinding::new(
@@ -593,12 +586,10 @@ pub(crate) async fn run(
                             )?,
                             candidate.primary_request_adapter_version().clone(),
                         );
-                        if let Some((discovered, candidate_tools, prompt)) = prepared_mcp {
-                            tools.replace_mcp_from(&candidate_tools);
-                            tools.replace_media_from(&candidate_tools);
-                            discovered_mcp = discovered;
-                            agent.queue_prompt_composition(prompt);
-                        }
+                        tools.replace_mcp_from(&candidate_tools);
+                        tools.replace_media_from(&candidate_tools);
+                        discovered_mcp = discovered;
+                        agent.queue_prompt_composition(replacement.prompt);
                         active_composition.install_model_composition(candidate);
                         (
                             "applied",
@@ -1730,11 +1721,18 @@ struct DurableChatSession {
     task_index: std::sync::Mutex<Option<task_index::TaskIndex>>,
 }
 
+struct ModelReplacement {
+    provider: ProviderSession,
+    prompt: crate::domain::research_control::PromptComposition,
+}
+
 impl DurableChatSession {
     fn replace_provider_session<Provider, Tools>(
         &self,
         agent: &AgentLoop<'_, '_, Provider, Tools>,
-    ) -> Result<ProviderSession, ChatError>
+        candidate: &ProviderComposition,
+        tools: &crate::adapters::tools::ToolRegistry,
+    ) -> Result<Result<ModelReplacement, String>, ChatError>
     where
         Provider: crate::ports::model::ModelProvider + ?Sized,
         Tools: crate::ports::tool::ToolExecutor + ?Sized,
@@ -1746,6 +1744,24 @@ impl DurableChatSession {
                 });
             }
             recovery::validate_runtime_history(projection.state(), agent)?;
+            // A rejected candidate has not changed the validated projection.
+            // Synchronization and append failures still invalidate it.
+            let preflight = || {
+                let read = self.project_read(projection.state())?;
+                let prompt = definition::prompt_for_state(
+                    &self.project,
+                    &self.binding,
+                    projection.state(),
+                    self.session_id.as_str(),
+                )?;
+                let preview = self.definition_preview(candidate, tools, &prompt, &read)?;
+                agent.preflight_model_reload(&prompt, &preview)?;
+                Ok::<_, ChatError>(prompt)
+            };
+            let prompt = match preflight() {
+                Ok(prompt) => prompt,
+                Err(error) => return Ok(Err(error.to_string())),
+            };
             let sequence = store.next_sequence()?;
             let provider = ProviderSession::new(
                 ProviderSessionId::new(format!(
@@ -1773,7 +1789,7 @@ impl DurableChatSession {
             projection
                 .append(store, event)
                 .map_err(ChatError::from_session_append)?;
-            Ok(provider)
+            Ok(Ok(ModelReplacement { provider, prompt }))
         })
     }
 

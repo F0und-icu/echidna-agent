@@ -6,6 +6,7 @@
 //! sequence validation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,7 @@ use super::events::{
     ApplyOutcome, CurrentEventUpcaster, EventEnvelope, EventError, EventId, EventReducer,
     EventSequence, EventType, EventUpcaster, OccurredAt, State, StreamId,
 };
-use super::history::{ConversationHistory, HistoryError, normalize_with_recorded_results};
+use super::history::{ConversationHistory, HistoryError, RecoveryItem, recover_items};
 use super::model::ContentItem;
 use super::model::{
     MAX_TOOL_ARGUMENT_CORRECTIONS_PER_TURN, ModelUsage, ModelUsageError, ToolArgumentDiagnostic,
@@ -48,6 +49,7 @@ const SESSION_STARTED_WITH_AGENT_EVENT_TYPE: &str = "session.started_with_agent"
 const AGENT_DEFINITION_APPLIED_EVENT_TYPE: &str = "session.agent_definition_applied";
 const HOST_CONTEXT_APPLIED_EVENT_TYPE: &str = "session.host_context_applied";
 const SESSION_RESUMED_EVENT_TYPE: &str = "session.resumed";
+const PROVIDER_REPLACED_EVENT_TYPE: &str = "session.provider_session_replaced";
 const SESSION_ENDED_EVENT_TYPE: &str = "session.ended";
 const RECEIPT_RECORDED_EVENT_TYPE: &str = "tool.execution_receipt_recorded";
 const EXECUTION_OUTCOME_RECORDED_EVENT_TYPE: &str = "tool.execution_outcome_recorded";
@@ -361,9 +363,7 @@ impl SessionEvent {
             Self::SubcommandCheckpointed { .. } => EventType::new(SUBCOMMAND_CHECKPOINT_EVENT_TYPE),
             Self::Started { .. } => EventType::new(SESSION_STARTED_EVENT_TYPE),
             Self::Resumed { .. } => EventType::new(SESSION_RESUMED_EVENT_TYPE),
-            Self::ProviderSessionReplaced { .. } => {
-                EventType::new("session.provider_session_replaced")
-            }
+            Self::ProviderSessionReplaced { .. } => EventType::new(PROVIDER_REPLACED_EVENT_TYPE),
             Self::Ended => EventType::new(SESSION_ENDED_EVENT_TYPE),
             Self::ExecutionReceiptRecorded { .. } => EventType::new(RECEIPT_RECORDED_EVENT_TYPE),
             Self::ToolResultCacheHit { .. } => EventType::new(CACHE_HIT_EVENT_TYPE),
@@ -564,7 +564,7 @@ impl SessionEvent {
         })
     }
 
-    pub(crate) fn decode(event_type: &EventType, payload: Value) -> Result<Self, SessionError> {
+    pub(crate) fn decode(event_type: &EventType, payload: &Value) -> Result<Self, SessionError> {
         match event_type.as_str() {
             "session.task_context_captured" => {
                 let captured: ContextCapturedPayload = decode_strict_payload(event_type, payload)?;
@@ -739,7 +739,7 @@ impl SessionEvent {
                     primary_provider_session: payload.primary_provider_session,
                 })
             }
-            "session.provider_session_replaced" => {
+            PROVIDER_REPLACED_EVENT_TYPE => {
                 let payload: SessionLifecyclePayload = decode_strict_payload(event_type, payload)?;
                 require_current_payload_schema(event_type, payload.schema_version)?;
                 Ok(Self::ProviderSessionReplaced {
@@ -779,9 +779,9 @@ impl SessionEvent {
                     result: payload.result,
                 })
             }
-            RECEIPT_RECORDED_EVENT_TYPE => decode_execution_receipt(payload, event_type)
+            RECEIPT_RECORDED_EVENT_TYPE => decode_execution_receipt(payload.clone(), event_type)
                 .map(|receipt| Self::ExecutionReceiptRecorded { receipt }),
-            CACHE_HIT_EVENT_TYPE => decode_execution_receipt(payload, event_type)
+            CACHE_HIT_EVENT_TYPE => decode_execution_receipt(payload.clone(), event_type)
                 .map(|receipt| Self::ToolResultCacheHit { receipt }),
             STREAM_RECOVERED_EVENT_TYPE => {
                 let payload: StreamRecoveredPayload = decode_strict_payload(event_type, payload)?;
@@ -902,7 +902,7 @@ pub struct SessionState {
     lifecycle: SessionLifecycle,
     primary_provider_session: Option<ProviderSessionRef>,
     used_primary_provider_session_ids: BTreeSet<ProviderSessionId>,
-    history: ConversationHistory,
+    history: Arc<ConversationHistory>,
     history_event_ids: Vec<EventId>,
     history_event_sequences: Vec<EventSequence>,
     history_event_times: Vec<OccurredAt>,
@@ -921,7 +921,9 @@ pub struct SessionState {
     recovery_count: u64,
     latest_compaction: Option<SessionCompaction>,
     compaction_samples: Vec<(EventId, EventSequence, CompactionModelSample)>,
-    request_audits: Vec<RequestAuditManifest>,
+    // Audit manifests dominate long Sessions. Snapshots and non-audit
+    // transitions share them until another audit is staged.
+    request_audits: Arc<Vec<RequestAuditManifest>>,
     request_audit_sequences: Vec<EventSequence>,
     latest_audit_history_len: usize,
     model_usage: BTreeMap<EventId, ModelUsage>,
@@ -952,7 +954,7 @@ impl Default for SessionState {
             lifecycle: SessionLifecycle::Unstarted,
             primary_provider_session: None,
             used_primary_provider_session_ids: BTreeSet::new(),
-            history: ConversationHistory::default(),
+            history: Arc::default(),
             history_event_ids: Vec::new(),
             history_event_sequences: Vec::new(),
             history_event_times: Vec::new(),
@@ -971,7 +973,7 @@ impl Default for SessionState {
             recovery_count: 0,
             latest_compaction: None,
             compaction_samples: Vec::new(),
-            request_audits: Vec::new(),
+            request_audits: Arc::default(),
             request_audit_sequences: Vec::new(),
             latest_audit_history_len: 0,
             model_usage: BTreeMap::new(),
@@ -1029,9 +1031,18 @@ impl SessionState {
         let Some(compaction) = self.latest_compaction.as_ref() else {
             return self.full_normalized_history();
         };
-        let mut items = compaction.retained_history().to_vec();
-        items.extend_from_slice(&self.history.items()[compaction.source_history_item_count()..]);
-        self.normalize_items(&items)
+        Ok(self.materialize_history(self.compacted_items(compaction)?))
+    }
+
+    fn compacted_items<'a>(
+        &'a self,
+        compaction: &'a SessionCompaction,
+    ) -> Result<Vec<RecoveryItem<'a>>, HistoryError> {
+        let suffix = &self.history.items()[compaction.source_history_item_count()..];
+        recover_items(
+            compaction.retained_history().iter().chain(suffix),
+            &self.recorded_results(),
+        )
     }
 
     pub(crate) fn full_normalized_history(&self) -> Result<Vec<ContentItem>, HistoryError> {
@@ -1067,8 +1078,18 @@ impl SessionState {
     }
 
     fn normalize_items(&self, items: &[ContentItem]) -> Result<Vec<ContentItem>, HistoryError> {
-        let results = self
-            .execution_receipts
+        Ok(self.materialize_history(recover_items(items.iter(), &self.recorded_results())?))
+    }
+
+    fn materialize_history(&self, items: Vec<RecoveryItem<'_>>) -> Vec<ContentItem> {
+        items
+            .into_iter()
+            .map(|item| item.materialize(&self.subcommand_checkpoints))
+            .collect()
+    }
+
+    fn recorded_results(&self) -> Vec<&ToolResult> {
+        self.execution_receipts
             .iter()
             .filter_map(|record| record.result.as_ref())
             .chain(
@@ -1076,8 +1097,7 @@ impl SessionState {
                     .iter()
                     .map(|record| &record.result),
             )
-            .collect::<Vec<_>>();
-        normalize_with_recorded_results(items, &self.subcommand_checkpoints, &results)
+            .collect()
     }
 
     pub(crate) fn recorded_tool_result(&self, call_id: &ToolCallId) -> Option<&ToolResult> {
@@ -1341,6 +1361,63 @@ impl SessionState {
     }
 }
 
+/// Only provider replacements preserve all receipt and history facts.
+/// Keep their exact preconditions and identities, never the peer's transcript
+/// or audits. Any other event needs the complete Session reducer.
+#[derive(Clone)]
+pub(crate) struct ProviderChangeCheckpoint {
+    events: State,
+    used: BTreeSet<ProviderSessionId>,
+    lifecycle: SessionLifecycle,
+    boundary: Result<(), SessionError>,
+}
+
+impl SessionState {
+    fn ensure_model_change_boundary(&self) -> Result<(), SessionError> {
+        self.ensure_no_unknown_improvement()?;
+        self.ensure_completed_history()?;
+        Ok(())
+    }
+
+    pub(crate) fn into_provider_change_checkpoint(self) -> ProviderChangeCheckpoint {
+        ProviderChangeCheckpoint {
+            boundary: self.ensure_model_change_boundary(),
+            lifecycle: self.lifecycle,
+            events: self.event_state,
+            used: self.used_primary_provider_session_ids,
+        }
+    }
+}
+
+impl ProviderChangeCheckpoint {
+    /// The scanner has checked stream identity, ordering and upcasting.
+    pub(crate) fn advance(
+        &self,
+        events: &[EventEnvelope<Value>],
+    ) -> Result<Option<Self>, SessionError> {
+        let mut next = self.clone();
+        for event in events {
+            let SessionEvent::ProviderSessionReplaced {
+                primary_provider_session,
+            } = SessionEvent::decode(&event.event_type, &event.payload)?
+            else {
+                return Ok(None);
+            };
+            let previous = next.events.last_sequence_for(&event.stream_id);
+            if EventReducer.apply(&mut next.events, event.as_ref())? == ApplyOutcome::Applied {
+                require_next_sequence(previous, &event.stream_id, event.sequence)?;
+                self.boundary.clone()?;
+                record_provider_replacement(
+                    self.lifecycle,
+                    &mut next.used,
+                    &primary_provider_session,
+                )?;
+            }
+        }
+        Ok(Some(next))
+    }
+}
+
 /// The sole pure reducer for known Session event types.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SessionReducer;
@@ -1352,7 +1429,7 @@ impl SessionReducer {
     {
         let mut state = SessionState::default();
         for event in events {
-            self.apply_in_place(&mut state, event)?;
+            self.apply_in_place(&mut state, &event)?;
         }
         Ok(state)
     }
@@ -1365,7 +1442,7 @@ impl SessionReducer {
         event: EventEnvelope<Value>,
     ) -> Result<ApplyOutcome, SessionError> {
         let mut next = state.clone();
-        let outcome = self.apply_in_place(&mut next, event)?;
+        let outcome = self.apply_in_place(&mut next, &event)?;
         *state = next;
         Ok(outcome)
     }
@@ -1376,11 +1453,11 @@ impl SessionReducer {
     pub(crate) fn apply_in_place(
         &self,
         state: &mut SessionState,
-        event: EventEnvelope<Value>,
+        event: &EventEnvelope<Value>,
     ) -> Result<ApplyOutcome, SessionError> {
-        let event = EventUpcaster::upcast(&CurrentEventUpcaster, event)?;
+        let event = EventUpcaster::upcast(&CurrentEventUpcaster, event.as_ref())?;
         validate_session_stream(state, &event.stream_id)?;
-        let session_event = SessionEvent::decode(&event.event_type, event.payload.clone())?;
+        let session_event = SessionEvent::decode(&event.event_type, event.payload)?;
         let stream_id = event.stream_id.clone();
         let sequence = event.sequence;
         let event_id = event.event_id.clone();
@@ -1852,15 +1929,12 @@ fn apply_session_event(
         SessionEvent::ProviderSessionReplaced {
             primary_provider_session,
         } => {
-            state.ensure_no_unknown_improvement()?;
-            state.ensure_completed_history()?;
-            require_primary_provider_session(&primary_provider_session)?;
-            require_transition(
+            state.ensure_model_change_boundary()?;
+            record_provider_replacement(
                 state.lifecycle,
-                "session.provider_session_replaced",
-                SessionLifecycle::Active,
+                &mut state.used_primary_provider_session_ids,
+                &primary_provider_session,
             )?;
-            record_fresh_primary_provider_session_id(state, &primary_provider_session)?;
             state.primary_provider_session = Some(primary_provider_session);
         }
         SessionEvent::Ended => {
@@ -2060,7 +2134,7 @@ fn apply_session_event(
                     return Err(SessionError::OutputCaptureMismatch);
                 }
             }
-            state.history.append_content_item(item)?;
+            Arc::make_mut(&mut state.history).append_content_item(item)?;
             state.history_event_ids.push(event_id.clone());
             state.history_event_times.push(occurred_at.clone());
             let index = state.history.items().len() - 1;
@@ -2070,8 +2144,8 @@ fn apply_session_event(
             state.history_event_sequences.push(EventSequence::new(
                 source_event_sequence.map_or(1, |sequence| sequence.get() + 1),
             ));
-            if state.latest_compaction.is_some() {
-                state.normalized_history_items()?;
+            if let Some(compaction) = &state.latest_compaction {
+                state.compacted_items(compaction)?;
             }
         }
         SessionEvent::CompactionCreated { compaction } => {
@@ -2221,7 +2295,7 @@ fn apply_session_event(
                     received: manifest.binding().session_stream_id().clone(),
                 });
             }
-            state.request_audits.push(manifest);
+            Arc::make_mut(&mut state.request_audits).push(manifest);
             state.request_audit_sequences.push(EventSequence::new(
                 source_event_sequence.map_or(1, |sequence| sequence.get() + 1),
             ));
@@ -2532,10 +2606,31 @@ fn record_fresh_primary_provider_session_id(
     state: &mut SessionState,
     provider_session: &ProviderSessionRef,
 ) -> Result<(), SessionError> {
-    if state
-        .used_primary_provider_session_ids
-        .insert(provider_session.id.clone())
-    {
+    record_provider_id(
+        &mut state.used_primary_provider_session_ids,
+        provider_session,
+    )
+}
+
+fn record_provider_replacement(
+    lifecycle: SessionLifecycle,
+    used: &mut BTreeSet<ProviderSessionId>,
+    provider: &ProviderSessionRef,
+) -> Result<(), SessionError> {
+    require_primary_provider_session(provider)?;
+    require_transition(
+        lifecycle,
+        PROVIDER_REPLACED_EVENT_TYPE,
+        SessionLifecycle::Active,
+    )?;
+    record_provider_id(used, provider)
+}
+
+fn record_provider_id(
+    used: &mut BTreeSet<ProviderSessionId>,
+    provider_session: &ProviderSessionRef,
+) -> Result<(), SessionError> {
+    if used.insert(provider_session.id.clone()) {
         Ok(())
     } else {
         Err(SessionError::ProviderSessionIdReused {
@@ -2559,22 +2654,20 @@ fn require_transition(
     }
 }
 
-fn decode_strict_payload<T>(event_type: &EventType, payload: Value) -> Result<T, SessionError>
+fn decode_strict_payload<T>(event_type: &EventType, payload: &Value) -> Result<T, SessionError>
 where
     T: DeserializeOwned + Serialize,
 {
-    let decoded = serde_json::from_value(payload.clone()).map_err(|error| {
-        SessionError::MalformedPayload {
-            event_type: event_type.clone(),
-            message: error.to_string(),
-        }
+    let decoded = T::deserialize(payload).map_err(|error| SessionError::MalformedPayload {
+        event_type: event_type.clone(),
+        message: error.to_string(),
     })?;
     let canonical =
         serde_json::to_value(&decoded).map_err(|error| SessionError::PayloadEncode {
             event_type: event_type.clone(),
             message: error.to_string(),
         })?;
-    if canonical != payload {
+    if &canonical != payload {
         return Err(SessionError::MalformedPayload {
             event_type: event_type.clone(),
             message: "payload contains unsupported or non-canonical fields".to_owned(),

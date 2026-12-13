@@ -1,7 +1,7 @@
 //! One process-local Session projection, always checked against durable bytes.
 
 use crate::adapters::project_event_store::{
-    JsonlEventStore, Project, ProjectEventStream, SessionStreamCursor,
+    JsonlEventStore, Project, ProjectEventStream, SessionSnapshot, SessionStreamCursor,
 };
 use crate::app::session::SessionProjection;
 use crate::domain::events::StreamId;
@@ -14,27 +14,48 @@ pub(super) struct CachedSessionProjection {
 }
 
 impl CachedSessionProjection {
-    pub(super) fn load(project: &Project, session_id: &StreamId) -> Result<Self, ChatError> {
-        let mut writer = project.serialized_writer()?;
-        let (store, events) = writer.open_session_projection(session_id.clone(), None)?;
-        let project_events =
-            crate::adapters::project_event_store::read_existing_research_events(project)?;
+    pub(super) fn load(
+        project: &Project,
+        session_id: &StreamId,
+        receipts: &mut crate::adapters::research_projection::SessionReceiptCatalogCache,
+    ) -> Result<Self, ChatError> {
+        // Replay the captured streams without holding up unrelated Chat
+        // writers. with_projection synchronizes the cursor again before
+        // taking the Session lease and publishing the Resume event.
+        let (source, project_events) = {
+            let _writer = project.serialized_writer()?;
+            let source = SessionSnapshot::read(project, session_id)?;
+            let project_events =
+                crate::adapters::project_event_store::read_existing_research_events(project)?;
+            (source, project_events)
+        };
+        let (cursor, events) = source.resume()?;
+        receipts
+            .prepare_resume_peers(project, session_id)
+            .map_err(ChatError::ResearchProjection)?;
         let mut projection = SessionProjection::replay_for_resume(
             project.project_id().clone(),
             &events,
             &project_events,
             || {
-                crate::adapters::research_projection::load_reference_catalog(project).map_err(
-                    |message| crate::domain::session::SessionError::TaskContext { message },
-                )
+                let _writer = project.serialized_writer().map_err(|error| {
+                    crate::domain::session::SessionError::TaskContext {
+                        message: error.to_string(),
+                    }
+                })?;
+                // Startup checks the revisions again under the writer lease.
+                // Keep the receipts already validated by this replay.
+                receipts
+                    .refresh_with_session(project, None)
+                    .map(|(catalog, _)| catalog)
+                    .map_err(
+                        |message| crate::domain::session::SessionError::TaskContext { message },
+                    )
             },
             &crate::adapters::artifact_store::LocalArtifactStore::for_project(project),
         )?;
         projection.retain_resume_events(events);
-        Ok(Self {
-            projection,
-            cursor: store.projection_cursor(),
-        })
+        Ok(Self { projection, cursor })
     }
 
     pub(super) fn state(&self) -> &crate::domain::session::SessionState {
@@ -121,6 +142,18 @@ impl DurableChatSession {
         )?;
         let mut projection = match previous.take() {
             Some(mut cached) => {
+                // The detached startup scan did not yet hold the Chat lease.
+                // If another writer advanced it, prove the original bytes
+                // before joining the suffix to the captured history.
+                if cached.projection.has_resume_events()
+                    && cached.cursor.file_revision() != store.projection_cursor().file_revision()
+                {
+                    crate::adapters::project_event_store::verify_session_checkpoint(
+                        &self.project,
+                        &self.session_id,
+                        &cached.cursor.checkpoint(),
+                    )?;
+                }
                 if cached.projection.suffix_requires_project_replay(&events)? {
                     let retain_resume_events = cached.projection.take_resume_events().is_some();
                     let all_events =

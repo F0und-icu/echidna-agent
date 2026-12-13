@@ -1157,7 +1157,7 @@ impl SessionState {
                 .filter(|event| event.event_type.as_str() == "session.compaction_created")
             {
                 if let super::SessionEvent::CompactionCreated { compaction } =
-                    super::SessionEvent::decode(&event.event_type, event.payload.clone())?
+                    super::SessionEvent::decode(&event.event_type, &event.payload)?
                     && compaction.summary().schema_version() == 7
                 {
                     let retained = compaction.task_history_retention()?;
@@ -1327,7 +1327,7 @@ impl SessionState {
                     let mut resumed = None;
                     for event in events.clone().skip(call_index + 1) {
                         if matches!(
-                            super::SessionEvent::decode(&event.event_type, event.payload.clone())?,
+                            super::SessionEvent::decode(&event.event_type, &event.payload)?,
                             super::SessionEvent::Resumed { .. }
                                 | super::SessionEvent::AgentDefinitionApplied { .. }
                         ) {

@@ -306,6 +306,76 @@ fn session_release_rejects_cancelled_turn() {
 }
 
 #[test]
+fn model_reload_budgets_the_selected_task_and_preserves_real_capacity_rejections() {
+    use super::task_context::{
+        ScriptedResponse::{ContinueSelection, NewSelection},
+        definition,
+    };
+    let root = TemporaryDirectory::new("jsonl-model-reload-selected");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(
+            200,
+            text_response(&"Long first result. ".repeat(8000), "first"),
+        ),
+        ContinueSelection { usage: None },
+        Response(200, text_response("Checked the first report.", "review")),
+        NewSelection,
+        Response(200, text_response("Short independent result.", "second")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let next = write_context_window_config(root.path(), &server.base_url, 32_768);
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!(
+            "Write a long first report.\nReview that report.\n/model reload {0}\nStart another task.\n/model reload {0}\n/exit\n",
+            next.display()
+        ),
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = records(&output.stdout);
+    let updates: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "model_reload")
+        .collect();
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0]["status"], "rejected", "{updates:?}");
+    assert!(
+        updates[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("input budget"),
+        "{updates:?}"
+    );
+    assert_eq!(updates[1]["status"], "applied", "{updates:?}");
+    for _ in 0..6 {
+        f2a_request_body(&server.requests, "selected task reload");
+    }
+    server.join();
+    let durable = session_events(root.path(), &session_id(root.path()));
+    assert_eq!(
+        durable
+            .iter()
+            .filter(|event| event["event_type"] == "session.provider_session_replaced")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn model_reload_preserves_session_and_uses_new_provider_epoch() {
     use super::task_context::ScriptedResponse::ContinueSelection;
     let root = TemporaryDirectory::new("jsonl-model-reload");

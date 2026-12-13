@@ -232,7 +232,7 @@ impl TaskContextRuntime<'_> {
             });
         }
         for event in store.read_prepared_suffix(&cached.cursor)? {
-            match SessionEvent::decode(&event.event_type, event.payload.clone())? {
+            match SessionEvent::decode(&event.event_type, &event.payload)? {
                 SessionEvent::RequestAuditRecorded { manifest }
                     if manifest.provider_session().is_some_and(|scope| {
                         scope

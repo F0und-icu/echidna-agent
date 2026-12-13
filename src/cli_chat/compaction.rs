@@ -379,7 +379,7 @@ impl DurableChatSession {
                             if hash != selection.source.project_stream_hash() { return Err(ChatError::CompactionSummarySource { message: "selected Research source changed".to_owned() }); }
                             state.task_research_units(&hash, &task_capture.compile, &read.events[..end], read.references(), &selection.selected_research)?
                         } else { Vec::new() };
-                        crate::app::agent_loop::verify_task_compaction_capture(state, selection, &events, &task_capture, &capture, &research_units)?;
+                        crate::app::agent_loop::verify_task_compaction_capture(state, selection, &events, &task_capture, &capture, &research_units, None)?;
                     }
                     None if capture.is_task_scoped() => return Err(ChatError::CompactionSummarySource { message: "task Compaction has no selected source".to_owned() }),
                     None => {}

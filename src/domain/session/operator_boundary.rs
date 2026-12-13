@@ -1172,7 +1172,10 @@ impl SessionState {
     }
 
     pub(crate) fn latest_uncompleted_batch_items(&self) -> Result<usize, SessionError> {
-        let full = self.full_normalized_history()?;
+        self.latest_uncompleted_batch_in(&self.full_normalized_history()?)
+    }
+
+    fn latest_uncompleted_batch_in(&self, full: &[ContentItem]) -> Result<usize, SessionError> {
         let cutoff = self
             .operator_boundaries
             .iter()
@@ -1190,9 +1193,12 @@ impl SessionState {
                 .iter()
                 .position(|id| id == cutoff)
                 .ok_or_else(|| invalid("completed History cutoff is absent"))?;
-            self.normalize_items(&self.history.items()[..=index])?
-                .len()
-                .min(full.len())
+            super::recover_items(
+                self.history.items()[..=index].iter(),
+                &self.recorded_results(),
+            )?
+            .len()
+            .min(full.len())
         } else {
             0
         };
@@ -1202,13 +1208,25 @@ impl SessionState {
     }
 
     pub(crate) fn compaction_source_history(&self) -> Result<Vec<ContentItem>, SessionError> {
-        let full = self.full_normalized_history()?;
-        let active = self.normalized_history_items()?;
+        let mut full = self.full_normalized_history()?;
+        let start = self.compaction_source_start(&full)?;
+        full.drain(..start);
+        Ok(full)
+    }
+
+    fn compaction_source_start(&self, full: &[ContentItem]) -> Result<usize, SessionError> {
+        let compacted;
+        let active = if self.latest_compaction.is_some() {
+            compacted = self.normalized_history_items()?;
+            compacted.as_slice()
+        } else {
+            full
+        };
         let start = full
             .len()
             .checked_sub(active.len())
             .ok_or_else(|| invalid("active History is not a normalized suffix"))?;
-        if full[start..] != active {
+        if &full[start..] != active {
             return Err(invalid("active History is not a normalized suffix"));
         }
         let recovered = match self.recovered_history_start {
@@ -1220,15 +1238,14 @@ impl SessionState {
         };
         let keep = active
             .len()
-            .max(self.latest_uncompleted_batch_items()?)
+            .max(self.latest_uncompleted_batch_in(full)?)
             .max(recovered);
-        Ok(full[full.len() - keep..].to_vec())
+        Ok(full.len() - keep)
     }
 
     pub(super) fn capture_recovered_history_start(&mut self) -> Result<(), SessionError> {
-        let full_len = self.full_normalized_history()?.len();
-        let restored_len = self.compaction_source_history()?.len();
-        self.recovered_history_start = Some(full_len - restored_len);
+        self.recovered_history_start =
+            Some(self.compaction_source_start(&self.full_normalized_history()?)?);
         Ok(())
     }
 

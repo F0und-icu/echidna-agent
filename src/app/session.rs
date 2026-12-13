@@ -26,7 +26,7 @@ where
 {
     let mut next_state = state.clone();
     let outcome = reducer
-        .apply_in_place(&mut next_state, event.clone())
+        .apply_in_place(&mut next_state, &event)
         .map_err(AppendAfterDurableError::Session)?;
     if outcome == ApplyOutcome::DuplicateIgnored {
         return Ok(outcome);
@@ -193,7 +193,6 @@ impl SessionProjection {
             project_events,
             load_research_references,
             blobs,
-            0,
             false,
         )
     }
@@ -213,22 +212,12 @@ impl SessionProjection {
     where
         Store::Error: std::fmt::Debug,
     {
-        let latest = events
-            .iter()
-            .rposition(|event| event.event_type.as_str() == "session.task_context_selected");
-        let start = latest.map_or(0, |end| {
-            events[..end]
-                .iter()
-                .rposition(|event| event.event_type.as_str() == "session.task_context_captured")
-                .unwrap_or(0)
-        });
         Self::replay_project(
             project_id,
             events,
             project_events,
             load_research_references,
             blobs,
-            start,
             true,
         )
     }
@@ -242,7 +231,6 @@ impl SessionProjection {
             SessionError,
         >,
         blobs: &Store,
-        verify_from: usize,
         recent_only: bool,
     ) -> Result<Self, SessionError>
     where
@@ -257,22 +245,69 @@ impl SessionProjection {
         let mut index = 0usize;
         let expected_project = project_id.clone();
         let mut prefix_hash = crate::domain::canonical_json::CanonicalArrayHasher::new();
-        let mut pending_capture = None::<EventId>;
-        let mut captured_source = None::<(EventId, SessionState, String)>;
+        // Resume verifies the latest selection and each Compaction source.
+        // An intervening, unselected capture must not displace the task
+        // snapshot used by the graph or force a copy of all prior audits.
+        let mut task_cuts = std::collections::BTreeSet::new();
+        let mut verify_from = 0;
+        if recent_only {
+            let mut need_selection = true;
+            for (index, event) in events.iter().enumerate().rev() {
+                match event.event_type.as_str() {
+                    "session.compaction_context_captured" => need_selection = true,
+                    "session.task_context_selected" if need_selection => {
+                        if let SessionEvent::TaskContextSelected { selection } =
+                            SessionEvent::decode(&event.event_type, &event.payload)?
+                        {
+                            if task_cuts.is_empty() {
+                                verify_from = index;
+                            }
+                            task_cuts.insert(selection.source.watermark());
+                            need_selection = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Checkpoints refer to different watermarks in the same ordered
+        // stream. Encode each event once, keeping the digest at each cut.
+        let mut hashes = Vec::with_capacity(events.len() + 1);
+        hashes.push(prefix_hash.finish());
+        for event in events {
+            prefix_hash
+                .push_event(event)
+                .map_err(|error| source_encoding_error(event, error))?;
+            hashes.push(prefix_hash.finish());
+        }
+        let mut checkpoints = ReplayCheckpoints {
+            hashes: &hashes,
+            task: None,
+            compaction: None,
+        };
         let mut project_hash = None::<(usize, String)>;
         let (state, mut compaction_source) = reducer
             .reduce_with_compaction_source_checked(
                 project_id.clone(),
                 events,
                 project_events,
+                &hashes,
                 |state, event| {
                     if index != 0 {
-                        prefix_hash.push(&events[index - 1]).map_err(|error| SessionError::TaskContext { message: format!("Session prefix hashing failed: {error}") })?;
+                        let previous = &events[index - 1];
+                        match previous.event_type.as_str() {
+                            "session.compaction_context_captured" => checkpoints.compaction = Some((previous.sequence, state.clone())),
+                            "session.task_context_captured" if !recent_only || task_cuts.contains(&previous.sequence) => {
+                                checkpoints.task = Some((previous, state.clone(), &hashes[index]));
+                            }
+                            _ => {}
+                        }
                         if !recent_only && let Some(pending) = &mut pending_task_plan
                             && pending.selection.has_complete_request_proof()
                         {
-                            match SessionEvent::decode(&events[index - 1].event_type, events[index - 1].payload.clone())? {
-                                SessionEvent::AgentDefinitionAppliedAtCheckpoint { .. } => {
+                            // The previous event has already passed the strict reducer.
+                            match previous.event_type.as_str() {
+                                "session.agent_definition_checkpoint_applied" => {
                                     pending.session = state.primary_provider_session()
                                         .ok_or_else(|| SessionError::TaskContext { message: "checkpoint primary session is absent".to_owned() })?.clone();
                                     pending.requires_full = true;
@@ -282,7 +317,7 @@ impl SessionProjection {
                                         pending.delivery = Some(delivery);
                                     }
                                 }
-                                SessionEvent::CompactionCreated { .. } => {
+                                "session.compaction_created" => {
                                     pending.requires_full = true;
                                     if let Some(delivery) = &mut pending.delivery { delivery.reset_compaction(); }
                                 }
@@ -290,17 +325,11 @@ impl SessionProjection {
                             }
                         }
                     }
-                    if let Some(id) = pending_capture.take() {
-                        captured_source = Some((id, state.clone(), prefix_hash.finish()));
-                    }
                     if !recent_only {
                         verify_completed_event(state, event, blobs)?;
                     }
-                    if index >= verify_from && event.event_type.as_str() == "session.task_context_captured" {
-                        pending_capture = Some(event.event_id.clone());
-                    }
                     if index >= verify_from && event.event_type.as_str() == "session.task_context_selected" && let SessionEvent::TaskContextSelected { selection } =
-                        SessionEvent::decode(&event.event_type, event.payload.clone())?
+                        SessionEvent::decode(&event.event_type, &event.payload)?
                     {
                         let research = state.agent_definition_binding().is_some_and(|binding| binding.definition().research().is_some());
                         if research && research_references.is_none() { research_references = Some(load_research_references()?); }
@@ -310,8 +339,8 @@ impl SessionProjection {
                             project_hash = Some((project_end, crate::domain::canonical_json::canonical_array_hash(&project_events[..project_end])
                                 .map_err(|error| SessionError::TaskContext { message: format!("Project prefix hashing failed: {error}") })?));
                         }
-                        let checkpoint = captured_source.as_ref().filter(|(id, _, _)| id == &selection.capture_event_id)
-                            .map(|(_, state, hash)| (state, hash.as_str(), project_hash.as_ref().expect("Project hash was computed").1.as_str()));
+                        let checkpoint = checkpoints.task_at(&selection)
+                            .map(|(state, hash)| (state, hash, project_hash.as_ref().expect("Project hash was computed").1.as_str()));
                         let (plan, requires_full, source, capture, research_units) = verify_task_context_selection(state, &selection, &events[..index], project_events, references, blobs, &expected_project, checkpoint)?;
                         let requires_full = requires_full || (selection.has_complete_request_proof() && pending_task_plan.as_ref().is_some_and(|pending| pending.selection.has_complete_request_proof() && pending.requires_full));
                         let delivery = if selection.request_proof_version >= 4 {
@@ -322,7 +351,7 @@ impl SessionProjection {
                         } else { None };
                         pending_task_plan = Some(TaskPlanReplay { session: selection.provider_session.clone(), plan, requires_full, first: true, selection, source, capture, research_units, delivery });
                     }
-                    if !recent_only && event.event_type.as_str() == "session.request_audit_recorded" && let SessionEvent::RequestAuditRecorded { manifest } = SessionEvent::decode(&event.event_type, event.payload.clone())?
+                    if !recent_only && event.event_type.as_str() == "session.request_audit_recorded" && let SessionEvent::RequestAuditRecorded { manifest } = SessionEvent::decode(&event.event_type, &event.payload)?
                         && let Some(pending) = &mut pending_task_plan
                         && manifest.provider_session() == Some(&pending.session)
                         && manifest.improvement_scope().is_none()
@@ -365,7 +394,7 @@ impl SessionProjection {
                     }
                     if event.event_type.as_str() == "session.model_delivery_committed"
                         && state.current_model_output().iter().any(|item| matches!(item, crate::domain::model::ContentItem::ImageArtifact { role: crate::domain::model::MessageRole::Assistant, .. }))
-                        && let SessionEvent::ModelDeliveryCommitted { delivery } = SessionEvent::decode(&event.event_type, event.payload.clone())?
+                        && let SessionEvent::ModelDeliveryCommitted { delivery } = SessionEvent::decode(&event.event_type, &event.payload)?
                     {
                         if research_references.is_none() { research_references = Some(load_research_references()?); }
                         let research = crate::domain::research::ResearchReducer
@@ -374,7 +403,7 @@ impl SessionProjection {
                         let session_id = state.stream_id().ok_or_else(|| SessionError::CompactionContextProvenance { message: "hosted image Session identity is missing".to_owned() })?;
                         verify_hosted_image_output(state.current_model_output(), delivery.audit_event_id(), session_id, &research, blobs)?;
                     }
-                    if !recent_only && event.event_type.as_str() == "session.model_delivery_committed" && let SessionEvent::ModelDeliveryCommitted { delivery } = SessionEvent::decode(&event.event_type, event.payload.clone())?
+                    if !recent_only && event.event_type.as_str() == "session.model_delivery_committed" && let SessionEvent::ModelDeliveryCommitted { delivery } = SessionEvent::decode(&event.event_type, &event.payload)?
                         && pending_task_plan.as_ref().is_some_and(|pending| {
                             state.request_audits().iter().any(|audit| audit.audit_event_id() == delivery.audit_event_id() && audit.provider_session() == Some(&pending.session))
                         })
@@ -395,7 +424,7 @@ impl SessionProjection {
                         }
                     }
                     if event.event_type.as_str() == "session.compaction_created" && let SessionEvent::CompactionCreated { compaction } =
-                        SessionEvent::decode(&event.event_type, event.payload.clone())?
+                        SessionEvent::decode(&event.event_type, &event.payload)?
                         && compaction.summary().graph_reference().is_some()
                     {
                         let research = compaction.summary().schema_version() == 7
@@ -408,11 +437,13 @@ impl SessionProjection {
                         let graph = reconstruct_summary_graph(
                             compaction.summary(),
                             &events[..index],
+                            &checkpoints,
                             project_events,
                             references,
                             blobs,
                             prior_graph,
                         )?;
+                        checkpoints.compaction = None;
                         compaction.summary().validate_graph_reference(&graph)?;
                         graphs.insert(graph.root_event_id.clone(), graph);
                     }
@@ -420,17 +451,14 @@ impl SessionProjection {
                     Ok(())
                 },
             )?;
-        let current_source = if let Some(last) = events.last() {
-            prefix_hash
-                .push(last)
-                .map_err(|error| source_encoding_error(last, error))?;
+        let current_source = if !events.is_empty() {
             Some(
                 crate::domain::session::SessionSourceIdentity::from_reduced_events(
                     project_id,
                     events,
                     project_events,
                     &state,
-                    Some(&prefix_hash.finish()),
+                    Some(&hashes),
                 )?,
             )
         } else {
@@ -502,7 +530,7 @@ impl SessionProjection {
             .latest_task_context_selection()
             .is_some_and(|(_, selection)| selection.request_proof_version >= 4);
         for event in events {
-            match SessionEvent::decode(&event.event_type, event.payload.clone())? {
+            match SessionEvent::decode(&event.event_type, &event.payload)? {
                 SessionEvent::TaskContextSelected { .. } => return Ok(true),
                 SessionEvent::CompactionCreated { compaction }
                     if compaction.summary().graph_reference().is_some() =>
@@ -544,7 +572,7 @@ impl SessionProjection {
             let resume_event = resume_suffix.as_ref().map(|_| event.clone());
             let mut next_hash = source_hash.clone();
             next_hash
-                .push(&event)
+                .push_event(&event)
                 .map_err(|error| source_encoding_error(&event, error))?;
             if self.apply_verified_event(&mut state, event, blobs)?
                 != ApplyOutcome::DuplicateIgnored
@@ -576,23 +604,21 @@ impl SessionProjection {
         Store::Error: std::fmt::Debug,
     {
         verify_completed_event(state, &event, blobs)?;
-        if matches!(
-            crate::domain::session::SessionEvent::decode(&event.event_type, event.payload.clone())?,
-            crate::domain::session::SessionEvent::TaskContextSelected { .. }
-        ) {
+        if event.event_type.as_str() == "session.task_context_selected" {
             return Err(SessionError::TaskContext {
                 message: "task selection requires project-aware replay".to_owned(),
             });
         }
-        if let crate::domain::session::SessionEvent::CompactionCreated { compaction } =
-            crate::domain::session::SessionEvent::decode(&event.event_type, event.payload.clone())?
+        if event.event_type.as_str() == "session.compaction_created"
+            && let crate::domain::session::SessionEvent::CompactionCreated { compaction } =
+                crate::domain::session::SessionEvent::decode(&event.event_type, &event.payload)?
             && compaction.summary().graph_reference().is_some()
         {
             return Err(SessionError::CompactionContextProvenance {
                 message: "v6 Compaction requires project-aware replay".to_owned(),
             });
         }
-        self.reducer.apply_in_place(state, event)
+        self.reducer.apply_in_place(state, &event)
     }
 
     /// Resolve and durably apply the original domain-then-phase boundary from
@@ -689,7 +715,7 @@ impl SessionProjection {
         let mut source_hash = crate::domain::canonical_json::CanonicalArrayHasher::new();
         for event in &events {
             source_hash
-                .push(event)
+                .push_event(event)
                 .map_err(|error| source_encoding_error(event, error))?;
         }
         let state = reducer.reduce(events.iter().cloned())?;
@@ -740,6 +766,10 @@ impl SessionProjection {
 
     pub(crate) fn retain_resume_events(&mut self, events: Vec<EventEnvelope<serde_json::Value>>) {
         self.resume_events = Some(events);
+    }
+
+    pub(crate) fn has_resume_events(&self) -> bool {
+        self.resume_events.is_some()
     }
 
     pub(crate) fn take_resume_events(&mut self) -> Option<Vec<EventEnvelope<serde_json::Value>>> {
@@ -800,7 +830,7 @@ impl SessionProjection {
         S: EventSink<serde_json::Value>,
     {
         let mut source_hash = self.source_hash.clone();
-        source_hash.push(&event).map_err(|error| {
+        source_hash.push_event(&event).map_err(|error| {
             AppendAfterDurableError::Session(source_encoding_error(&event, error))
         })?;
         let retained = task_source_event(&event).then(|| std::sync::Arc::new(event.clone()));
@@ -883,7 +913,7 @@ where
         )
         .ok_or_else(|| invalid("task context capture is absent".to_owned()))?;
     if &capture_event.event_id != captured.capture_event_id
-        || !matches!(SessionEvent::decode(&capture_event.event_type, capture_event.payload.clone())?,
+        || !matches!(SessionEvent::decode(&capture_event.event_type, &capture_event.payload)?,
             SessionEvent::TaskContextCaptured { blob_id } if &blob_id == captured.capture_blob)
     {
         return Err(invalid(
@@ -1314,7 +1344,7 @@ where
     }
     if let SessionEvent::OperatorTurnBoundaryRecorded {
         boundary: boundary @ OperatorTurnBoundary::Completed { .. },
-    } = SessionEvent::decode(&event.event_type, event.payload.clone())?
+    } = SessionEvent::decode(&event.event_type, &event.payload)?
     {
         let audit = state.request_audits().last().ok_or_else(|| {
             SessionError::CompactionContextProvenance {
@@ -1355,9 +1385,31 @@ where
     Ok(())
 }
 
+struct ReplayCheckpoints<'a> {
+    hashes: &'a [String],
+    task: Option<(&'a EventEnvelope<serde_json::Value>, SessionState, &'a str)>,
+    compaction: Option<(crate::domain::events::EventSequence, SessionState)>,
+}
+
+impl ReplayCheckpoints<'_> {
+    fn task_at(
+        &self,
+        selection: &crate::domain::session::TaskContextSelected,
+    ) -> Option<(&SessionState, &str)> {
+        self.task
+            .as_ref()
+            .filter(|(event, _, _)| {
+                event.event_id == selection.capture_event_id
+                    && event.sequence == selection.source.watermark()
+            })
+            .map(|(_, state, hash)| (state, *hash))
+    }
+}
+
 fn reconstruct_summary_graph<Store: crate::ports::artifact::ArtifactStore>(
     summary: &crate::domain::session::SessionSummary,
     events: &[EventEnvelope<serde_json::Value>],
+    checkpoints: &ReplayCheckpoints<'_>,
     project_events: &[EventEnvelope<serde_json::Value>],
     research_references: &crate::domain::research::ResearchReferenceCatalog,
     blobs: &Store,
@@ -1386,7 +1438,7 @@ where
     let mut end = root_index + 1;
     if let Some(event) = events.get(end)
         && matches!(
-            SessionEvent::decode(&event.event_type, event.payload.clone())?,
+            SessionEvent::decode(&event.event_type, &event.payload)?,
             SessionEvent::ModelUsageRecorded { .. }
         )
     {
@@ -1395,7 +1447,7 @@ where
     let operation = &events[..end];
     let boundary = operation.partition_point(|event| event.sequence <= source.watermark());
     let capture_blob = match operation.get(boundary.saturating_sub(1)) {
-        Some(event) => match SessionEvent::decode(&event.event_type, event.payload.clone())? {
+        Some(event) => match SessionEvent::decode(&event.event_type, &event.payload)? {
             SessionEvent::CompactionContextCaptured { blob_id } => blob_id,
             _ => {
                 return Err(invalid(
@@ -1411,7 +1463,19 @@ where
     let capture: crate::domain::session::CompactionContextCapture =
         serde_json::from_slice(&capture_bytes)
             .map_err(|error| invalid(format!("Compaction context Blob invalid: {error}")))?;
-    let source_state = SessionReducer.reduce(operation[..boundary].iter().cloned())?;
+    // A later Summary may still reference an earlier completed capture.
+    // Only use the in-pass snapshot when it is that exact prefix.
+    let rebuilt;
+    let source_state = if let Some((_, snapshot)) = checkpoints
+        .compaction
+        .as_ref()
+        .filter(|(seq, _)| *seq == source.watermark())
+    {
+        snapshot
+    } else {
+        rebuilt = SessionReducer.reduce(operation[..boundary].iter().cloned())?;
+        &rebuilt
+    };
     match plan.task_selection_event() {
         Some(expected) => {
             let (id, selection) = source_state
@@ -1443,12 +1507,13 @@ where
                 &selection.selected_research,
             )?;
             crate::app::agent_loop::verify_task_compaction_capture(
-                &source_state,
+                source_state,
                 selection,
                 &operation[..boundary],
                 &task_capture,
                 &capture,
                 &units,
+                checkpoints.task_at(selection),
             )
             .map_err(|error| invalid(format!("task Compaction capture mismatch: {error}")))?;
         }
@@ -1468,17 +1533,12 @@ where
     let project_end = project_events
         .partition_point(|event| event.sequence.get() <= source.project_stream_watermark());
     let project_prefix = &project_events[..project_end];
-    let (entries, contents) = match plan.task_selection_event() {
-        Some(event) => CompactionSourcePlan::source_entries_for_selection(
-            source,
-            &operation[..boundary],
-            project_prefix,
-            Some(event),
-        )?,
-        None => {
-            CompactionSourcePlan::source_entries(source, &operation[..boundary], project_prefix)?
-        }
-    };
+    let (entries, contents) = CompactionSourcePlan::source_entries_from_validated_state(
+        source_state,
+        &operation[..boundary],
+        project_prefix,
+        plan.task_selection_event(),
+    )?;
     if entries != plan.entries() {
         return Err(invalid("Compaction source manifest changed".to_owned()));
     }
@@ -1487,7 +1547,7 @@ where
     let mut expected = std::collections::BTreeMap::new();
     let mut children = std::collections::BTreeMap::new();
     for event in &operation[boundary..] {
-        match SessionEvent::decode(&event.event_type, event.payload.clone())? {
+        match SessionEvent::decode(&event.event_type, &event.payload)? {
             SessionEvent::RequestAuditRecorded { manifest } => {
                 audits.insert(event.event_id.clone(), manifest);
             }
@@ -1558,6 +1618,7 @@ where
         &contents,
         operation,
         project_prefix,
+        Some((source_state, &checkpoints.hashes[..=end])),
         &proofs,
         &expected,
         &capture.capabilities,

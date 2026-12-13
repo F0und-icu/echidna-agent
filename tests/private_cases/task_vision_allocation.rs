@@ -102,7 +102,7 @@ fn vision_followup_batch_allocation_does_not_grow_with_accepted_history() {
             )
             .unwrap();
         let id = event.event_id.clone();
-        SessionReducer.apply_in_place(state, event).unwrap();
+        SessionReducer.apply_in_place(state, &event).unwrap();
         id
     };
     let legacy = append(

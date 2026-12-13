@@ -209,7 +209,7 @@ impl CompactionModelSample {
             .rev()
             .nth(1)
             .is_some_and(|event| &event.event_id == sample_id)
-            && matches!(SessionEvent::decode(&last.event_type, last.payload.clone())?,
+            && matches!(SessionEvent::decode(&last.event_type, &last.payload)?,
                 SessionEvent::ModelUsageRecorded { request_audit_event_id, provider_session, .. }
                 if &request_audit_event_id == self.audit_event_id() && &provider_session == self.provider_session()))
     }
@@ -234,7 +234,7 @@ impl SessionSourceIdentity {
             .ok_or_else(|| super::task::invalid_task("missing graph attempt"))?;
         let scope = plan.node_provider_session(node_id)?;
         for (event, expected) in events[start..].iter().zip(attempts) {
-            match SessionEvent::decode(&event.event_type, event.payload.clone())? {
+            match SessionEvent::decode(&event.event_type, &event.payload)? {
                 SessionEvent::RequestAuditRecorded { manifest }
                     if &event.event_id == expected
                         && manifest.provider_session() == Some(&scope) => {}
@@ -250,7 +250,7 @@ impl SessionSourceIdentity {
         let mut prior_nodes = Vec::new();
         for event in &prefix[boundary..] {
             if let SessionEvent::CompactionSampleRecorded { sample } =
-                SessionEvent::decode(&event.event_type, event.payload.clone())?
+                SessionEvent::decode(&event.event_type, &event.payload)?
             {
                 let (_, _, node, _) = sample
                     .graph_node()
@@ -277,7 +277,7 @@ impl SessionSourceIdentity {
             .find(|event| event.event_type.as_str() == "session.compaction_sample_recorded");
         if let Some(previous) = previous {
             let SessionEvent::CompactionSampleRecorded { sample } =
-                SessionEvent::decode(&previous.event_type, previous.payload.clone())?
+                SessionEvent::decode(&previous.event_type, &previous.payload)?
             else {
                 unreachable!()
             };
@@ -338,7 +338,7 @@ impl SessionSourceIdentity {
         let mut root_seen = false;
         let mut last_seen = false;
         for event in &events[boundary..] {
-            match SessionEvent::decode(&event.event_type, event.payload.clone())? {
+            match SessionEvent::decode(&event.event_type, &event.payload)? {
                 SessionEvent::RequestAuditRecorded { manifest } if !root_seen => {
                     let scope = manifest
                         .provider_session()
@@ -486,7 +486,7 @@ impl SessionSourceIdentity {
         let mut sample_seen = false;
         let mut usage_seen = false;
         for event in &events[boundary..] {
-            match SessionEvent::decode(&event.event_type, event.payload.clone())? {
+            match SessionEvent::decode(&event.event_type, &event.payload)? {
                 SessionEvent::RequestAuditRecorded { manifest }
                     if !sample_seen
                         && attempts.get(seen.len()) == Some(&event.event_id)

@@ -568,11 +568,10 @@ fn locked_current_reuse_and_warm_peer_cache_preserve_strict_byte_validation() {
         let original = fs::read(&peer_path).unwrap();
         let metadata = fs::metadata(&peer_path).unwrap();
         let mut cache = SessionReceiptCatalogCache::default();
+        cache.prepare_resume_peers(&project, &current_id).unwrap();
         let mut writer = project.open_writer().unwrap();
         let expected = load_reference_catalog(&project).unwrap();
-        let (cold, original_digest) = cache
-            .refresh_with_session(&project, Some((&current_id, &current)))
-            .unwrap();
+        let (cold, original_digest) = cache.refresh_with_session(&project, None).unwrap();
         assert_eq!(
             cold.execution_receipts().collect::<Vec<_>>(),
             expected.execution_receipts().collect::<Vec<_>>()
@@ -651,6 +650,67 @@ fn locked_current_reuse_and_warm_peer_cache_preserve_strict_byte_validation() {
             .unwrap();
         assert_eq!(restored.execution_receipts().count(), 2);
         assert_eq!(restored_digest, original_digest);
+    }
+}
+
+#[test]
+fn resume_receipts_follow_peer_model_changes_and_recheck_rewritten_prefixes() {
+    let root = TemporaryDirectory::new("session-read-model-updates");
+    let project = Project::initialize(root.path()).unwrap();
+    let peer = StreamId::new("peer");
+    let mut events = Vec::new();
+    push(
+        &mut events,
+        "peer",
+        SessionEvent::Started {
+            primary_provider_session: provider("original"),
+        },
+    );
+    push(&mut events, "peer", receipt("source"));
+    persist(&project, "peer", &events);
+    let path = project.session_stream_path_existing(&peer).unwrap();
+    let mut cache = SessionReceiptCatalogCache::default();
+    cache
+        .prepare_resume_peers(&project, &StreamId::new("current"))
+        .unwrap();
+    let mut writer = project.open_writer().unwrap();
+    let (_, original) = cache.refresh_with_session(&project, None).unwrap();
+
+    for (model, duplicate) in [
+        ("first", false),
+        ("second", false),
+        ("after-edit", false),
+        ("third", false),
+        ("third", true),
+    ] {
+        if model == "after-edit" {
+            let source = fs::read_to_string(&path).unwrap();
+            fs::write(&path, source.replace("plan-source", "plan-edited")).unwrap();
+        }
+        let change = SessionEvent::ProviderSessionReplaced {
+            primary_provider_session: provider(model),
+        };
+        push(&mut events, "peer", change);
+        writer
+            .open_session(peer.clone(), None)
+            .unwrap()
+            .append_event(events.last().unwrap())
+            .unwrap();
+
+        let strict = load_reference_catalog(&project);
+        let refreshed = cache.refresh_with_session(&project, None);
+        if duplicate {
+            let error = strict.err().unwrap();
+            assert!(error.contains("provider-third"), "{error}");
+            assert_eq!(refreshed.err().unwrap(), error);
+            continue;
+        }
+        let (catalog, digest) = refreshed.unwrap();
+        assert_eq!(
+            catalog.execution_receipts().collect::<Vec<_>>(),
+            strict.unwrap().execution_receipts().collect::<Vec<_>>()
+        );
+        assert_eq!(digest == original, matches!(model, "first" | "second"));
     }
 }
 
@@ -784,6 +844,15 @@ async fn strict_replay_captures_only_latest_v5_prefix_and_reuses_exact_validatio
     let latest = append_compaction(&project, &mut events).await;
     assert_eq!(earlier.schema_version(), 5);
     assert_eq!(latest.schema_version(), 5);
+    // A historical source can end at any event, including a nested audit.
+    let mut prefixes = crate::domain::canonical_json::CanonicalArrayHasher::new();
+    for (index, event) in events.iter().enumerate() {
+        prefixes.push_event(event).unwrap();
+        assert_eq!(
+            prefixes.finish(),
+            crate::domain::canonical_json::canonical_array_hash(&events[..=index]).unwrap()
+        );
+    }
     let mut projection = SessionProjection::replay_project_verified(
         project.project_id().clone(),
         &events,

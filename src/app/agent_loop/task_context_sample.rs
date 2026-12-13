@@ -438,11 +438,11 @@ pub(crate) fn compile_captured_task_context<'a>(
         .ok_or(AgentLoopError::ContextStateMismatch)?;
     let mut correction_feedback = Vec::new();
     let mut diagnostics = Vec::new();
-    for event in source_events.skip(input_index + 1) {
-        match crate::domain::session::SessionEvent::decode(
-            &event.event_type,
-            event.payload.clone(),
-        )? {
+    for event in source_events
+        .skip(input_index + 1)
+        .filter(|event| feedback_event(&event.event_type))
+    {
+        match crate::domain::session::SessionEvent::decode(&event.event_type, &event.payload)? {
             crate::domain::session::SessionEvent::CompactionCreated { compaction }
                 if selection.request_proof_version >= 4
                     && compaction.summary().schema_version() == 7 =>
@@ -639,8 +639,11 @@ pub(crate) fn compile_following_task_context(
         .ok_or(AgentLoopError::ContextStateMismatch)?;
     let mut selected_summary = selection.selected_summary.clone();
     let mut feedback = crate::domain::session::restore_fragments(&compile.correction_feedback)?;
-    for event in &events[start + 1..] {
-        match SessionEvent::decode(&event.event_type, event.payload.clone())? {
+    for event in events[start + 1..]
+        .iter()
+        .filter(|event| feedback_event(&event.event_type))
+    {
+        match SessionEvent::decode(&event.event_type, &event.payload)? {
             SessionEvent::CompactionCreated { compaction }
                 if compaction.summary().schema_version() == 7 =>
             {
@@ -756,6 +759,15 @@ pub(crate) fn compile_following_task_context(
     })
 }
 
+// The Session reducer validated every envelope. Only these two event types
+// can reset or extend correction feedback after the selection boundary.
+fn feedback_event(kind: &crate::domain::events::EventType) -> bool {
+    matches!(
+        kind.as_str(),
+        "session.compaction_created" | "model.sample_rejected"
+    )
+}
+
 /// Task Compaction may consume only the fragments independently selected at
 /// the durable task boundary. The Project snapshot itself has its own source.
 pub(crate) fn verify_task_compaction_capture(
@@ -765,6 +777,7 @@ pub(crate) fn verify_task_compaction_capture(
     task_capture: &crate::domain::session::TaskContextCapture,
     compaction: &crate::domain::session::CompactionContextCapture,
     research_units: &[crate::domain::task_context_research::ResearchTaskUnit],
+    checkpoint: Option<(&SessionState, &str)>,
 ) -> Result<(), AgentLoopError> {
     if !compaction.is_task_scoped() {
         return Err(AgentLoopError::ContextStateMismatch);
@@ -781,14 +794,24 @@ pub(crate) fn verify_task_compaction_capture(
     if source_events
         .last()
         .is_none_or(|event| event.sequence != selection.source.watermark())
-        || crate::domain::canonical_json::canonical_array_hash(source_events)
-            .map_err(|_| AgentLoopError::ContextStateMismatch)?
-            != selection.source.stream_hash()
     {
         return Err(AgentLoopError::ContextStateMismatch);
     }
-    let source_state =
-        crate::domain::session::SessionReducer.reduce(source_events.iter().cloned())?;
+    let rebuilt;
+    let (source_state, hash) = match checkpoint {
+        Some(checkpoint) => checkpoint,
+        None => {
+            rebuilt = (
+                crate::domain::session::SessionReducer.reduce(source_events.iter().cloned())?,
+                crate::domain::canonical_json::canonical_array_hash(source_events)
+                    .map_err(|_| AgentLoopError::ContextStateMismatch)?,
+            );
+            (&rebuilt.0, rebuilt.1.as_str())
+        }
+    };
+    if hash != selection.source.stream_hash() {
+        return Err(AgentLoopError::ContextStateMismatch);
+    }
     let resumed = events[start + 1..]
         .iter()
         .any(|event| event.event_type.as_str() == "session.resumed");
@@ -810,11 +833,9 @@ pub(crate) fn verify_task_compaction_capture(
     )?;
     if !resumed {
         for event in &events[start + 1..] {
-            if let crate::domain::session::SessionEvent::CompactionCreated { compaction } =
-                crate::domain::session::SessionEvent::decode(
-                    &event.event_type,
-                    event.payload.clone(),
-                )?
+            if event.event_type.as_str() == "session.compaction_created"
+                && let crate::domain::session::SessionEvent::CompactionCreated { compaction } =
+                    crate::domain::session::SessionEvent::decode(&event.event_type, &event.payload)?
                 && compaction.summary().schema_version() == 7
             {
                 selected = selected.retained_for_compaction(&compaction)?;

@@ -67,9 +67,21 @@ impl ConversationHistory {
     }
 
     pub fn append_tool_call(&mut self, call: ToolCall) -> Result<(), HistoryError> {
+        self.pair_call(&call)?;
+        self.items.push(ContentItem::ToolCall { call });
+        Ok(())
+    }
+
+    pub fn append_tool_result(&mut self, result: ToolResult) -> Result<(), HistoryError> {
+        self.pair_result(&result)?;
+        self.items.push(ContentItem::ToolResult { result });
+        Ok(())
+    }
+
+    fn pair_call(&mut self, call: &ToolCall) -> Result<(), HistoryError> {
         if self.tool_pairs.contains_key(&call.call_id) {
             return Err(HistoryError::DuplicateToolCall {
-                call_id: call.call_id,
+                call_id: call.call_id.clone(),
             });
         }
         self.tool_pairs.insert(
@@ -79,11 +91,10 @@ impl ConversationHistory {
                 completed: false,
             },
         );
-        self.items.push(ContentItem::ToolCall { call });
         Ok(())
     }
 
-    pub fn append_tool_result(&mut self, result: ToolResult) -> Result<(), HistoryError> {
+    fn pair_result(&mut self, result: &ToolResult) -> Result<(), HistoryError> {
         let state = self.tool_pairs.get_mut(&result.call_id).ok_or_else(|| {
             HistoryError::MissingToolCall {
                 call_id: result.call_id.clone(),
@@ -91,18 +102,17 @@ impl ConversationHistory {
         })?;
         if state.tool_name != result.tool_name {
             return Err(HistoryError::ToolNameMismatch {
-                call_id: result.call_id,
+                call_id: result.call_id.clone(),
                 expected: state.tool_name.clone(),
-                received: result.tool_name,
+                received: result.tool_name.clone(),
             });
         }
         if state.completed {
             return Err(HistoryError::DuplicateToolResult {
-                call_id: result.call_id,
+                call_id: result.call_id.clone(),
             });
         }
         state.completed = true;
-        self.items.push(ContentItem::ToolResult { result });
         Ok(())
     }
 
@@ -166,94 +176,105 @@ pub(crate) fn normalize_with_subcommands(
     items: &[ContentItem],
     children: &[super::tools::SubcommandCheckpoint],
 ) -> Result<Vec<ContentItem>, HistoryError> {
-    normalize_with_recorded_results(items, children, &[])
+    Ok(recover_items(items.iter(), &[])?
+        .into_iter()
+        .map(|row| row.materialize(children))
+        .collect())
 }
 
-/// Real results may be durable beside their Receipts before the ordered
-/// History checkpoint. Only those recorded values replace uncertainty here.
-pub(crate) fn normalize_with_recorded_results(
-    items: &[ContentItem],
-    children: &[super::tools::SubcommandCheckpoint],
-    recorded_results: &[&ToolResult],
-) -> Result<Vec<ContentItem>, HistoryError> {
+/// Pair large historical Tool payloads by reference. A reducer validating
+/// an append needs the pairing result but never a second copy of the output.
+pub(crate) enum RecoveryItem<'a> {
+    Existing(&'a ContentItem),
+    Recorded(&'a ToolResult),
+    Interrupted(&'a ToolCall),
+}
+
+pub(crate) fn recover_items<'a>(
+    items: impl Iterator<Item = &'a ContentItem>,
+    recorded_results: &[&'a ToolResult],
+) -> Result<Vec<RecoveryItem<'a>>, HistoryError> {
     let mut history = ConversationHistory::default();
+    let mut rows = Vec::with_capacity(items.size_hint().0);
+    let mut group = Vec::<&ToolCall>::new();
+    let finish = |history: &ConversationHistory,
+                  group: &mut Vec<&'a ToolCall>,
+                  rows: &mut Vec<RecoveryItem<'a>>| {
+        for call in group.drain(..) {
+            if !history.tool_pairs[&call.call_id].completed {
+                rows.push(RecoveryItem::Interrupted(call));
+            }
+        }
+    };
     for item in items {
         match item {
-            ContentItem::ToolCall { call } => history.append_tool_call(call.clone())?,
-            ContentItem::ToolResult { result } => {
-                match history.append_tool_result(result.clone()) {
-                    Ok(()) => {}
-                    Err(HistoryError::MissingToolCall { .. }) => {
-                        // A Result that was never preceded by its Call cannot be
-                        // made meaningful by a later Call, so it is omitted.
-                    }
-                    Err(error) => return Err(error),
-                }
+            ContentItem::ToolCall { call } => {
+                history.pair_call(call)?;
+                group.push(call);
             }
-            ContentItem::Text { .. }
-            | ContentItem::ImageArtifact { .. }
-            | ContentItem::AudioArtifact { .. }
-            | ContentItem::Unsupported { .. } => history.append_content_item(item.clone())?,
+            ContentItem::ToolResult { result } => match history.pair_result(result) {
+                Ok(()) => {}
+                Err(HistoryError::MissingToolCall { .. }) => continue,
+                Err(error) => return Err(error),
+            },
             ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. } => {
                 return Err(HistoryError::ProviderContinuationItem);
             }
-        }
-    }
-
-    // Validate the whole input first so a late real Result cannot be replaced
-    // by a synthetic marker. Replay each User-delimited group through the same
-    // pairing owner; scanning only that group avoids rescanning every prefix.
-    let mut normalized = Vec::with_capacity(history.items.len());
-    let mut group = ConversationHistory::default();
-    for item in &history.items {
-        if matches!(
-            item,
             ContentItem::Text {
                 role: MessageRole::User,
                 ..
-            } | ContentItem::ImageArtifact {
-                role: MessageRole::User,
-                ..
-            } | ContentItem::AudioArtifact {
+            }
+            | ContentItem::ImageArtifact {
                 role: MessageRole::User,
                 ..
             }
-        ) {
-            normalized.extend(finish_recovery_group(
-                std::mem::take(&mut group),
-                &history,
-                children,
-                recorded_results,
-            )?);
+            | ContentItem::AudioArtifact {
+                role: MessageRole::User,
+                ..
+            } => finish(&history, &mut group, &mut rows),
+            _ => {}
         }
-        group.append_content_item(item.clone())?;
+        rows.push(RecoveryItem::Existing(item));
     }
-    normalized.extend(finish_recovery_group(
-        group,
-        &history,
-        children,
-        recorded_results,
-    )?);
-    Ok(normalized)
-}
-
-fn finish_recovery_group(
-    mut group: ConversationHistory,
-    complete_input: &ConversationHistory,
-    children: &[super::tools::SubcommandCheckpoint],
-    recorded_results: &[&ToolResult],
-) -> Result<Vec<ContentItem>, HistoryError> {
-    for (call_id, tool_name) in group.unpaired_tool_calls_in_call_order() {
-        if complete_input.tool_pairs[&call_id].completed {
-            return Err(HistoryError::ToolResultAfterUserMessage { call_id });
+    finish(&history, &mut group, &mut rows);
+    // Only the complete input can prove an apparently interrupted call
+    // didn't receive a real result after the next User boundary.
+    for row in &mut rows {
+        let RecoveryItem::Interrupted(call) = row else {
+            continue;
+        };
+        let call_id = &call.call_id;
+        if history.tool_pairs[call_id].completed {
+            return Err(HistoryError::ToolResultAfterUserMessage {
+                call_id: call_id.clone(),
+            });
         }
         if let Some(result) = recorded_results
             .iter()
-            .find(|result| result.call_id == call_id)
+            .find(|result| &result.call_id == call_id)
         {
-            group.append_tool_result((*result).clone())?;
-            continue;
+            history.pair_result(result)?;
+            *row = RecoveryItem::Recorded(result);
         }
+    }
+    Ok(rows)
+}
+
+impl RecoveryItem<'_> {
+    pub(crate) fn materialize(
+        self,
+        children: &[super::tools::SubcommandCheckpoint],
+    ) -> ContentItem {
+        let call = match self {
+            Self::Existing(item) => return item.clone(),
+            Self::Recorded(result) => {
+                return ContentItem::ToolResult {
+                    result: result.clone(),
+                };
+            }
+            Self::Interrupted(call) => call,
+        };
+        let call_id = &call.call_id;
         let mut output = serde_json::json!({
             "error": "aborted",
             "execution_status": "unknown",
@@ -261,22 +282,22 @@ fn finish_recovery_group(
         });
         let mut known = children
             .iter()
-            .filter(|child| child.call_id == call_id)
+            .filter(|child| &child.call_id == call_id)
             .collect::<Vec<_>>();
         if !known.is_empty() {
             known.sort_by_key(|child| child.index);
             output["completed_children"] = serde_json::json!(known);
             output["unobserved_children"] = serde_json::json!("unknown");
         }
-        group.append_tool_result(ToolResult {
-            call_id,
-            tool_name,
-            status: super::tools::ToolResultStatus::Cancelled,
-            output,
-        })?;
+        ContentItem::ToolResult {
+            result: ToolResult {
+                call_id: call_id.clone(),
+                tool_name: call.name.clone(),
+                status: super::tools::ToolResultStatus::Cancelled,
+                output,
+            },
+        }
     }
-
-    Ok(group.items)
 }
 
 /// Selects a recent normalized History suffix without splitting any Tool

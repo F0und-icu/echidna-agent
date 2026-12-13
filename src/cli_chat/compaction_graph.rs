@@ -256,6 +256,7 @@ impl super::DurableChatSession {
                 contents,
                 &events,
                 &project_events,
+                None,
                 &proofs,
                 &expected_inputs,
                 &capture.capabilities,

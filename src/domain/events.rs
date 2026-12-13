@@ -162,6 +162,21 @@ impl<T> EventEnvelope<T> {
         }
     }
 
+    /// Keep the payload in its source stream while passing the envelope
+    /// through the current-schema upcaster and metadata reducer.
+    pub(crate) fn as_ref(&self) -> EventEnvelope<&T> {
+        EventEnvelope::new(
+            self.schema_family.clone(),
+            self.schema_version,
+            self.event_id.clone(),
+            self.stream_id.clone(),
+            self.sequence,
+            self.occurred_at.clone(),
+            self.event_type.clone(),
+            &self.payload,
+        )
+    }
+
     /// Constructs an envelope for the current schema identity path.
     pub fn current(
         event_id: EventId,

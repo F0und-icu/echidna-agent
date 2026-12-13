@@ -235,14 +235,6 @@ impl CompactionSourcePlan {
     }
 
     /// Enumerate exact active sources before the App performs bounded node planning.
-    pub(crate) fn source_entries(
-        source: &SessionSourceIdentity,
-        events: &[EventEnvelope<Value>],
-        project_events: &[EventEnvelope<Value>],
-    ) -> Result<(Vec<CompactionSourceEntry>, Vec<String>), SessionError> {
-        Self::source_entries_for_selection(source, events, project_events, None)
-    }
-
     pub(crate) fn source_entries_for_selection(
         source: &SessionSourceIdentity,
         events: &[EventEnvelope<Value>],
@@ -260,7 +252,7 @@ impl CompactionSourcePlan {
         Self::source_entries_from_validated_state(&state, events, project_events, selection_event)
     }
 
-    fn source_entries_from_validated_state(
+    pub(crate) fn source_entries_from_validated_state(
         state: &SessionState,
         events: &[EventEnvelope<Value>],
         project_events: &[EventEnvelope<Value>],
@@ -805,25 +797,16 @@ impl CompactionSourcePlan {
 
     /// Check every selected identity against the original durable prefix and
     /// ensure all active History and protected inputs occur in the plan.
-    pub(crate) fn validate_source_facts(
+    pub(super) fn validate_source_facts(
         &self,
+        state: &SessionState,
         contents: &[String],
         events: &[EventEnvelope<Value>],
         project_events: &[EventEnvelope<Value>],
-    ) -> Result<SessionState, SessionError> {
+    ) -> Result<(), SessionError> {
         self.validate(contents)?;
-        let (source, state) = SessionSourceIdentity::from_events(
-            self.source.project_id().clone(),
-            events,
-            project_events,
-        )?;
-        if source != self.source {
-            return Err(invalid_task(
-                "compaction plan does not bind the exact source prefix",
-            ));
-        }
         let (expected_entries, expected_contents) = Self::source_entries_from_validated_state(
-            &state,
+            state,
             events,
             project_events,
             self.task_selection_event(),
@@ -843,7 +826,7 @@ impl CompactionSourcePlan {
         if normalized[start..] != active {
             return Err(invalid_task("active History is not a normalized suffix"));
         }
-        let normalized_sources = normalized_source_identities(&state, events)?;
+        let normalized_sources = normalized_source_identities(state, events)?;
         let expected = normalized_sources[start..]
             .iter()
             .zip(&active)
@@ -969,7 +952,7 @@ impl CompactionSourcePlan {
         {
             return Err(invalid_task("compaction plan omitted previous Summary"));
         }
-        Ok(state)
+        Ok(())
     }
 
     /// Rechecked with the exact loaded source bytes on both adoption and replay.
@@ -1182,7 +1165,7 @@ fn normalized_source_identities(
         let mut resume = None;
         for event in &events[position + 1..] {
             if matches!(
-                SessionEvent::decode(&event.event_type, event.payload.clone())?,
+                SessionEvent::decode(&event.event_type, &event.payload)?,
                 SessionEvent::Resumed { .. }
             ) {
                 resume = Some(event.event_id.clone());

@@ -1007,7 +1007,7 @@ impl ColdIndex {
                 {
                     let decoded = crate::domain::session::SessionEvent::decode(
                         &event.event_type,
-                        event.payload.clone(),
+                        &event.payload,
                     )
                     .map_err(|error| {
                         crate::adapters::project_event_store::ProjectEventStoreError::Io {
@@ -1480,17 +1480,15 @@ impl ColdIndex {
                 return Err(crate::adapters::project_event_store::ProjectEventStoreError::ValidatedPrefixChanged { path: path.clone() });
             }
             if is_suffix {
-                let decoded = crate::domain::session::SessionEvent::decode(
-                    &event.event_type,
-                    event.payload.clone(),
-                )
-                .map_err(|error| {
-                    crate::adapters::project_event_store::ProjectEventStoreError::Io {
-                        operation: "decode Session source index suffix",
-                        path: path.clone(),
-                        source: io::Error::other(error),
-                    }
-                })?;
+                let decoded =
+                    crate::domain::session::SessionEvent::decode(&event.event_type, &event.payload)
+                        .map_err(|error| {
+                            crate::adapters::project_event_store::ProjectEventStoreError::Io {
+                                operation: "decode Session source index suffix",
+                                path: path.clone(),
+                                source: io::Error::other(error),
+                            }
+                        })?;
                 match decoded {
                     crate::domain::session::SessionEvent::OperatorTurnBoundaryRecorded {
                         boundary:
@@ -2333,7 +2331,7 @@ impl ColdSearch {
                     .map_err(fail)?;
                 let item = match crate::domain::session::SessionEvent::decode(
                     &event.event_type,
-                    event.payload,
+                    &event.payload,
                 )? {
                     crate::domain::session::SessionEvent::HistoryItemRecorded { item } => item,
                     _ => return Err(fail("Session source is not a History record")),

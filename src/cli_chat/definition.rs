@@ -32,6 +32,7 @@ pub(super) fn initial_binding(
     requested: Option<&Path>,
     composition: &ProviderComposition,
     discovered_mcp: &[McpCatalogTool],
+    receipts: &mut crate::adapters::research_projection::SessionReceiptCatalogCache,
 ) -> Result<
     (
         AgentDefinitionBinding,
@@ -58,7 +59,8 @@ pub(super) fn initial_binding(
                 session_id: session.as_str().to_owned(),
             });
         }
-        let projection = super::persistence::CachedSessionProjection::load(project, session)?;
+        let projection =
+            super::persistence::CachedSessionProjection::load(project, session, receipts)?;
         if let Some(binding) = projection.state().agent_definition_binding() {
             binding
                 .definition()
@@ -253,9 +255,30 @@ impl DurableChatSession {
             state,
             self.session_id.as_str(),
         )?;
+        let mut preview = self.definition_preview(composition, &tools, &prompt, read)?;
+        let history = state.compaction_source_history()?;
+        preview.set_protected_context(state.current_protected_operator_context()?);
+        preview.preflight_definition(
+            &prompt,
+            &history,
+            state.latest_compaction().map(|value| value.summary()),
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn definition_preview<'a>(
+        &self,
+        composition: &'a ProviderComposition,
+        tools: &'a ToolRegistry,
+        prompt: &PromptComposition,
+        read: &crate::adapters::research_projection::ProjectReadContext,
+    ) -> Result<
+        AgentLoop<'a, 'a, dyn crate::ports::model::ModelProvider + 'a, ToolRegistry>,
+        ChatError,
+    > {
         let mut preview = AgentLoop::with_primary_context(
             composition.primary_provider(),
-            &tools,
+            tools,
             composition.agent_profile().primary().model().clone(),
             composition.agent_profile().primary().profile().clone(),
             ProviderSession::new(
@@ -269,19 +292,12 @@ impl DurableChatSession {
         preview.refresh_current_context(
             context::ChatContextCache::default().refresh_from_read_context(
                 &self.project,
-                &tools,
+                tools,
                 &self.binding,
                 read,
                 &self.memory_cache,
             )?,
         )?;
-        let history = state.compaction_source_history()?;
-        preview.set_protected_context(state.current_protected_operator_context()?);
-        preview.preflight_definition(
-            &prompt,
-            &history,
-            state.latest_compaction().map(|value| value.summary()),
-        )?;
-        Ok(())
+        Ok(preview)
     }
 }

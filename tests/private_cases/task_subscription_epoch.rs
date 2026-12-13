@@ -315,7 +315,7 @@ impl TaskContextStage for FixtureStage {
                 .0
                 .iter()
                 .find_map(|event| {
-                    match SessionEvent::decode(&event.event_type, event.payload.clone()).ok()? {
+                    match SessionEvent::decode(&event.event_type, &event.payload).ok()? {
                         SessionEvent::TaskSelectionSampleRecorded { sample }
                             if sample.input_ref == prepared.input_ref =>
                         {
@@ -1032,16 +1032,16 @@ async fn run_subscription_epoch(failure: Option<&'static str>) {
             .sink
             .0
             .iter()
-            .filter_map(|event| {
-                match SessionEvent::decode(&event.event_type, event.payload.clone()) {
+            .filter_map(
+                |event| match SessionEvent::decode(&event.event_type, &event.payload) {
                     Ok(SessionEvent::TaskSelectionSampleRecorded { sample })
                         if sample.rejection.is_some() =>
                     {
                         Some(sample)
                     }
                     _ => None,
-                }
-            })
+                },
+            )
             .collect::<Vec<_>>();
         assert_eq!(rejected.len(), 3);
         assert_eq!(rejected[0].input_ref, rejected[2].input_ref);

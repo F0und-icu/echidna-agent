@@ -57,10 +57,36 @@ where
         history: &[ContentItem],
         summary: Option<&SessionSummary>,
     ) -> Result<ContextPlan, AgentLoopError> {
-        let capabilities = self.provider.capabilities();
-        let budget = self.context_planner.default_budget(&capabilities)?;
-        let exposure = prompt.tool_exposure_for_catalog(&self.tools.catalog())?;
-        let tools = self
+        self.compile_definition(prompt, history, summary, self)
+    }
+
+    /// Budget the active task against the proposed provider and its fresh
+    /// tool catalog. A model change does not select a different task.
+    pub(crate) fn preflight_model_reload(
+        &self,
+        prompt: &PromptComposition,
+        candidate: &AgentLoop<'_, '_, impl ModelProvider + ?Sized, impl ToolExecutor + ?Sized>,
+    ) -> Result<(), AgentLoopError> {
+        self.compile_definition(
+            prompt,
+            self.history.items(),
+            self.session_summary.as_ref(),
+            candidate,
+        )?;
+        Ok(())
+    }
+
+    fn compile_definition(
+        &self,
+        prompt: &PromptComposition,
+        history: &[ContentItem],
+        summary: Option<&SessionSummary>,
+        candidate: &AgentLoop<'_, '_, impl ModelProvider + ?Sized, impl ToolExecutor + ?Sized>,
+    ) -> Result<ContextPlan, AgentLoopError> {
+        let capabilities = candidate.provider.capabilities();
+        let budget = candidate.context_planner.default_budget(&capabilities)?;
+        let exposure = prompt.tool_exposure_for_catalog(&candidate.tools.catalog())?;
+        let tools = candidate
             .tools
             .resolve_tool_plan(&exposure, &DeferredActivationSet::default())?;
         let mut items = history.to_vec();
@@ -75,13 +101,13 @@ where
             world_state: if self.selected_history.is_some() {
                 None
             } else {
-                self.world_state.as_ref()
+                candidate.world_state.as_ref()
             },
-            project_snapshot: self.project_snapshot.as_ref(),
+            project_snapshot: candidate.project_snapshot.as_ref(),
             project_memory_core: if self.selected_history.is_some() {
                 self.selected_core_memory.as_ref()
             } else {
-                self.project_memory_core.as_ref()
+                candidate.project_memory_core.as_ref()
             },
             session_summary: if self.selected_history.is_some() {
                 context_state::selected_summary(summary, self.selected_summary.as_deref())?
@@ -110,13 +136,13 @@ where
                 .detached
                 .as_ref()
                 .map(|(items, provenance)| (items.as_slice(), provenance)),
-            planner: &self.context_planner,
+            planner: &candidate.context_planner,
             cache: None,
             budget,
             capabilities: &capabilities,
-            hosted_image_default: self.provider.hosted_image_default(),
-            hosted_image_model: self.provider.hosted_image_model(),
-            hosted_image_quality: self.provider.hosted_image_quality(),
+            hosted_image_default: candidate.provider.hosted_image_default(),
+            hosted_image_model: candidate.provider.hosted_image_model(),
+            hosted_image_quality: candidate.provider.hosted_image_quality(),
             tool_specs: tools.advertised_specs(),
             prior_manifest: None,
             correction_feedback: &[],

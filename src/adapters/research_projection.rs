@@ -6,7 +6,8 @@ use std::fmt;
 use std::fs;
 
 use crate::adapters::project_event_store::{
-    Project, read_existing_research_events, read_existing_session_events,
+    Project, ProjectEventStoreError, SessionSnapshot, SessionStreamCheckpoint,
+    read_existing_research_events, read_existing_session_events,
 };
 use crate::domain::artifacts::{ArtifactId, ArtifactScope};
 use crate::domain::context::ContextWindowPolicy;
@@ -19,8 +20,8 @@ use crate::domain::research::{
     ResearchReferenceCatalog, ResearchReferenceTargetApplicability, ResearchState,
 };
 use crate::domain::session::{
-    CompactionValidationContext, EvidenceSpine, NarrativeSummary, ResearchStreamIdentity,
-    SessionError, SessionReducer, SessionState, SessionSummaryDraft,
+    CompactionValidationContext, EvidenceSpine, NarrativeSummary, ProviderChangeCheckpoint,
+    ResearchStreamIdentity, SessionError, SessionReducer, SessionState, SessionSummaryDraft,
 };
 
 /// Strict, discardable projection of shared project Artifact facts.
@@ -85,13 +86,42 @@ struct CachedResearchProjection {
     state: std::sync::Arc<ResearchState>,
 }
 
-#[derive(Clone)]
 struct CachedSessionReceipts {
     revision: FileRevision,
     receipts: Vec<(ExecutionReceiptId, crate::domain::tools::ExecutionReceipt)>,
+    peer: Option<(SessionStreamCheckpoint, ProviderChangeCheckpoint)>,
 }
 
 impl SessionReceiptCatalogCache {
+    /// Every explicit Resume needs a complete receipt catalog. Capture one
+    /// peer at a time. The locked refresh checks again for additions or edits.
+    pub(crate) fn prepare_resume_peers(
+        &mut self,
+        project: &Project,
+        current: &StreamId,
+    ) -> Result<(), String> {
+        let ids = {
+            let _writer = project
+                .serialized_writer()
+                .map_err(|error| error.to_string())?;
+            project
+                .existing_session_ids()
+                .map_err(|error| error.to_string())?
+        };
+        for id in ids.into_iter().filter(|id| id != current) {
+            let source = {
+                let _writer = project
+                    .serialized_writer()
+                    .map_err(|error| error.to_string())?;
+                SessionSnapshot::read(project, &id)
+                    .map_err(|error| format!("Session `{id}` cannot be read: {error}"))?
+            };
+            let cached = load_session_receipts(source, &id, None)?;
+            self.sessions.insert(id, cached);
+        }
+        Ok(())
+    }
+
     /// Called after synchronizing and committing the active Session projection.
     /// Its append-only receipts can advance without replaying that Session again.
     pub(crate) fn remember_validated_session(
@@ -106,7 +136,9 @@ impl SessionReceiptCatalogCache {
             .or_insert_with(|| CachedSessionReceipts {
                 revision: revision.clone(),
                 receipts: Vec::new(),
+                peer: None,
             });
+        cached.peer = None;
         cached.receipts.extend(
             state.execution_receipts()[cached.receipts.len()..]
                 .iter()
@@ -155,9 +187,13 @@ impl SessionReceiptCatalogCache {
             if reuse {
                 continue;
             }
-            let receipts = load_session_receipts(project, session_id)?;
-            if let Some(previous) = self.sessions.get(session_id) {
-                self.research_references_changed |= !receipts.starts_with(&previous.receipts);
+            let previous = self.sessions.get(session_id);
+            let source = SessionSnapshot::read(project, session_id)
+                .map_err(|error| format!("Session `{session_id}` cannot be read: {error}"))?;
+            let updated = load_session_receipts(source, session_id, previous)?;
+            if let Some(previous) = previous {
+                self.research_references_changed |=
+                    !updated.receipts.starts_with(&previous.receipts);
             }
             let after = source_revision(&path)?;
             if before != after {
@@ -165,13 +201,7 @@ impl SessionReceiptCatalogCache {
                     "Session `{session_id}` changed while refreshing its receipt projection"
                 ));
             }
-            self.sessions.insert(
-                session_id.clone(),
-                CachedSessionReceipts {
-                    revision: after,
-                    receipts,
-                },
-            );
+            self.sessions.insert(session_id.clone(), updated);
         }
 
         let mut catalog = ResearchReferenceCatalog::default();
@@ -482,15 +512,34 @@ impl ProjectReadContext {
 }
 
 fn load_session_receipts(
-    project: &Project,
-    session_id: &crate::domain::events::StreamId,
-) -> Result<Vec<(ExecutionReceiptId, crate::domain::tools::ExecutionReceipt)>, String> {
-    let events = read_existing_session_events(project, session_id)
-        .map_err(|error| format!("Session `{session_id}` cannot be read: {error}"))?;
-    let session = SessionReducer
-        .reduce(events)
-        .map_err(|error| format!("Session `{session_id}` cannot be reduced: {error}"))?;
-    Ok(session
+    source: SessionSnapshot,
+    session_id: &StreamId,
+    previous: Option<&CachedSessionReceipts>,
+) -> Result<CachedSessionReceipts, String> {
+    let read = |error| format!("Session `{session_id}` cannot be read: {error}");
+    let reduce = |error| format!("Session `{session_id}` cannot be reduced: {error}");
+    if let Some(previous) = previous
+        && let Some((checkpoint, changes)) = &previous.peer
+    {
+        match source.scan(Some(checkpoint)) {
+            Ok((next, events)) => {
+                if let Some(changes) = changes.advance(&events).map_err(reduce)? {
+                    return Ok(CachedSessionReceipts {
+                        revision: next.file_revision().clone(),
+                        receipts: previous.receipts.clone(),
+                        peer: Some((next.checkpoint(), changes)),
+                    });
+                }
+            }
+            // A rewrite invalidates the checkpoint. Strictly reduce the new bytes.
+            Err(ProjectEventStoreError::ValidatedPrefixChanged { .. }) => {}
+            Err(error) => return Err(read(error)),
+        }
+    }
+    let (cursor, events) = source.scan(None).map_err(read)?;
+    drop(source);
+    let session = SessionReducer.reduce(events).map_err(reduce)?;
+    let receipts = session
         .execution_receipts()
         .iter()
         .map(|record| {
@@ -499,7 +548,15 @@ fn load_session_receipts(
                 record.receipt.clone(),
             )
         })
-        .collect())
+        .collect();
+    Ok(CachedSessionReceipts {
+        revision: cursor.file_revision().clone(),
+        receipts,
+        peer: Some((
+            cursor.checkpoint(),
+            session.into_provider_change_checkpoint(),
+        )),
+    })
 }
 
 /// Ephemeral read-only facts borrowed by Summary v2 validation. Every field is

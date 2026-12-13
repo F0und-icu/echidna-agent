@@ -85,6 +85,7 @@ impl CompactionSourcePlan {
         contents: &[String],
         events: &[EventEnvelope<Value>],
         project_events: &[EventEnvelope<Value>],
+        replay: Option<(&crate::domain::session::SessionState, &[String])>,
         proofs: &BTreeMap<EventId, VerifiedRequestAuditInput>,
         expected_inputs: &BTreeMap<
             String,
@@ -111,7 +112,35 @@ impl CompactionSourcePlan {
             return Err(invalid_task("Compaction plan Blob identity mismatch"));
         }
         let boundary = events.partition_point(|event| event.sequence <= self.source().watermark());
-        let state = self.validate_source_facts(contents, &events[..boundary], project_events)?;
+        let rebuilt;
+        let (source, state) = if let Some((state, hashes)) = replay {
+            (
+                SessionSourceIdentity::from_tracked_prefix(
+                    self.source().project_id().clone(),
+                    state,
+                    hashes[boundary].clone(),
+                    project_events
+                        .last()
+                        .map_or(0, |event| event.sequence.get()),
+                    SessionSourceIdentity::project_hash_for_events(project_events)?,
+                )?,
+                state,
+            )
+        } else {
+            let (source, state) = SessionSourceIdentity::from_events(
+                self.source().project_id().clone(),
+                &events[..boundary],
+                project_events,
+            )?;
+            rebuilt = state;
+            (source, &rebuilt)
+        };
+        if &source != self.source() {
+            return Err(invalid_task(
+                "compaction plan does not bind the exact source prefix",
+            ));
+        }
+        self.validate_source_facts(state, contents, &events[..boundary], project_events)?;
         let proof6 = self.task_selection_event().is_some()
             && state
                 .latest_task_context_selection()
@@ -119,7 +148,7 @@ impl CompactionSourcePlan {
         let mut samples = Vec::new();
         let mut audits = BTreeMap::new();
         for event in &events[boundary..] {
-            match SessionEvent::decode(&event.event_type, event.payload.clone())? {
+            match SessionEvent::decode(&event.event_type, &event.payload)? {
                 SessionEvent::RequestAuditRecorded { manifest } => {
                     audits.insert(event.event_id.clone(), manifest);
                 }
@@ -137,8 +166,13 @@ impl CompactionSourcePlan {
         let Some((root_id, root)) = samples.last() else {
             return Err(invalid_task("Compaction graph has no root sample"));
         };
-        self.source()
-            .validate_graph_sampling_suffix(events, project_events, root_id)?;
+        source.validate_graph_sampling_suffix_with_hashes(
+            events,
+            project_events,
+            root_id,
+            source.stream_hash(),
+            source.project_stream_hash(),
+        )?;
         if samples.len() != self.nodes().len() || expected_inputs.len() != self.nodes().len() {
             return Err(invalid_task("Compaction graph sample count mismatch"));
         }
@@ -445,17 +479,25 @@ impl CompactionSourcePlan {
             task_artifact_refs,
             proof6,
             reference_limit,
-            reference_source: if proof6 {
-                Some(
+            reference_source: match (proof6, replay) {
+                (false, _) => None,
+                (true, Some((_, hashes))) => Some(
+                    source.through_sample(
+                        events
+                            .last()
+                            .expect("verified graph has a root sample")
+                            .sequence,
+                        hashes[events.len()].clone(),
+                    ),
+                ),
+                (true, None) => Some(
                     SessionSourceIdentity::from_events(
-                        self.source().project_id().clone(),
+                        source.project_id().clone(),
                         events,
                         project_events,
                     )?
                     .0,
-                )
-            } else {
-                None
+                ),
             },
             task_definition: if proof6 {
                 Some(super::task::DefinitionProvenance::from_binding(
@@ -473,7 +515,7 @@ impl CompactionSourcePlan {
             narrative: root.narrative().clone(),
             protected_inputs: state.protected_operator_inputs()?,
             required_source_blobs: super::source_plan::required_source_blobs(
-                &state,
+                state,
                 project_events,
             )?
             .into_iter()

@@ -71,7 +71,7 @@ impl SessionSourceIdentity {
         events: &[EventEnvelope<Value>],
         project_events: &[EventEnvelope<Value>],
         state: &SessionState,
-        current_session_hash: Option<&str>,
+        replay_hashes: Option<&[String]>,
     ) -> Result<Self, SessionError> {
         let last = events
             .last()
@@ -98,10 +98,11 @@ impl SessionSourceIdentity {
             event_type: crate::domain::events::EventType::new(super::COMPACTION_CREATED_EVENT_TYPE),
             message: error.to_string(),
         };
-        let session_hashes = if state.compaction_samples().is_empty()
-            && let Some(hash) = current_session_hash
-        {
-            BTreeMap::from([(events.len(), hash.to_owned())])
+        let session_hashes = if let Some(hashes) = replay_hashes {
+            session_lengths
+                .into_iter()
+                .map(|end| (end, hashes[end].clone()))
+                .collect()
         } else {
             crate::domain::canonical_json::canonical_array_prefix_hashes(events, &session_lengths)
                 .map_err(encoding_error)?
@@ -111,14 +112,19 @@ impl SessionSourceIdentity {
             &project_lengths,
         )
         .map_err(encoding_error)?;
-        for (sample_id, _, sample) in state.compaction_samples() {
+        // The graph check walks the entire ordered suffix from the same
+        // source, including every earlier node, audit and usage pairing.
+        let mut verified_graph = None;
+        for (sample_id, sequence, sample) in state.compaction_samples().iter().rev() {
+            if sample.graph_node().is_some()
+                && verified_graph == Some(sample.source())
+                && *sequence > sample.source().watermark()
+            {
+                continue;
+            }
             let end = event_positions[sample_id];
             let start =
                 events.partition_point(|event| event.sequence <= sample.source().watermark());
-            let attempts = events[start..end]
-                .iter()
-                .map(|event| event.event_id.clone())
-                .collect::<Vec<_>>();
             let project_end = project_events.partition_point(|event| {
                 event.sequence.get() <= sample.source().project_stream_watermark()
             });
@@ -135,7 +141,12 @@ impl SessionSourceIdentity {
                     &session_hashes[&start],
                     &project_hashes[&project_end],
                 )?;
+                verified_graph = Some(sample.source());
             } else {
+                let attempts = events[start..end]
+                    .iter()
+                    .map(|event| event.event_id.clone())
+                    .collect::<Vec<_>>();
                 sample.source().validate_sampling_suffix_with_hashes(
                     &events[..=end],
                     &project_events[..project_end],
@@ -161,6 +172,16 @@ impl SessionSourceIdentity {
 
     pub fn project_id(&self) -> &ProjectId {
         &self.project_id
+    }
+
+    /// The verified sampling suffix extends the same Session and Research
+    /// prefix. Its last event may be followed by other events in the replay.
+    pub(super) fn through_sample(&self, watermark: EventSequence, stream_hash: String) -> Self {
+        Self {
+            watermark,
+            stream_hash,
+            ..self.clone()
+        }
     }
     pub fn stream_id(&self) -> &StreamId {
         &self.stream_id
@@ -570,15 +591,14 @@ impl SessionReducer {
         project_id: ProjectId,
         events: &[EventEnvelope<Value>],
         project_events: &[EventEnvelope<Value>],
+        replay_hashes: &[String],
         mut check: impl FnMut(&SessionState, &EventEnvelope<Value>) -> Result<(), SessionError>,
     ) -> Result<(SessionState, Option<TaskCompactionValidationFacts>), SessionError> {
         let source = events
             .iter()
             .rev()
             .find(|event| event.event_type.as_str() == super::super::COMPACTION_CREATED_EVENT_TYPE)
-            .map(|event| {
-                super::super::SessionEvent::decode(&event.event_type, event.payload.clone())
-            })
+            .map(|event| super::super::SessionEvent::decode(&event.event_type, &event.payload))
             .transpose()?
             .and_then(|event| match event {
                 super::super::SessionEvent::CompactionCreated { compaction } => compaction
@@ -599,18 +619,20 @@ impl SessionReducer {
         let mut checkpoint = None;
         for (index, event) in events.iter().enumerate() {
             check(&state, event)?;
-            self.apply_in_place(&mut state, event.clone())?;
+            self.apply_in_place(&mut state, event)?;
             if let Some(source) = &source
                 && event.sequence == source.watermark()
             {
                 let end = project_events.partition_point(|event| {
                     event.sequence.get() <= source.project_stream_watermark()
                 });
-                source.validate_sampling_suffix(
+                source.validate_sampling_suffix_with_hashes(
                     &events[..=index],
                     &project_events[..end],
                     &[],
                     None,
+                    &replay_hashes[index + 1],
+                    &SessionSourceIdentity::project_hash_for_events(&project_events[..end])?,
                 )?;
                 checkpoint = Some(TaskCompactionValidationFacts::from_session_source(
                     source.clone(),

@@ -236,7 +236,7 @@ fn find_blockers(
         }
         for envelope in peer_events {
             let source = format!("session:{}:{}", peer.as_str(), envelope.event_id.as_str());
-            match SessionEvent::decode(&envelope.event_type, envelope.payload).map_err(error)? {
+            match SessionEvent::decode(&envelope.event_type, &envelope.payload).map_err(error)? {
                 SessionEvent::StartedWithAgent { binding, .. }
                 | SessionEvent::AgentDefinitionApplied { binding, .. }
                 | SessionEvent::AgentDefinitionAppliedAtCheckpoint { binding, .. } => {
