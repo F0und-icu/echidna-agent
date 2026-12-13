@@ -95,10 +95,13 @@ pub(crate) async fn run(
 ) -> Result<(), ChatError> {
     let debug = active_composition.diagnostic_output_enabled();
     let startup_timing = timing::TurnTiming::new(active_composition.diagnostic_output_enabled());
-    let _runtime_lease = project.acquire_chat_runtime_lease()?;
+    let display = JsonLines::current();
+    // Web runs on Unix with advisory stream locks. Windows file locks
+    // would also prevent the driver's own subsequent reads and appends.
+    let shared = cfg!(unix) && display.is_some();
+    let _runtime_lease = project.acquire_runtime_lease(shared)?;
     let mut discovered_mcp = active_composition.discover_chat_mcp().await?;
     startup_timing.checkpoint("resume_discovery");
-    let display = JsonLines::current();
     let terminal_input = display.is_none() && io::stdin().is_terminal();
     let mut input_closed = false;
     let mut pending_input = None;
@@ -130,6 +133,7 @@ pub(crate) async fn run(
             ));
         }
         let mut session = DurableChatSession::new(project.clone(), session_id.clone(), binding)?;
+        session.driver = shared.then(std::sync::OnceLock::new);
         session.new_generic_sampling = !explicit_resume && !research_enabled;
         session.projection = Arc::new(std::sync::Mutex::new(projection));
         crate::adapters::agent_evolution::EvolutionStore::new(&session.project, &session.binding)
@@ -277,7 +281,11 @@ pub(crate) async fn run(
                 recovery::RecoveryState::ResumeRequired { .. } => Some("resume"),
                 recovery::RecoveryState::ContextChangeRequired => Some("context"),
             };
-            lines.prompt(crate::terminal_console::InputMode::Task, recovery)?;
+            lines.prompt(
+                crate::terminal_console::InputMode::Task,
+                recovery,
+                display.is_some() && tools.has_active_processes(),
+            )?;
             let follow_up = pending_input.is_some();
             let line = if pending_input.is_some() {
                 pending_input.take()
@@ -316,7 +324,7 @@ pub(crate) async fn run(
                 console_println!("Paste mode; finish with /end on its own line.");
                 let mut pasted = Vec::new();
                 let pasted = loop {
-                    lines.prompt(crate::terminal_console::InputMode::Paste, None)?;
+                    lines.prompt(crate::terminal_console::InputMode::Paste, None, false)?;
                     let next = tokio::select! {
                         line = lines.next_line() => match line {
                             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
@@ -1138,7 +1146,7 @@ pub(crate) async fn run(
             // Show local preparation immediately; a follow-up is only accepted
             // after its current sources and durable Session have been checked.
             completed_turn_boundary = false;
-            lines.prompt(crate::terminal_console::InputMode::Processing, None)?;
+            lines.prompt(crate::terminal_console::InputMode::Processing, None, false)?;
             let timing = timing::TurnTiming::new(composition.diagnostic_output_enabled());
             if research_enabled {
                 let (domain, phase) = session.prepare_research_for_turn(
@@ -1706,6 +1714,9 @@ impl SessionDisposition {
 /// reducing any suffix, including independently appended cache Receipts.
 struct DurableChatSession {
     project: Project,
+    /// Only the outer JSONL driver owns this lease. Reload previews run
+    /// under that driver and /resume keeps its original descriptor.
+    driver: Option<std::sync::OnceLock<std::fs::File>>,
     session_id: StreamId,
     artifacts: LocalArtifactStore,
     binding: AgentDefinitionBinding,
@@ -1788,6 +1799,7 @@ impl DurableChatSession {
         let artifacts = LocalArtifactStore::for_project(&project);
         Ok(Self {
             project,
+            driver: None,
             session_id,
             artifacts,
             current_binding: Arc::new(std::sync::RwLock::new(binding.clone())),
@@ -1836,6 +1848,9 @@ impl DurableChatSession {
         }
 
         self.with_projection(|projection, store, stream_id| {
+        if let Some(driver) = &self.driver && driver.get().is_none() {
+            driver.set(store.lock_chat_session()?).expect("serialized Session startup");
+        }
         let read = if explicit_resume { Some(self.project_read(projection.state())?) } else { None };
         if explicit_resume {
             projection.state().ensure_no_unknown_improvement()?;

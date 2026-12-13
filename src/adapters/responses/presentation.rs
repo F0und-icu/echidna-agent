@@ -94,6 +94,8 @@ impl RequestOutput {
                     "model",
                     "instructions",
                     "input",
+                    "messages",
+                    "response_format",
                     "text",
                     "previous_response_id",
                 ];

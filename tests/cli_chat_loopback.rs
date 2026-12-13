@@ -698,9 +698,18 @@ impl WaitingChat {
 }
 
 fn spawn_waiting_chat(project: &std::path::Path, config: &std::path::Path) -> WaitingChat {
+    waiting_driver(project, config, &[])
+}
+
+fn waiting_driver(
+    project: &std::path::Path,
+    config: &std::path::Path,
+    args: &[&str],
+) -> WaitingChat {
     let mut child = Command::new(env!("CARGO_BIN_EXE_echidna"))
         .current_dir(project)
         .args(["chat", "--config", config.to_str().unwrap()])
+        .args(args)
         .env("CYBER_AGENT_PRIMARY_API_KEY", "loopback-primary-secret")
         .env("CYBER_AGENT_VISION_API_KEY", "loopback-vision-secret")
         .stdin(Stdio::piped())
@@ -711,7 +720,14 @@ fn spawn_waiting_chat(project: &std::path::Path, config: &std::path::Path) -> Wa
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let mut started = String::new();
     output.read_line(&mut started).unwrap();
-    assert!(started.contains("Started session"), "{started}");
+    if args.is_empty() {
+        assert!(started.contains("Started session"), "{started}");
+    } else {
+        assert_eq!(
+            serde_json::from_str::<Value>(&started).unwrap()["type"],
+            "session"
+        );
+    }
     WaitingChat {
         child,
         _output: output,

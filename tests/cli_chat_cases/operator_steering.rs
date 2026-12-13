@@ -104,6 +104,10 @@ impl TerminalChat {
 
     fn resize(&mut self, columns: u16) {
         self.screen();
+        self.resize_now(columns);
+    }
+
+    fn resize_now(&mut self, columns: u16) {
         self.screen_parser.screen_mut().set_size(24, columns);
         self._master
             .resize(PtySize {
@@ -1000,7 +1004,8 @@ fn terminal_editor_large_paste_remains_responsive_in_a_narrow_viewport() {
     initialize_project(root.path());
     let config = write_config(harness.path(), "http://127.0.0.1:1/v1");
     let mut chat = TerminalChat::new(root.path(), &config);
-    chat.resize(24);
+    // Resize as soon as the first prompt appears, before the next output drain.
+    chat.resize_now(24);
     let started = Instant::now();
     chat.send(&format!(
         "\x1b[200~{}PASTE_END\x1b[201~",
@@ -1013,7 +1018,7 @@ fn terminal_editor_large_paste_remains_responsive_in_a_narrow_viewport() {
         started.elapsed()
     );
     let screen = chat.screen();
-    assert!(screen.cursor_position().1 < 24);
+    assert_eq!(screen.cursor_position().1, 23);
     chat.send(&"\x7f".repeat(20));
     chat.assert_draft(&format!("you> {}", "a".repeat(18)), 23);
     chat.send("\x17");

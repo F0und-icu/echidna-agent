@@ -157,19 +157,9 @@ struct FunctionCallOutputBody<'output> {
     output: &'output Value,
 }
 
-pub(super) fn encode_request(
-    request: ModelRequest,
-    model: String,
-    image_resolver: Option<&super::ImageArtifactResolver>,
-    profile: ResponsesWireProfile,
-    codex_reasoning_summary_supported: bool,
-    expected_image_bindings: &mut Vec<String>,
-    opaque_resolver: &dyn Fn(
-        &OpaqueContinuationReference,
-        &OpaqueContinuationScope,
-    ) -> Result<OpaqueReasoning, ModelProviderError>,
-) -> Result<ResponsesRequest, ModelProviderError> {
-    let (input, delivery, opaque_scope) = request.into_parts();
+pub(super) fn validate_schema(
+    input: &crate::domain::model::ModelInputIR,
+) -> Result<(), ModelProviderError> {
     if !matches!(
         input.schema_version.get(),
         MODEL_INPUT_IR_V4_SCHEMA_VERSION
@@ -208,6 +198,22 @@ pub(super) fn encode_request(
             "hosted image quality requires a hosted image model",
         ));
     }
+    Ok(())
+}
+
+pub(super) fn encode_request(
+    request: ModelRequest,
+    model: String,
+    image_resolver: Option<&super::ImageArtifactResolver>,
+    profile: ResponsesWireProfile,
+    codex_reasoning_summary_supported: bool,
+    expected_image_bindings: &mut Vec<String>,
+    opaque_resolver: &dyn Fn(
+        &OpaqueContinuationReference,
+        &OpaqueContinuationScope,
+    ) -> Result<OpaqueReasoning, ModelProviderError>,
+) -> Result<ResponsesRequest, ModelProviderError> {
+    let (input, delivery, opaque_scope) = request.into_parts();
     if profile.is_subscription()
         && (!matches!(delivery, ModelRequestDelivery::Full)
             || input.requirements.incremental_input
@@ -460,6 +466,18 @@ impl OpaqueReasoning {
     }
 }
 
+pub(super) fn image_url(media_type: String, bytes: Vec<u8>) -> Result<String, ModelProviderError> {
+    if !matches!(media_type.as_str(), "image/png" | "image/jpeg") {
+        return Err(request_encoding_error(format!(
+            "image Artifact media type `{media_type}` is not PNG or JPEG"
+        )));
+    }
+    Ok(format!(
+        "data:{media_type};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
 fn append_image_message(
     items: &mut Vec<ResponsesInputItem>,
     role: MessageRole,
@@ -471,15 +489,7 @@ fn append_image_message(
             "Responses image Artifact input is supported only for the user role",
         ));
     }
-    if !matches!(media_type.as_str(), "image/png" | "image/jpeg") {
-        return Err(request_encoding_error(format!(
-            "image Artifact media type `{media_type}` is not PNG or JPEG"
-        )));
-    }
-    let image_url = format!(
-        "data:{media_type};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    );
+    let image_url = image_url(media_type, bytes)?;
     let content = ResponsesMessageContent::InputImage { image_url };
     if let Some(ResponsesInputItem::Message {
         role: previous_role,
@@ -535,14 +545,18 @@ fn encode_tool_call(
     })
 }
 
-fn encode_tool_result(result: ToolResult) -> Result<ResponsesInputItem, ModelProviderError> {
-    let output = serde_json::to_string(&FunctionCallOutputBody {
+pub(super) fn tool_output(result: &ToolResult) -> Result<String, ModelProviderError> {
+    serde_json::to_string(&FunctionCallOutputBody {
         status: result.status,
         output: &result.output,
     })
     .map_err(|error| {
         request_encoding_error(format!("failed to encode Tool Result output: {error}"))
-    })?;
+    })
+}
+
+fn encode_tool_result(result: ToolResult) -> Result<ResponsesInputItem, ModelProviderError> {
+    let output = tool_output(&result)?;
     Ok(ResponsesInputItem::FunctionCallOutput {
         call_id: result.call_id.to_string(),
         output,

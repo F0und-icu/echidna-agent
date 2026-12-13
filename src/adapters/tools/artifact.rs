@@ -103,7 +103,7 @@ pub(crate) fn preflight_artifact(
     let project = Project::discover(project_root)
         .map_err(|error| publication_error("artifact_project_unavailable", error))?;
     let mut writer = project
-        .open_writer()
+        .serialized_writer()
         .map_err(|error| publication_error("artifact_writer_unavailable", error))?;
     let store = writer
         .open_research(None)
@@ -306,7 +306,7 @@ where
     let project = Project::discover(project_root)
         .map_err(|error| publication_error("artifact_project_unavailable", error))?;
     let mut writer = project
-        .open_writer()
+        .serialized_writer()
         .map_err(|error| publication_error("artifact_writer_unavailable", error))?;
     let mut store = writer
         .open_research(None)

@@ -53,6 +53,8 @@ mod support;
 
 const FIXTURE_SECRET: &str = "fixture-secret";
 
+#[path = "responses_cases/chat_completions.rs"]
+mod chat_completions;
 #[path = "responses_cases/context_capacity.rs"]
 mod context_capacity;
 #[path = "responses_cases/continuation_http_limit.rs"]

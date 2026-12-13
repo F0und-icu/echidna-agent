@@ -234,7 +234,9 @@ generation = 1
             {"id":"arbitrary-vNext", "name":"Server name", "context_window":1048576,
              "input_modalities":["text","image","future"], "max_output_tokens":393216,
              "effort":{"supported_levels":["low","high","max","future-2"], "default_level":"high"},
-             "api_capabilities":{"anthropic_messages":{"system_prompt_update":"in-history"}}}
+             "api_capabilities":{"anthropic_messages":{"system_prompt_update":"in-history"}}},
+            {"id":"studio/long", "name":"Long context", "context_length":1048576,
+             "architecture":{"input_modalities":["file","image","text","audio"],"output_modalities":["text"]}}
         ]))]);
         let path = write_config(
             directory.path(),
@@ -252,6 +254,11 @@ generation = 1
         assert_eq!(
             models[0],
             json!({"slug":"id-only", "display_name":"id-only"})
+        );
+        assert_eq!(models[2]["context_window"], 1048576);
+        assert_eq!(
+            models[2]["input_modalities"],
+            json!(["file", "image", "text", "audio"])
         );
         assert_eq!(models[1]["context_window"], 1048576);
         assert_eq!(models[1]["display_name"], "Server name");
@@ -531,6 +538,8 @@ generation = 1
             json!({"id":"x".repeat(257)}),
             json!({"id":"one","name":""}),
             json!({"id":"one","context_window":0}),
+            json!({"id":"one","context_length":0}),
+            json!({"id":"one","architecture":{"input_modalities":["text","text"]}}),
             json!({"id":"one","context_window":-1}),
             json!({"id":"one","context_window":1.5}),
             json!({"id":"one","context_window":"1048576"}),

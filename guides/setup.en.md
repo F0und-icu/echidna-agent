@@ -58,8 +58,26 @@ are examples; the window defaults to 272K and must match the service's capacity.
 `cp -n` preserves an existing file. The commands pass this
 configuration path explicitly; the program does not discover it automatically.
 
-The current integration uses **HTTP/SSE + Responses**. Chat Completions endpoints are not
-supported. With separate models, both the primary and vision services must support this protocol.
+Select the streaming protocol separately for each primary or vision provider.
+Keep `binding = "http_sse"` in [provider.toml](../examples/provider.toml).
+
+| Endpoint | `wire_api` | Path added to `base_url` |
+| --- | --- | --- |
+| Responses | `"responses"` | `/responses` |
+| Chat Completions | `"chat_completions"` | `/chat/completions` |
+
+For `https://provider.example/v1/chat/completions`, set
+`base_url = "https://provider.example/v1"`, choose `wire_api = "chat_completions"`,
+and enter the model or deployment ID. Supply `api_key` or `credential_ref`.
+Subscriptions continue to use Responses.
+
+Chat Completions sends full `messages` on every request. Set `incremental_input = false`
+and omit or disable `hosted_image_generation`. The primary model needs streaming
+function calls. Check image input, JSON output, effort, context size and usage
+against the service. Enabling `usage_reporting` requests `stream_options.include_usage`
+and requires reported usage. Streams must end with a valid finish reason and
+`[DONE]`. On services without a model catalog, enter `model` and its capabilities
+directly in the file.
 
 ### Environment variables and keys
 
@@ -200,9 +218,9 @@ selection again; a permanently rejected refresh requires a new login. Local
 `status` does not prove the backend still accepts the grant. SIWC and API-key
 flows remain unchanged.
 
-`auth models` / `auth select-model` also support standard Responses services
-configured with an API key or `credential_ref`, including DeepSeek. They query
-`/models` under the selected Provider's `base_url`; substitute your config path
+`auth models` / `auth select-model` support Responses and Chat Completions
+providers configured with an API key or `credential_ref`. They query
+`/models` under the selected provider's `base_url`. Substitute your config path
 and provider ID below. Login, status, refresh and logout remain subscription-only.
 Discover models, choose one and its reasoning effort, and save the choice with
 the terminal picker:
@@ -220,7 +238,8 @@ echidna --config /absolute/path/codex.toml auth select-model --provider codex --
 
 Use `--apply-available-capabilities` when metadata may be absent. It imports
 only fields advertised by the same catalog request and preserves the remaining
-configured capabilities.
+configured capabilities. The catalog can also declare the context window as
+`context_length` and accepted input types as `architecture.input_modalities`.
 
 Changing only the model ID does not update `context_window`. Leaving the
 template at 272000 keeps local planning at 272K. If the service does not provide an

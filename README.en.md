@@ -88,7 +88,8 @@ full feature coverage.
 After configuring a Provider, point `ECHIDNA_BIN` to the CLI—for example, the
 default workbench install at `~/.local/bin/echidna` or an extracted Release binary.
 `doctor` checks local configuration only; submitting a Chat input starts model
-requests. The example configuration uses standard HTTP/SSE + Responses. See the
+requests. The example uses Responses. API-key connections can select streaming
+Chat Completions with `wire_api = "chat_completions"`. See the
 [setup guide](guides/setup.en.md) for other profiles and source-build steps.
 
 ```sh

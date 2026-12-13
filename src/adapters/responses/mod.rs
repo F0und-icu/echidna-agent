@@ -1,7 +1,7 @@
-//! One provider-neutral Responses HTTP/SSE implementation selected entirely
-//! by explicit configuration.
+//! Shared HTTP/SSE transport with an explicitly configured wire codec.
 
 mod catalog;
+mod chat;
 mod failure_capture;
 pub(crate) mod presentation;
 mod request;
@@ -49,8 +49,14 @@ const MAX_CONTINUATION_HTTP_ERROR_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CHATGPT_ACCOUNT_ID_BYTES: usize = 256;
 const CHATGPT_ACCOUNT_ID: HeaderName = HeaderName::from_static("chatgpt-account-id");
 
-/// The explicit wire contract selected by Config. Provider names, endpoints
-/// and model slugs never select this profile implicitly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WireApi {
+    Responses,
+    ChatCompletions,
+}
+
+/// Subscription wire profiles are only available on the Responses endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ResponsesWireProfile {
     Standard,
@@ -92,6 +98,7 @@ pub struct ResponsesHttpConfig {
     capabilities: ModelCapabilities,
     connect_timeout: Duration,
     read_timeout: Duration,
+    wire_api: WireApi,
     wire_profile: ResponsesWireProfile,
     codex_reasoning_summary_supported: bool,
     hosted_image_model: Option<String>,
@@ -113,12 +120,18 @@ impl ResponsesHttpConfig {
             capabilities,
             connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
             read_timeout: Duration::from_millis(DEFAULT_READ_TIMEOUT_MS),
+            wire_api: WireApi::Responses,
             wire_profile: ResponsesWireProfile::Standard,
             codex_reasoning_summary_supported: true,
             hosted_image_model: None,
             hosted_image_default: false,
             hosted_image_quality: None,
         }
+    }
+
+    pub(crate) fn with_wire_api(mut self, api: WireApi) -> Self {
+        self.wire_api = api;
+        self
     }
 
     pub(crate) fn with_timeouts(mut self, connect_ms: u64, read_ms: u64) -> Self {
@@ -149,6 +162,10 @@ impl ResponsesHttpConfig {
     }
 
     pub(crate) fn request_adapter_version(&self) -> RequestAdapterVersion {
+        if self.wire_api == WireApi::ChatCompletions {
+            return RequestAdapterVersion::new("chat-completions-http-sse-v1")
+                .expect("the fixed Chat Completions adapter version is non-empty");
+        }
         self.wire_profile
             .request_adapter_version()
             .unwrap_or_else(|| {
@@ -170,7 +187,11 @@ impl ResponsesHttpConfig {
     }
 
     fn endpoint(&self) -> String {
-        format!("{}/responses", self.base_url.trim_end_matches('/'))
+        let resource = match self.wire_api {
+            WireApi::Responses => "responses",
+            WireApi::ChatCompletions => "chat/completions",
+        };
+        format!("{}/{resource}", self.base_url.trim_end_matches('/'))
     }
 }
 
@@ -458,17 +479,23 @@ impl ModelProvider for ResponsesHttpAdapter {
         )?;
         let profile = self.config.wire_profile;
         let mut expected_image_bindings = Vec::new();
-        let request = request::encode_request(
-            request,
-            self.config.model.clone(),
-            self.image_resolver.as_deref(),
-            profile,
-            self.config.codex_reasoning_summary_supported,
-            &mut expected_image_bindings,
-            &|reference, scope| opaque_continuations.resolve(reference, scope),
-        )?;
-        let request = serde_json::to_value(request).map_err(request_encoding_error)?;
-        let request_body = serde_json::to_vec(&request).map_err(request_encoding_error)?;
+        request::validate_schema(request.input())?;
+        let value = match self.config.wire_api {
+            WireApi::Responses => serde_json::to_value(request::encode_request(
+                request,
+                self.config.model.clone(),
+                self.image_resolver.as_deref(),
+                profile,
+                self.config.codex_reasoning_summary_supported,
+                &mut expected_image_bindings,
+                &|reference, scope| opaque_continuations.resolve(reference, scope),
+            )?)
+            .map_err(request_encoding_error)?,
+            WireApi::ChatCompletions => {
+                chat::encode(request, &self.config, self.image_resolver.as_deref())?
+            }
+        };
+        let request_body = serde_json::to_vec(&value).map_err(request_encoding_error)?;
         let credential = self.resolve_credential()?;
         Ok(Box::new(PreparedResponsesRequest {
             client: self.client.clone(),
@@ -483,6 +510,7 @@ impl ModelProvider for ResponsesHttpAdapter {
             opaque_scope,
             retained_opaque,
             opaque_continuations,
+            wire_api: self.config.wire_api,
             profile,
             observer: self.observer.clone(),
             presentation,
@@ -509,6 +537,7 @@ struct PreparedResponsesRequest {
     opaque_scope: Option<OpaqueContinuationScope>,
     retained_opaque: BTreeSet<OpaqueContinuationReference>,
     opaque_continuations: Arc<OpaqueContinuationStore>,
+    wire_api: WireApi,
     profile: ResponsesWireProfile,
     observer: Option<Arc<dyn presentation::ResponsesObserver>>,
     presentation: crate::ports::model::ModelRequestPresentation,
@@ -538,6 +567,7 @@ impl PreparedModelRequest for PreparedResponsesRequest {
         let retained_opaque = self.retained_opaque.clone();
         let opaque_continuations = Arc::clone(&self.opaque_continuations);
         let profile = self.profile;
+        let wire_api = self.wire_api;
         let observer = self.observer.clone();
         let presentation = self.presentation;
         let failure_capture = self.failure_capture.clone();
@@ -576,7 +606,10 @@ impl PreparedModelRequest for PreparedResponsesRequest {
             ));
             let request_observer = observer.clone();
             let attempt = try_stream! {
-            let mut decoder = response::ResponseDecoder::new(profile, opaque_scope, provider_binding, hosted_image);
+            let mut decoder = match wire_api {
+                WireApi::Responses => StreamDecoder::Responses(response::ResponseDecoder::new(profile, opaque_scope, provider_binding, hosted_image)),
+                WireApi::ChatCompletions => StreamDecoder::Chat(chat::Decoder::default()),
+            };
             let mut diagnostics = request_observer.as_ref().map(|observer| presentation::RequestOutput::new(observer, presentation));
 
             if let Some(diagnostics) = &mut diagnostics {
@@ -654,12 +687,12 @@ impl PreparedModelRequest for PreparedResponsesRequest {
                     continue;
                 }
 
-                let decoded = decoder.decode_stream_event(
-                    &event.data,
-                    usage_required,
-                    continuation_required,
-                    continuation_requested,
-                ).inspect_err(|error| {
+                let decoded = match &mut decoder {
+                    StreamDecoder::Responses(decoder) => decoder.decode_stream_event(
+                        &event.data, usage_required, continuation_required, continuation_requested,
+                    ),
+                    StreamDecoder::Chat(decoder) => decoder.decode(&event.data, usage_required),
+                }.inspect_err(|error| {
                     if let Some(diagnostics) = &mut diagnostics {
                         diagnostics.rejected_event(error, &event.data, profile.is_subscription());
                     }
@@ -731,6 +764,11 @@ impl PreparedModelRequest for PreparedResponsesRequest {
             });
         }
     }
+}
+
+enum StreamDecoder {
+    Responses(response::ResponseDecoder),
+    Chat(chat::Decoder),
 }
 
 enum CredentialForStream {

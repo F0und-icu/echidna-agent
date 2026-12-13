@@ -107,7 +107,7 @@ async fn execute_read(
         Ok(project) => project,
         Err(error) => return memory_failure(plan, "memory_project_unavailable", error),
     };
-    let mut writer = match project.open_writer() {
+    let mut writer = match project.serialized_writer() {
         Ok(writer) => writer,
         Err(error) => return memory_failure(plan, "memory_writer_unavailable", error),
     };
@@ -203,7 +203,7 @@ async fn execute_write(
         Ok(project) => project,
         Err(error) => return memory_failure(plan, "memory_project_unavailable", error),
     };
-    let mut writer = match project.open_writer() {
+    let mut writer = match project.serialized_writer() {
         Ok(writer) => writer,
         Err(error) => return memory_failure(plan, "memory_writer_unavailable", error),
     };

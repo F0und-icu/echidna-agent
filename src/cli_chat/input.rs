@@ -103,7 +103,12 @@ impl ChatInput {
         })
     }
 
-    pub(super) fn prompt(&self, mode: InputMode, recovery: Option<&str>) -> io::Result<()> {
+    pub(super) fn prompt(
+        &self,
+        mode: InputMode,
+        recovery: Option<&str>,
+        active_processes: bool,
+    ) -> io::Result<()> {
         if let Some(stream) = crate::chat_display::JsonLines::current() {
             return stream.send(crate::chat_display::Event::Input {
                 mode: match mode {
@@ -112,6 +117,7 @@ impl ChatInput {
                     InputMode::Processing => "processing",
                 },
                 recovery,
+                active_processes,
             });
         }
         match self {
@@ -126,7 +132,7 @@ impl ChatInput {
     }
 
     pub(super) fn processing(&self, follow_up: bool) -> io::Result<()> {
-        self.prompt(InputMode::Processing, None)?;
+        self.prompt(InputMode::Processing, None, false)?;
         if follow_up && matches!(self, Self::Terminal { .. }) {
             use std::io::Write;
             writeln!(
@@ -292,7 +298,7 @@ impl TerminalReader {
                         "paste contains terminal control characters",
                     )));
                 }
-                Edit::Insert(text)
+                Edit::Paste(text)
             }
             Event::Resize(columns, _) => Edit::Resize(columns),
             _ => return Ok(ReaderEvent::Edited),

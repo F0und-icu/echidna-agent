@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::mcp::McpServerConfig;
+use crate::adapters::responses::WireApi;
 use crate::domain::context::{ModelIdentity, ModelProfile};
 use crate::domain::model::{CapabilityMappingVersion, ModelCapabilities, ReasoningEffort};
 use crate::domain::profile::{AgentModelProfile, ProviderProfile, VisionMode};
@@ -196,12 +197,6 @@ impl PromptSources {
 pub(super) enum ProviderBinding {
     #[serde(rename = "http_sse")]
     HttpSse,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum WireApi {
-    Responses,
 }
 
 #[derive(Debug, Deserialize)]

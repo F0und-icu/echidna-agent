@@ -63,6 +63,8 @@ pub(crate) enum Event<'a> {
         mode: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         recovery: Option<&'a str>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        active_processes: bool,
     },
     AssistantDelta {
         text: &'a str,
@@ -147,13 +149,20 @@ pub(crate) enum Event<'a> {
 // Serialize directly from the observer's prepared view. A long input can be
 // several megabytes, and the display line already owns the serialized bytes.
 #[derive(Serialize)]
-pub(crate) struct RequestContent<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) hosted_image_tool: Option<&'a serde_json::Value>,
-    pub(crate) input: &'a serde_json::Value,
-    pub(crate) instructions: &'a serde_json::Value,
-    pub(crate) previous_response_id: Option<&'a serde_json::Value>,
-    pub(crate) text: Option<&'a serde_json::Value>,
+#[serde(untagged)]
+pub(crate) enum RequestContent<'a> {
+    Responses {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hosted_image_tool: Option<&'a serde_json::Value>,
+        input: &'a serde_json::Value,
+        instructions: &'a serde_json::Value,
+        previous_response_id: Option<&'a serde_json::Value>,
+        text: Option<&'a serde_json::Value>,
+    },
+    ChatCompletions {
+        messages: &'a serde_json::Value,
+        response_format: Option<&'a serde_json::Value>,
+    },
 }
 
 #[derive(Serialize)]

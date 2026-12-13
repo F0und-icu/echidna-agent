@@ -57,7 +57,7 @@ async fn execute(
         Ok(project) => project,
         Err(error) => return snapshot_failure(plan, "snapshot_project_unavailable", error),
     };
-    let _writer = match project.open_writer() {
+    let _writer = match project.serialized_writer() {
         Ok(writer) => writer,
         Err(error) => return snapshot_failure(plan, "snapshot_writer_unavailable", error),
     };

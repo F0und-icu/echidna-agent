@@ -112,9 +112,14 @@ impl TerminalEditor {
     pub(crate) fn edit(&self, edit: Edit) -> io::Result<Option<String>> {
         let mut state = self.console.lock().map_err(poisoned)?;
         match edit {
-            Edit::Insert(text) => {
+            Edit::Insert(ref text) | Edit::Paste(ref text) => {
+                // A resize can precede the first poll or arrive together with
+                // a paste. Measure once at those boundaries, not on every key.
+                if state.draft.is_empty() || matches!(edit, Edit::Paste(_)) {
+                    state.resize(terminal::size()?.0);
+                }
                 let at = state.cursor;
-                state.draft.insert_str(at, &text);
+                state.draft.insert_str(at, text);
                 state.cursor += text.len();
                 state.align_cursor();
             }
@@ -171,10 +176,7 @@ impl TerminalEditor {
                 state.redraw()?;
                 return Ok(Some(line));
             }
-            Edit::Resize(columns) => {
-                state.columns = usize::from(columns.max(2));
-                state.output_column %= state.columns;
-            }
+            Edit::Resize(columns) => state.resize(columns),
             Edit::Clear => {
                 state.draft.clear();
                 state.cursor = 0;
@@ -222,6 +224,7 @@ impl Drop for Terminal {
 
 pub(crate) enum Edit {
     Insert(String),
+    Paste(String),
     Left,
     Right,
     WordLeft,
@@ -267,6 +270,14 @@ fn visible_span<'a>(graphemes: impl Iterator<Item = &'a str>, capacity: usize) -
 }
 
 impl Console {
+    fn resize(&mut self, columns: u16) {
+        let columns = usize::from(columns.max(2));
+        if self.columns != columns {
+            self.columns = columns;
+            self.output_column %= columns;
+        }
+    }
+
     fn previous_word(&self) -> usize {
         self.cursor - word_span(self.draft[..self.cursor].graphemes(true).rev())
     }

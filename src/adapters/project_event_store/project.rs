@@ -31,10 +31,8 @@ pub struct Project {
     control_identity: (u64, u64),
 }
 
-/// An advisory, process-scoped Chat runtime lease. It does not own Event
-/// writes or Session facts; its only purpose is to prevent two Chat processes
-/// from driving the same project concurrently while ordinary Writer leases
-/// remain short-lived for Tool/Cache persistence.
+/// Excludes project maintenance while Chat is active. JSONL drivers share
+/// this lease and lock their individual Session streams separately.
 pub(crate) struct ProjectChatRuntimeLease {
     _lock_file: File,
 }
@@ -313,6 +311,16 @@ impl Project {
 
     /// Opens the one project-level OS advisory Event Writer lock.
     pub fn open_writer(&self) -> Result<ProjectWriter, ProjectEventStoreError> {
+        self.open_writer_with_wait(false)
+    }
+
+    /// Independent Chat processes may reach a durable boundary at the same
+    /// time. Queue on the same OS lock without replaying the operation.
+    pub(crate) fn serialized_writer(&self) -> Result<ProjectWriter, ProjectEventStoreError> {
+        self.open_writer_with_wait(true)
+    }
+
+    fn open_writer_with_wait(&self, wait: bool) -> Result<ProjectWriter, ProjectEventStoreError> {
         let lock_path = self.control_directory().join(WRITER_LOCK_FILE);
         let lock_file = OpenOptions::new()
             .create(true)
@@ -325,15 +333,21 @@ impl Project {
                 path: lock_path.clone(),
                 source,
             })?;
-        self.lock_writer_file(lock_file, lock_path)
+        self.lock_writer_file(lock_file, lock_path, wait)
     }
 
     fn lock_writer_file(
         &self,
         lock_file: File,
         lock_path: PathBuf,
+        wait: bool,
     ) -> Result<ProjectWriter, ProjectEventStoreError> {
-        match lock_file.try_lock() {
+        let acquired = if wait {
+            lock_file.lock().map_err(std::fs::TryLockError::Error)
+        } else {
+            lock_file.try_lock()
+        };
+        match acquired {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
                 return Err(ProjectEventStoreError::WriterLocked {
@@ -363,6 +377,13 @@ impl Project {
     pub(crate) fn acquire_chat_runtime_lease(
         &self,
     ) -> Result<ProjectChatRuntimeLease, ProjectEventStoreError> {
+        self.acquire_runtime_lease(false)
+    }
+
+    pub(crate) fn acquire_runtime_lease(
+        &self,
+        shared: bool,
+    ) -> Result<ProjectChatRuntimeLease, ProjectEventStoreError> {
         let lock_path = self.control_directory().join(CHAT_RUNTIME_LEASE_FILE);
         let lock_file = OpenOptions::new()
             .create(true)
@@ -375,15 +396,21 @@ impl Project {
                 path: lock_path.clone(),
                 source,
             })?;
-        self.lock_chat_runtime_file(lock_file, lock_path)
+        self.lock_chat_runtime_file(lock_file, lock_path, shared)
     }
 
     fn lock_chat_runtime_file(
         &self,
         lock_file: File,
         lock_path: PathBuf,
+        shared: bool,
     ) -> Result<ProjectChatRuntimeLease, ProjectEventStoreError> {
-        match lock_file.try_lock() {
+        let acquired = if shared {
+            lock_file.try_lock_shared()
+        } else {
+            lock_file.try_lock()
+        };
+        match acquired {
             Ok(()) => Ok(ProjectChatRuntimeLease {
                 _lock_file: lock_file,
             }),
@@ -414,7 +441,7 @@ impl Project {
                 source,
             }
         })?;
-        self.lock_writer_file(file, path)
+        self.lock_writer_file(file, path, false)
     }
 
     #[cfg(unix)]
@@ -430,7 +457,7 @@ impl Project {
                 source,
             }
         })?;
-        self.lock_chat_runtime_file(file, path)
+        self.lock_chat_runtime_file(file, path, false)
     }
 
     pub(crate) fn control_directory(&self) -> PathBuf {

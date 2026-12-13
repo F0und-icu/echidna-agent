@@ -606,37 +606,11 @@ fn decode_output_item(
                 }
                 _ => {}
             }
-            if function_call.call_id.is_empty() || function_call.name.is_empty() {
-                return Err(protocol_error(
-                    "completed function call requires non-empty `call_id` and `name`",
-                ));
-            }
-            let arguments = serde_json::from_str(&function_call.arguments).map_err(|error| {
-                let category = match error.classify() {
-                    serde_json::error::Category::Syntax => ToolArgumentErrorCategory::Syntax,
-                    serde_json::error::Category::Data => ToolArgumentErrorCategory::Data,
-                    serde_json::error::Category::Eof => ToolArgumentErrorCategory::Eof,
-                    serde_json::error::Category::Io => {
-                        return protocol_error("unexpected argument reader failure");
-                    }
-                };
-                ModelProviderError::InvalidToolArguments {
-                    diagnostic: ToolArgumentDiagnostic {
-                        category,
-                        line: error.line(),
-                        column: error.column(),
-                        arguments_bytes: function_call.arguments.len(),
-                    },
-                }
-            })?;
-
-            Ok(decoded(vec![ModelEvent::ToolCall {
-                call: ToolCall::new(
-                    ToolCallId::new(function_call.call_id),
-                    ToolName::new(function_call.name),
-                    arguments,
-                ),
-            }]))
+            Ok(decoded(vec![function_event(
+                function_call.call_id,
+                function_call.name,
+                function_call.arguments,
+            )?]))
         }
         "reasoning" => decode_reasoning_item(item, profile, opaque_scope),
         unknown => Err(protocol_error(format!(
@@ -918,7 +892,41 @@ fn decode_incomplete(profile: ResponsesWireProfile, response: Option<Value>) -> 
     }
 }
 
-fn decoded(events: Vec<ModelEvent>) -> DecodedResponsesEvent {
+pub(super) fn function_event(
+    call_id: String,
+    name: String,
+    arguments: String,
+) -> Result<ModelEvent, ModelProviderError> {
+    if call_id.is_empty() || name.is_empty() {
+        return Err(protocol_error(
+            "completed function call requires non-empty `call_id` and `name`",
+        ));
+    }
+    let arguments = serde_json::from_str(&arguments).map_err(|error| {
+        let category = match error.classify() {
+            serde_json::error::Category::Syntax => ToolArgumentErrorCategory::Syntax,
+            serde_json::error::Category::Data => ToolArgumentErrorCategory::Data,
+            serde_json::error::Category::Eof => ToolArgumentErrorCategory::Eof,
+            serde_json::error::Category::Io => {
+                return protocol_error("unexpected argument reader failure");
+            }
+        };
+        ModelProviderError::InvalidToolArguments {
+            diagnostic: ToolArgumentDiagnostic {
+                category,
+                line: error.line(),
+                column: error.column(),
+                arguments_bytes: arguments.len(),
+            },
+        }
+    })?;
+
+    Ok(ModelEvent::ToolCall {
+        call: ToolCall::new(ToolCallId::new(call_id), ToolName::new(name), arguments),
+    })
+}
+
+pub(super) fn decoded(events: Vec<ModelEvent>) -> DecodedResponsesEvent {
     DecodedResponsesEvent {
         events,
         reasoning_summaries: Vec::new(),
@@ -1010,7 +1018,7 @@ pub(super) fn subscription_http_failure(
     }
 }
 
-fn protocol_error(message: impl Into<String>) -> ModelProviderError {
+pub(super) fn protocol_error(message: impl Into<String>) -> ModelProviderError {
     ModelProviderError::ProtocolFailure {
         message: message.into(),
     }

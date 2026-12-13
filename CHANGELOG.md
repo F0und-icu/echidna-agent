@@ -5,6 +5,18 @@ changes remain available in Git history.
 
 ## Unreleased
 
+### Background sessions and model connections
+
+- Web clients on macOS and Linux can drive different JSONL Chat sessions in
+  the same project at once. The task prompt reports active Jobs and PTYs
+  so Web can retain their handles. Each session accepts a single driver. Terminal
+  Chat, Windows and destructive project maintenance retain exclusive access.
+- Pasting immediately after narrowing a terminal uses the current width and
+  keeps the draft and cursor on one row.
+- API-key providers can choose streaming Chat Completions with full messages,
+  function calls, image input, reasoning and usage. Model discovery also reads
+  `context_length` and `architecture.input_modalities` when advertised.
+
 ### Idle configuration reload
 
 - Reload model and Provider connection settings, MCP servers, request limits,

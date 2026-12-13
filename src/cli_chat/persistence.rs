@@ -15,7 +15,7 @@ pub(super) struct CachedSessionProjection {
 
 impl CachedSessionProjection {
     pub(super) fn load(project: &Project, session_id: &StreamId) -> Result<Self, ChatError> {
-        let mut writer = project.open_writer()?;
+        let mut writer = project.serialized_writer()?;
         let (store, events) = writer.open_session_projection(session_id.clone(), None)?;
         let project_events =
             crate::adapters::project_event_store::read_existing_research_events(project)?;
@@ -114,7 +114,7 @@ impl DurableChatSession {
             .lock()
             .map_err(|_| std::io::Error::other("Session projection lock poisoned"))?;
         let mut previous = cache.take();
-        let mut writer = self.project.open_writer()?;
+        let mut writer = self.project.serialized_writer()?;
         let (mut store, events) = writer.open_session_projection(
             self.session_id.clone(),
             previous.as_ref().map(|cached| &cached.cursor),

@@ -739,6 +739,25 @@ impl<'writer> JsonlEventStore<'writer> {
         next_sequence(self.last_sequence, &self.stream_id)
     }
 
+    /// Clone the open file description under the writer lease so that the
+    /// lock follows this Session after the short-lived append handle closes.
+    pub(crate) fn lock_chat_session(&self) -> Result<File, ProjectEventStoreError> {
+        let failure = |source| ProjectEventStoreError::Io {
+            operation: "lock Chat Session",
+            path: self.path.clone(),
+            source,
+        };
+        let file = self.file.try_clone().map_err(failure)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(failure(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Chat Session already has an active driver",
+            ))),
+            Err(std::fs::TryLockError::Error(error)) => Err(failure(error)),
+        }
+    }
+
     pub(crate) fn projection_cursor(&self) -> SessionStreamCursor {
         self.projection_cursor
             .as_ref()

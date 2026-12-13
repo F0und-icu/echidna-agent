@@ -47,6 +47,40 @@ fn valid_config() -> String {
 }
 
 #[test]
+fn chat_completions_validates_each_binding_before_credential_resolution() {
+    let credentials = Arc::new(RecordingCredentialSource::default());
+    let chat = valid_config().replacen(
+        "wire_api = \"responses\"",
+        "wire_api = \"chat_completions\"",
+        1,
+    );
+    let full = chat.replacen("incremental_input = true", "incremental_input = false", 1);
+    let composition = load("chat-mixed", &full, credentials.clone()).unwrap();
+    assert_eq!(
+        composition.primary_request_adapter_version().as_str(),
+        "chat-completions-http-sse-v1"
+    );
+    for invalid in [
+        chat,
+        full.replacen(
+            "tool_call = true",
+            "tool_call = true\nhosted_image_generation = true",
+            1,
+        ),
+        full.replace(
+            "credential_ref = \"CYBER_AGENT_PRIMARY_API_KEY\"",
+            "codex_subscription = { account = \"test\", auth_store = \"/tmp/auth\" }",
+        ),
+    ] {
+        assert!(matches!(
+            load("invalid-chat", &invalid, credentials.clone()),
+            Err(ProviderCompositionError::InvalidChatCompletions { .. })
+        ));
+    }
+    assert!(credentials.references().is_empty());
+}
+
+#[test]
 fn hosted_default_uses_only_the_declared_primary_and_yields_to_dedicated_images() {
     let credentials = Arc::new(RecordingCredentialSource::default());
     let declared = valid_config().replacen(

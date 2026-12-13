@@ -53,8 +53,25 @@ chmod 600 "$HOME/.config/echidna/provider.toml"
 模板中的地址和模型名是示例，窗口默认272K；按服务实际能力调整，`cp -n` 保留已有文件。
 这里的路径由命令显式传入，程序不会自动发现它。
 
-当前接入 **HTTP/SSE + Responses** 协议。Chat Completions 接口不适用。
-分开配置时，主模型和视觉模型的服务都需要支持此协议。
+主模型与独立视觉模型分别选择流式协议。保留示例中的 `binding = "http_sse"`，
+根据服务文档填写下面的字段。
+
+| 接口 | `wire_api` | 相对于 `base_url` 的请求路径 |
+| --- | --- | --- |
+| Responses | `"responses"` | `/responses` |
+| Chat Completions | `"chat_completions"` | `/chat/completions` |
+
+例如，请求地址为 `https://provider.example/v1/chat/completions` 时，
+将 [provider.toml](../examples/provider.toml) 中对应的 `base_url` 改为
+`"https://provider.example/v1"`，填写实际的模型或部署 ID 并选择 `"chat_completions"`。
+使用 `api_key` 或 `credential_ref`。订阅连接仍使用 Responses。
+
+Chat Completions 每次发送完整 `messages`，能力映射必须设置 `incremental_input = false`，
+并关闭或省略 `hosted_image_generation`。主模型需支持流式函数调用。
+按服务实际支持情况声明图片输入、JSON 输出、推理强度、窗口与用量。
+开启 `usage_reporting` 会请求 `stream_options.include_usage`。服务需要返回用量、
+完成原因及终止标记 `[DONE]`，缺失的用量不会计为零。
+未提供模型目录时可直接填写配置中的 `model` 和能力映射。
 
 ### 环境变量与密钥
 
@@ -182,8 +199,8 @@ echidna --config /absolute/path/codex.toml auth refresh --provider codex
 刷新成功后再显式执行选择命令；若刷新被永久拒绝，需要重新登录。
 `status` 只报告本地记录，不保证服务端仍接受授权。SIWC 和 API Key 保持原有流程。
 
-`auth models` / `auth select-model` 也支持 API Key 或 `credential_ref` 的标准
-Responses 服务（包括 DeepSeek）：从所选 Provider 的 `base_url` 请求 `/models`，
+`auth models` / `auth select-model` 也支持 API Key 或 `credential_ref` 的流式
+Responses 和 Chat Completions 服务。命令从所选 Provider 的 `base_url` 请求 `/models`，
 将下面的配置路径和 `--provider` 换成自己的值即可。登录、状态、刷新、退出仍仅用于订阅。
 可用交互选择器查看目录、选择模型与推理强度，并保存到当前配置：
 
@@ -199,6 +216,7 @@ echidna --config /absolute/path/codex.toml auth select-model --provider codex --
 
 目录可能没有能力字段时，可使用 `--apply-available-capabilities`：只导入
 同一次目录查询中明确提供的字段，未提供的能力保留原配置。
+目录也可以通过 `context_length` 和 `architecture.input_modalities` 声明窗口与输入类型。
 
 只换模型 ID 不会自动修改 `context_window`；模板默认按272,000规划，支持1M时需明确配置或导入。
 没有可导入窗口时，按该服务明确给出的容量填写，不要按模型名猜。

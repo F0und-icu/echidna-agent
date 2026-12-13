@@ -106,9 +106,16 @@ struct CatalogResponse {
 struct Model {
     id: String,
     name: Option<String>,
+    #[serde(alias = "context_length")]
     context_window: Option<u32>,
     input_modalities: Option<Vec<String>>,
+    architecture: Option<Architecture>,
     effort: Option<Effort>,
+}
+
+#[derive(Deserialize)]
+struct Architecture {
+    input_modalities: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -142,7 +149,12 @@ fn decode_catalog(body: &[u8]) -> Result<Vec<CatalogModel>, CatalogError> {
         if !ids.insert(model.id.clone()) {
             return Err(CatalogError::Duplicate);
         }
-        if let Some(modalities) = &model.input_modalities {
+        let input_modalities = model.input_modalities.or_else(|| {
+            model
+                .architecture
+                .and_then(|architecture| architecture.input_modalities)
+        });
+        if let Some(modalities) = &input_modalities {
             let unique: BTreeSet<_> = modalities.iter().collect();
             if modalities.is_empty()
                 || modalities.len() > 32
@@ -186,7 +198,7 @@ fn decode_catalog(body: &[u8]) -> Result<Vec<CatalogModel>, CatalogError> {
                 .collect(),
             context_window: model.context_window,
             max_context_window: None,
-            input_modalities: model.input_modalities,
+            input_modalities,
             supports_reasoning_summary_parameter: None,
             reasoning_levels_advertised: advertised,
         });

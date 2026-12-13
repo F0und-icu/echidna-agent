@@ -4,6 +4,43 @@ use super::task_context::{
 };
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn jsonl_chat_allows_independent_sessions_and_keeps_one_driver_per_stream() {
+    let root = TemporaryDirectory::new("jsonl-background");
+    initialize_project(root.path());
+    let config = write_config(root.path(), "http://127.0.0.1:1/v1");
+    let args = ["--output-format", "jsonl"];
+    let first = waiting_driver(root.path(), &config, &args);
+    let id = session_id(root.path());
+    let before = session_events(root.path(), &id);
+    let second = waiting_driver(root.path(), &config, &args);
+    assert_eq!(session_ids(root.path()).len(), 2);
+    let resume = ["--output-format", "jsonl", "--resume", id.as_str()];
+    let duplicate = run_chat(root.path(), &config, "/exit\n", &resume);
+    assert!(!duplicate.status.success());
+    let error = format!(
+        "{}{}",
+        String::from_utf8_lossy(&duplicate.stderr),
+        String::from_utf8_lossy(&duplicate.stdout)
+    );
+    assert!(error.contains("active driver"), "{error}");
+    assert_eq!(session_events(root.path(), &id), before);
+    assert!(
+        !run_chat(root.path(), &config, "/exit\n", &[])
+            .status
+            .success()
+    );
+    first.exit();
+    let after = run_chat(root.path(), &config, "/resume\n/exit\n", &resume);
+    assert!(
+        after.status.success(),
+        "{}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+    second.exit();
+}
+
 #[test]
 fn session_release_preserves_the_same_initial_facts_as_exit() {
     let mut event_types = Vec::new();

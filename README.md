@@ -76,7 +76,7 @@ Linux 构建于 Ubuntu 24.04，旧系统兼容性尚未验证。各平台启动�
 
 安装配置后，将 `ECHIDNA_BIN` 指向 CLI（例如安装器默认的 `~/.local/bin/echidna`，
 或 Release 解压出的文件）。`doctor` 只检查本地配置；提交 Chat 输入后才请求模型。
-示例配置使用标准 HTTP/SSE + Responses；其他配置方式与源码构建步骤见[接入指南](guides/setup.md)。
+示例配置使用 Responses。支持 API Key 的连接还可设置 `wire_api = "chat_completions"`，使用流式 Chat Completions。参见[接入指南](guides/setup.md)。
 
 ```sh
 ECHIDNA_BIN="$HOME/.local/bin/echidna"

@@ -4386,6 +4386,13 @@ fn switch_with_real_running_process(
             .unwrap();
         assert_eq!(events[index + 1]["type"], "input");
         assert_eq!(events[index + 1]["mode"], "task");
+        assert_eq!(events[index + 1]["active_processes"], true);
+        let last_prompt = events
+            .iter()
+            .rfind(|event| event["type"] == "input")
+            .unwrap();
+        assert_eq!(last_prompt["mode"], "task");
+        assert!(last_prompt.get("active_processes").is_none());
     }
     if reload {
         assert!(String::from_utf8_lossy(&output.stdout).contains("Model reload applied"));

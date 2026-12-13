@@ -22,7 +22,7 @@ use crate::ports::model::ModelProvider;
 
 pub(crate) use config::MediaSelections;
 pub(crate) use config::{PromptSources, RuntimeSettings};
-use config::{ProviderBinding, ProviderConfigV1, ProviderCredential, ProviderDefinition, WireApi};
+use config::{ProviderBinding, ProviderConfigV1, ProviderCredential, ProviderDefinition};
 pub(crate) use selection::{CatalogCapabilityImport, ModelSelectionError};
 pub use validation::ProviderCompositionError;
 
@@ -539,14 +539,15 @@ fn compose_provider(
             (reference, source)
         }
     };
-    match (definition.binding, definition.wire_api) {
-        (ProviderBinding::HttpSse, WireApi::Responses) => {
+    match definition.binding {
+        ProviderBinding::HttpSse => {
             let config = ResponsesHttpConfig::new(
                 &definition.base_url,
                 &definition.model,
                 credential_reference,
                 capabilities,
             )
+            .with_wire_api(definition.wire_api)
             .with_timeouts(definition.connect_timeout_ms, definition.read_timeout_ms);
             let config = match wire_profile(definition) {
                 ResponsesWireProfile::Standard => config,

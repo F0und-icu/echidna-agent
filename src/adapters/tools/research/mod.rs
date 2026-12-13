@@ -250,7 +250,7 @@ async fn execute_update(project_root: &Path, plan: ToolExecutionPlan) -> ToolExe
         Ok(project) => project,
         Err(error) => return research_failure(plan, "research_project_unavailable", error),
     };
-    let mut writer = match project.open_writer() {
+    let mut writer = match project.serialized_writer() {
         Ok(writer) => writer,
         Err(error) => return research_failure(plan, "research_writer_unavailable", error),
     };

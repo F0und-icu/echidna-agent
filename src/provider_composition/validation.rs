@@ -10,6 +10,7 @@ use super::config::{
     ProviderConfigV1, ProviderDefinition,
 };
 use crate::adapters::mcp::McpServerConfig;
+use crate::adapters::responses::WireApi;
 
 impl ProviderConfigV1 {
     pub(super) fn validate(&self) -> Result<(), ProviderCompositionError> {
@@ -331,6 +332,18 @@ impl ProviderDefinition {
             });
         }
         validate_base_url(name, &self.base_url)?;
+        if self.wire_api == WireApi::ChatCompletions {
+            let mapping = &mappings[&self.capability_mapping];
+            if self.chatgpt_subscription.is_some()
+                || self.codex_subscription.is_some()
+                || mapping.to_domain().incremental_input
+                || mapping.hosted_image_generation
+            {
+                return Err(ProviderCompositionError::InvalidChatCompletions {
+                    provider: name.to_owned(),
+                });
+            }
+        }
         match (
             self.credential_ref.as_deref(),
             self.api_key.as_ref(),
@@ -545,6 +558,10 @@ pub enum ProviderCompositionError {
     },
     #[error("Provider `{provider}` has invalid base URL: {message}")]
     InvalidBaseUrl { provider: String, message: String },
+    #[error(
+        "Provider `{provider}` Chat Completions requires an API key, incremental_input=false and hosted_image_generation=false"
+    )]
+    InvalidChatCompletions { provider: String },
     #[error(
         "Provider `{provider}` credential reference `{reference}` must be a dedicated CYBER_AGENT_*_API_KEY name"
     )]

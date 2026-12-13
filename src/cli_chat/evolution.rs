@@ -76,7 +76,7 @@ pub(super) async fn apply_checkpoint<Provider: crate::ports::model::ModelProvide
         ));
     }
     {
-        let _writer = session.project.open_writer()?;
+        let _writer = session.project.serialized_writer()?;
         store.save_revision(&accepted.binding)?;
     }
     session.with_projection(|projection, sink, stream| {
@@ -175,7 +175,7 @@ pub(super) fn apply_completed<Provider: crate::ports::model::ModelProvider + ?Si
         return Err(error);
     }
     {
-        let _writer = session.project.open_writer()?;
+        let _writer = session.project.serialized_writer()?;
         store.save_revision(&preview.binding)?;
     }
     // These stores cannot form one transaction: immutable revision first,

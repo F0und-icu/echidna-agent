@@ -122,7 +122,7 @@ impl LocalFragmentCache {
         // one Project writer authority with every other local persisted path.
         let _writer =
             self.project
-                .open_writer()
+                .serialized_writer()
                 .map_err(|source| LocalFragmentCacheError::Writer {
                     source: Box::new(source),
                 })?;

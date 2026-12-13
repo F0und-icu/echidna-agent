@@ -79,7 +79,12 @@ impl RequestOutput {
             "Full"
         };
         if let Some(stream) = &self.stream {
-            for item in value["input"]
+            let items = if value.get("messages").is_some() {
+                "messages"
+            } else {
+                "input"
+            };
+            for item in value[items]
                 .as_array_mut()
                 .expect("encoded input is an array")
             {
@@ -95,7 +100,10 @@ impl RequestOutput {
                 if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
                     for part in parts {
                         if let Some(part) = part.as_object_mut()
-                            && part.get("type").and_then(Value::as_str) == Some("input_image")
+                            && matches!(
+                                part.get("type").and_then(Value::as_str),
+                                Some("input_image" | "image_url")
+                            )
                             && part.remove("image_url").is_some()
                         {
                             part.insert("omitted".to_owned(), json!("image_payload"));
@@ -118,12 +126,19 @@ impl RequestOutput {
                 } else {
                     "full"
                 },
-                content: RequestContent {
-                    hosted_image_tool: value.get("hosted_image_tool"),
-                    input: &value["input"],
-                    instructions: &value["instructions"],
-                    previous_response_id: value.get("previous_response_id"),
-                    text: value.get("text"),
+                content: if let Some(messages) = value.get("messages") {
+                    RequestContent::ChatCompletions {
+                        messages,
+                        response_format: value.get("response_format"),
+                    }
+                } else {
+                    RequestContent::Responses {
+                        hosted_image_tool: value.get("hosted_image_tool"),
+                        input: &value["input"],
+                        instructions: &value["instructions"],
+                        previous_response_id: value.get("previous_response_id"),
+                        text: value.get("text"),
+                    }
                 },
                 omitted: &omitted,
                 truncated: false,
@@ -142,6 +157,8 @@ impl RequestOutput {
         for (key, label) in [
             ("instructions", "Instructions"),
             ("input", "Input"),
+            ("messages", "Messages"),
+            ("response_format", "Response format"),
             ("text", "Response format"),
         ] {
             if let Some(content) = value.get(key) {

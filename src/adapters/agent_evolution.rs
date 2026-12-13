@@ -77,7 +77,7 @@ impl<'a> EvolutionStore<'a> {
         if source.definition().rsi().is_none() {
             return Ok(source);
         }
-        let _writer = self.project.open_writer()?;
+        let _writer = self.project.serialized_writer()?;
         self.prepare_directories()?;
         let active = match self.active()? {
             Some(active) => active,
@@ -113,7 +113,7 @@ impl<'a> EvolutionStore<'a> {
         if binding.definition().rsi().is_none() {
             return Ok(());
         }
-        let _writer = self.project.open_writer()?;
+        let _writer = self.project.serialized_writer()?;
         self.prepare_directories()
     }
 
@@ -175,7 +175,7 @@ impl<'a> EvolutionStore<'a> {
         session_id: &StreamId,
         state: &SessionState,
     ) -> Result<Option<AgentDefinitionBinding>, EvolutionError> {
-        let _writer = self.project.open_writer()?;
+        let _writer = self.project.serialized_writer()?;
         let path = self.project.control_directory().join(pending_relative(
             binding.definition().id().as_str(),
             session_id.as_str(),
@@ -352,7 +352,7 @@ impl<'a> EvolutionStore<'a> {
         session_id: &StreamId,
         candidate: &EvolutionCandidate,
     ) -> Result<(), EvolutionError> {
-        let _writer = self.project.open_writer()?;
+        let _writer = self.project.serialized_writer()?;
         self.require_head(binding)?;
         let bytes = serde_json::to_vec(candidate).map_err(rejected)?;
         if bytes.len() > MAX_CANDIDATE_BYTES {
@@ -554,7 +554,7 @@ impl<'a> EvolutionStore<'a> {
         binding: &AgentDefinitionBinding,
         session_id: &StreamId,
     ) -> Result<(), EvolutionError> {
-        let _writer = self.project.open_writer()?;
+        let _writer = self.project.serialized_writer()?;
         self.set_active(binding)?;
         let path = self.project.control_directory().join(pending_relative(
             binding.definition().id().as_str(),
@@ -569,7 +569,7 @@ impl<'a> EvolutionStore<'a> {
     }
 
     pub(crate) fn reconcile(&self, binding: &AgentDefinitionBinding) -> Result<(), EvolutionError> {
-        let _writer = self.project.open_writer()?;
+        let _writer = self.project.serialized_writer()?;
         let active = self
             .active()?
             .ok_or_else(|| rejected("no RSI publication to reconcile"))?;
@@ -600,7 +600,7 @@ impl<'a> EvolutionStore<'a> {
         if binding.definition().rsi().is_none() {
             return Err(rejected("definition has no [rsi] opt-in"));
         }
-        let _writer = self.project.open_writer()?;
+        let _writer = self.project.serialized_writer()?;
         self.prepare_directories()?;
         self.save_revision(binding)?;
         self.set_active(binding)
