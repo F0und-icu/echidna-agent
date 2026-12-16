@@ -611,7 +611,15 @@ mod mcp_stdio_regression {
             // cleanup. Use the existing 3s startup allowance under test load;
             // startup_timeout still stalls initialize for 60s and must be killed.
             let runtime = runtime(&directory, mode, 3000);
-            assert!(runtime.discover().await.is_err(), "{mode}");
+            let Err(failure) = runtime.discover().await else {
+                panic!("{mode} unexpectedly returned a catalog");
+            };
+            if mode == "catalog_error" {
+                let cause = failure.to_string();
+                assert!(cause.contains("tools/list returned JSON-RPC error"));
+                assert!(cause.contains("-32603"));
+                assert!(cause.contains("fixture"));
+            }
             assert_reaped_and_group_stopped(&directory);
         }
     }

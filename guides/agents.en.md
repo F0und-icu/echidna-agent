@@ -32,7 +32,12 @@ against a definition that omits the remote Tool. It discovers the configured MCP
 prints `discovered_mcp_tools` even though they are currently hidden, and then performs the
 usual static binding and budget validation without a model request or persisted catalog. Copy
 the exact generated local name into `[tools]`, for example
-`mcp__fixture__0123456789abcdef0123 = "deferred"`; names cannot be wildcarded or defaulted.
+`mcp__fixture__0123456789abcdef0123 = "deferred"`. Wildcards are unsupported.
+
+The eight [project MCP controls](setup.en.md#manage-project-mcp-servers) and
+project registrations default to `deferred`. Inherited static tools still
+require exact names. Explicit `hidden` entries take precedence. Reload rejects
+a catalog that would remove a tool explicitly named by the current definition.
 
 The version-1 `agent.toml` contains:
 
@@ -42,7 +47,7 @@ The version-1 `agent.toml` contains:
 | `instructions` | Relative `persona_file`, `work_file`, and ordered `method_files`. |
 | `context.personal` / `project` | `configured` snapshots the files selected in Provider config; `none` excludes them. |
 | `context.memory` | `none`, `project`, or `agent`; Agent memory is scoped by project and stable ID. |
-| `tools` | Known built-in or exact discovered MCP names mapped to `direct`, `deferred`, or `hidden`; omitted names are Hidden, except Session-bound `context_read` defaults to Direct in Chat. Explicit declarations take precedence. Deferred tools require direct `tool_search`. |
+| `tools` | Map known built-in or exact discovered MCP names to `direct`, `deferred` or `hidden`. Omitted names are generally hidden. Chat provides bound `context_read` directly and defaults project MCP tools as described above. Explicit declarations take precedence. Deferred tools require direct `tool_search`. |
 | Optional `research` | Existing domain/phase selections and complete external prompt maps. Omission means no Research state or default Research events. |
 
 For research definitions, Direct/Deferred are baseline exposure and existing Domain/Phase

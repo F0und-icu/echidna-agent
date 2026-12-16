@@ -1,6 +1,7 @@
 # Text model plus explicitly configured HTTP or Unix stdio MCP tools.
 # This file contains no credentials. Copy it outside the repository before use.
-# Each MCP server is discovered only when `chat` starts; `doctor` remains offline.
+# Chat discovers enabled servers at startup. Use mcp_reload for a live project update.
+# See guides/setup.en.md for project registration and discovery. Doctor stays offline.
 schema_version = 1
 active_agent_profile = "default"
 # Optional exported Agent definition; relative to this configuration file.

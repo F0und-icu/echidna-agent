@@ -16,7 +16,7 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 use tokio::task::JoinHandle;
 
 use super::observation::{McpObservation, McpObserver};
-use super::rpc::{MAX_MESSAGE_BYTES, decode_message};
+use super::rpc::{MAX_MESSAGE_BYTES, decode_message, into_result};
 use super::{CompletedCall, McpError, McpServerConfig};
 use crate::domain::canonical_json::canonical_blake3_hash;
 
@@ -182,6 +182,13 @@ impl StdioClient {
         &self.identity
     }
 
+    pub(super) fn is_closed(&self) -> bool {
+        self.process
+            .lock()
+            .expect("MCP process mutex poisoned")
+            .is_none()
+    }
+
     pub(super) fn shutdown(&self) {
         let process = self
             .process
@@ -195,10 +202,15 @@ impl StdioClient {
     }
 
     pub(super) async fn initialize(&self) -> Result<(), McpError> {
-        let result = match self.request("initialize", json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"echidna","version":env!("CARGO_PKG_VERSION")}}), true).await? {
-            CompletedCall::Result(result) => result,
-            CompletedCall::Error(_) => return Err(protocol("stdio initialize returned a JSON-RPC error")),
-        };
+        let params = json!({
+            "protocolVersion":"2025-11-25",
+            "capabilities":{},
+            "clientInfo":{"name":"echidna","version":env!("CARGO_PKG_VERSION")}
+        });
+        let result = into_result(
+            "initialize",
+            self.request("initialize", params, true).await?,
+        )?;
         if result["protocolVersion"] != "2025-11-25"
             || !result
                 .get("capabilities")
@@ -217,10 +229,10 @@ impl StdioClient {
 
     pub(super) async fn list_tools(&self, cursor: Option<&str>) -> Result<Value, McpError> {
         let params = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor":cursor}));
-        match self.request("tools/list", params, true).await? {
-            CompletedCall::Result(result) => Ok(result),
-            CompletedCall::Error(_) => Err(protocol("stdio tools/list returned a JSON-RPC error")),
-        }
+        into_result(
+            "tools/list",
+            self.request("tools/list", params, true).await?,
+        )
     }
 
     pub(super) async fn call(

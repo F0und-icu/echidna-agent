@@ -15,6 +15,8 @@ mod core_memory_opaque_continuation;
 mod failed_request_capture;
 #[path = "private_cases/mcp_http.rs"]
 mod mcp_http;
+#[path = "private_cases/mcp_management.rs"]
+mod mcp_management;
 #[path = "private_cases/mcp_stdio.rs"]
 mod mcp_stdio;
 #[path = "private_cases/model_request_budget.rs"]

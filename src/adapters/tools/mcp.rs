@@ -1,4 +1,4 @@
-//! Tool-contract mapping for the fixed configured MCP HTTP Adapter.
+//! Tool-contract mapping for configured and project-managed MCP servers.
 
 use serde_json::{Value, json};
 
@@ -33,7 +33,11 @@ pub(super) fn spec(tool: &McpCatalogTool) -> Result<ToolSpec, McpError> {
     );
     Ok(ToolSpec {
         name: local_name(tool),
-        version: format!("mcp-{version}"),
+        version: if tool.project_managed {
+            format!("mcp-project-v1-{version}")
+        } else {
+            format!("mcp-{version}")
+        },
         description,
         // Keep the imported document root unchanged: a local `$ref` such as
         // `#/$defs/Entry` must continue to resolve in the remote schema.

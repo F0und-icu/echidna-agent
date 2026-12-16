@@ -1,11 +1,14 @@
-//! Fixed configured HTTP/stdio MCP tools. The Adapter owns wire DTOs,
+//! Configured and project-managed HTTP/stdio MCP tools. The Adapter owns wire DTOs,
 //! catalog bounds and header rules; the Tool bridge owns ToolSpec mapping.
 
+mod config;
 mod headers;
 mod http;
 mod lifecycle;
 pub(crate) mod observation;
+pub(crate) mod project;
 mod rpc;
+pub(crate) use config::{McpConfigError, validate_server_id, validate_timeout};
 pub(crate) use lifecycle::McpRuntime;
 #[cfg(unix)]
 mod stdio;
@@ -14,14 +17,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
 use self::headers::HeaderBinding;
 pub(crate) use self::rpc::CompletedCall;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub(crate) enum McpProtocolVersion {
     #[serde(rename = "2025-11-25")]
     Legacy20251125,
@@ -38,7 +41,7 @@ impl McpProtocolVersion {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct McpServerConfig {
     pub(crate) url: Option<String>,
@@ -119,6 +122,7 @@ const fn default_timeout_ms() -> u64 {
 
 #[derive(Clone)]
 pub(crate) struct McpCatalogTool {
+    pub(crate) project_managed: bool,
     pub(crate) server_id: String,
     pub(crate) endpoint: String,
     pub(crate) protocol_version: McpProtocolVersion,
@@ -140,6 +144,8 @@ impl McpCatalogTool {
 
 #[derive(Debug, Error)]
 pub(crate) enum McpError {
+    #[error("MCP project configuration failed: {0}")]
+    Project(String),
     #[error("MCP server `{server_id}` startup failed during {stage}: {source}")]
     Startup {
         server_id: String,

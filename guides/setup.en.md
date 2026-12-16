@@ -4,7 +4,7 @@
 
 Start commands from the repository root in one terminal; keep using `ECHIDNA_BIN` after changing to the research directory.
 
-[1. Build](#1-build) · [2. Configure a model](#2-configure-a-model) · [Environment variables and keys](#environment-variables-and-keys) · [Optional remote HTTP MCP tools](#optional-remote-http-mcp-tools) · [Local stdio MCP tools](#local-stdio-mcp-tools) · [ChatGPT subscription sign-in](#chatgpt-subscription-sign-in) · [Codex-compatible subscription sign-in](#codex-compatible-subscription-sign-in) · [One multimodal model](#one-multimodal-model) · [Separate text and vision models](#separate-text-and-vision-models) · [3. Create a research project](#3-create-a-research-project)
+[1. Build](#1-build) · [2. Configure a model](#2-configure-a-model) · [Environment variables and keys](#environment-variables-and-keys) · [Manage project MCP servers](#manage-project-mcp-servers) · [Optional remote HTTP MCP tools](#optional-remote-http-mcp-tools) · [Local stdio MCP tools](#local-stdio-mcp-tools) · [ChatGPT subscription sign-in](#chatgpt-subscription-sign-in) · [Codex-compatible subscription sign-in](#codex-compatible-subscription-sign-in) · [One multimodal model](#one-multimodal-model) · [Separate text and vision models](#separate-text-and-vision-models) · [3. Create a research project](#3-create-a-research-project)
 
 ---
 
@@ -101,6 +101,65 @@ load it in your shell and export its variables before starting. Alternatively, r
 `credential_ref` with `api_key = "…"` in your local TOML; each provider must use exactly one.
 Keep real keys and configuration outside the repository and out of Git.
 
+### Manage project MCP servers
+
+In Chat, ask the Agent to connect an installed MCP server, test it, reload it
+and list its tools. The Agent finds the eight Deferred controls through
+`tool_search` with the query `mcp server management` in an initialized project.
+There is no additional confirmation dialog or Web settings step. Register only
+trusted programs and endpoints.
+
+| Tool | Purpose |
+| --- | --- |
+| `mcp_list` | Compare registered servers, enabled flags and current connections |
+| `mcp_register` | Create or fully replace a registration. Enabled by default, with discovery before saving |
+| `mcp_test` | Test the saved settings on an isolated connection without calling business tools |
+| `mcp_enable` | Change the enabled flag with `enabled` |
+| `mcp_reload` | Apply one server by `name` or omit it to reload all |
+| `mcp_tools` | Page through the active remote names, local names and original schemas |
+| `mcp_remove` | Remove a registration or mask an inherited entry in this project |
+| `mcp_status` | Inspect saved and active versions, recent errors and pending changes |
+
+These example calls belong to a single Chat. Substitute the installed server path.
+
+```jsonl
+{"tool":"tool_search","arguments":{"query":"mcp server management"}}
+{"tool":"mcp_register","arguments":{"name":"demo-mac","scope":"project","transport":"stdio","command":"/path/to/.venv/bin/python","args":["-I","-m","demo_mcp"],"protocol_version":"2025-11-25","enabled":true}}
+{"tool":"mcp_test","arguments":{"name":"demo-mac","discover_tools":true,"timeout_ms":15000}}
+{"tool":"mcp_reload","arguments":{"name":"demo-mac","scope":"project","session":"current"}}
+{"tool":"mcp_tools","arguments":{"name":"demo-mac"}}
+{"tool":"mcp_status","arguments":{"name":"demo-mac"}}
+```
+
+After the reload batch finishes, use `tool_search` with a returned `local_name`
+or remote name. The next model request can call the activated tool. If several
+servers offer the same name, select the full `local_name` with its server ID and hash. Pass
+`next_offset` as the next page's `offset` until it is `null`. Activation lasts
+for the current turn.
+
+Check the server entry in `mcp_status`. After a successful reload, an enabled
+server should have `connection` set to `ready`, matching `active_version` and
+`config_version`, and `reload_required` set to `false`. If discovery fails,
+`last_error` records the stage and cause. Connection state reflects the last
+observation. For a fresh probe, `mcp_test` starts a separate stdio process or
+opens an HTTP connection without invoking business tools.
+
+Project settings live in `.echidna/mcp.json` or the existing `.cyber-agent`
+directory. Registration, enablement and removal stage changes. A successful
+reload keeps the current batch on its original catalog and publishes the new
+catalog for the next model request. Other running Chats retain their own
+connections until explicitly reloaded. New Chats start from the applied
+settings. If discovery or admission fails, the previous settings and clients
+remain available. Correct the staged entry before reloading again.
+Chat reports an unavailable project registration at startup and keeps the
+controls available for repair. Inherited settings and explicitly bound tool
+names still have to pass startup validation.
+
+Project stdio paths resolve from the project root. Use `transport: "http"`
+with `url` and a dedicated `credential_ref` for HTTP. Tool arguments enter
+Chat history and the project file is plain text. Keep secrets out of arguments
+and `env`. Both registration paths share the protocol rules below.
+
 ### Optional remote HTTP MCP tools
 
 Use the [MCP template](../examples/provider-mcp.toml) to declare one or more remote
@@ -123,9 +182,9 @@ export CYBER_AGENT_MCP_EXAMPLE_API_KEY='replace-with-your-MCP-key'
 
 `doctor` does not read MCP credentials or contact MCP servers. A Chat startup
 resolves each configured MCP credential once, discovers its finite tool catalog
-in configured-name order, and keeps that catalog unchanged for the process,
-including compaction and `/resume`. Remote tools begin as deferred entries and
-become available through the ordinary tool search flow. Their schemas and
+in configured-name order, and reuses the last successful catalog for compaction
+and `/resume`. Static entries follow the explicit visibility settings in the
+[Agent definition](agents.en.md). Their schemas and
 arguments are passed by value to the server; MCP output remains transport output
 until you verify it. A disconnected or incomplete remote call stops the turn
 without inventing a receipt or replaying the call.

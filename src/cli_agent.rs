@@ -126,9 +126,20 @@ pub(crate) fn run(config: Option<&Path>, command: AgentCommand) -> Result<(), Cl
             .enable_all()
             .build()
             .map_err(definition_error)?;
-        runtime
-            .block_on(composition.discover_chat_mcp())
-            .map_err(definition_error)?
+        if let Some(project) = &project {
+            runtime
+                .block_on(
+                    composition
+                        .mcp_runtime()
+                        .start_project(project, crate::adapters::mcp::project::Startup::Verify),
+                )
+                .map_err(definition_error)?;
+            composition.mcp_runtime().current_tools()
+        } else {
+            runtime
+                .block_on(composition.discover_chat_mcp())
+                .map_err(definition_error)?
+        }
     } else {
         Vec::new()
     };

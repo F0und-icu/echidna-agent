@@ -86,7 +86,13 @@ pub trait ToolExecutor: Send + Sync {
     ) -> ToolExecutionFuture<'_> {
         self.execute(plan)
     }
-    /// Returns the immutable canonical catalog. Exposure resolution is pure
+    /// Publish a prepared catalog only after all calls planned together have
+    /// settled. Fixed executors never have a replacement to publish.
+    fn publish_catalog_changes(&self) -> bool {
+        false
+    }
+
+    /// Returns the current canonical catalog. Exposure resolution is pure
     /// and never stored by the executor.
     fn catalog(&self) -> Vec<ToolSpec> {
         self.specs()

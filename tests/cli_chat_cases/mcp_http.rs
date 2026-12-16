@@ -5,6 +5,9 @@ use super::task_context::{
 use super::*;
 use echidna::domain::model::ContentItem;
 
+#[path = "mcp_management.rs"]
+mod management;
+
 const REMOTE_TOOL: &str = "remote.e2e";
 
 #[test]

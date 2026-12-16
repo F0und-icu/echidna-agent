@@ -76,7 +76,6 @@ use crate::domain::request_audit::{
 use crate::domain::research_control::{ResearchPhase, ResearchPhaseSelection};
 use crate::domain::session::{SessionError, SessionEvent, SessionLifecycle, SessionState};
 use crate::domain::tools::ToolExecutionOutcome;
-use crate::ports::tool::ToolExecutor;
 use crate::provider_composition::ProviderComposition;
 
 static NEXT_CHAT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -100,7 +99,10 @@ pub(crate) async fn run(
     // would also prevent the driver's own subsequent reads and appends.
     let shared = cfg!(unix) && display.is_some();
     let _runtime_lease = project.acquire_runtime_lease(shared)?;
-    let mut discovered_mcp = active_composition.discover_chat_mcp().await?;
+    active_composition
+        .mcp_runtime()
+        .start_project(&project, crate::adapters::mcp::project::Startup::Chat)
+        .await?;
     startup_timing.checkpoint("resume_discovery");
     let terminal_input = display.is_none() && io::stdin().is_terminal();
     let mut input_closed = false;
@@ -109,6 +111,7 @@ pub(crate) async fn run(
     let mut next_binding = None;
     'sessions: loop {
         let composition = &active_composition;
+        let discovered_mcp = composition.mcp_runtime().current_tools();
         let explicit_resume = requested_session.is_some();
         let session_id = match requested_session.take() {
             Some(session_id) => StreamId::new(session_id),
@@ -164,6 +167,12 @@ pub(crate) async fn run(
         });
 
         let tools = session.bound_tools(&discovered_mcp, composition)?;
+        drop(discovered_mcp);
+        tools.bind_mcp(
+            &project,
+            composition.mcp_runtime(),
+            session.binding.definition(),
+        );
         let mut context_cache = context::ChatContextCache::default();
         let initial_primary = composition.primary_provider_shared();
         let mut agent = AgentLoop::with_primary_context(
@@ -543,36 +552,39 @@ pub(crate) async fn run(
                         let preparation = async {
                             let discovered = if composition.mcp_changed(&candidate) {
                                 candidate
-                                    .discover_chat_mcp()
+                                    .mcp_runtime()
+                                    .start_project(
+                                        &project,
+                                        crate::adapters::mcp::project::Startup::Verify,
+                                    )
                                     .await
-                                    .map_err(|error| error.to_string())?
+                                    .map_err(|error| error.to_string())?;
+                                candidate.mcp_runtime().current_tools()
                             } else {
-                                discovered_mcp.clone()
+                                composition.mcp_runtime().current_tools()
                             };
                             let candidate_tools = session
                                 .bound_tools(&discovered, &candidate)
                                 .map_err(|error| error.to_string())?;
-                            session
-                                .binding
-                                .definition()
-                                .validate_for_catalog(&candidate_tools.catalog())
+                            // Model preflight resolves the scoped runtime tools.
+                            // Only remote bindings also require hidden names to survive.
+                            tools
+                                .validate_mcp_replacement(&candidate_tools)
                                 .map_err(|error| error.to_string())?;
-                            Ok::<_, String>((discovered, candidate_tools))
+                            Ok::<_, String>(candidate_tools)
                         }
                         .await;
                         match preparation {
-                            Ok((discovered, candidate_tools)) => session
+                            Ok(candidate_tools) => session
                                 .replace_provider_session(&agent, &candidate, &candidate_tools)?
-                                .map(|replacement| {
-                                    (candidate, discovered, candidate_tools, replacement)
-                                }),
+                                .map(|replacement| (candidate, candidate_tools, replacement)),
                             Err(error) => Err(error),
                         }
                     }
                     Err(error) => Err(error),
                 };
                 let (status, message) = match candidate {
-                    Ok((candidate, discovered, candidate_tools, replacement)) => {
+                    Ok((candidate, candidate_tools, replacement)) => {
                         tools.set_window_policy(candidate_tools.window_policy());
                         agent.replace_primary_provider(
                             candidate.primary_provider_shared(),
@@ -588,9 +600,13 @@ pub(crate) async fn run(
                         );
                         tools.replace_mcp_from(&candidate_tools);
                         tools.replace_media_from(&candidate_tools);
-                        discovered_mcp = discovered;
                         agent.queue_prompt_composition(replacement.prompt);
                         active_composition.install_model_composition(candidate);
+                        tools.bind_mcp(
+                            &project,
+                            active_composition.mcp_runtime(),
+                            session.binding.definition(),
+                        );
                         (
                             "applied",
                             "Model and runtime configuration applied; ProviderSession replaced.",
@@ -761,8 +777,13 @@ pub(crate) async fn run(
                     continue;
                 };
                 session.new_generic_sampling = false;
-                let (state, provider_session, resumed, validation, mut capacity_required) =
-                    session.start_or_resume(true, composition, false, &discovered_mcp)?;
+                let (state, provider_session, resumed, validation, mut capacity_required) = session
+                    .start_or_resume(
+                        true,
+                        composition,
+                        false,
+                        &composition.mcp_runtime().current_tools(),
+                    )?;
                 let validation = validation.as_ref().map(|facts| facts.context());
                 agent.resume_from_session(&state, provider_session, validation.as_ref())?;
                 let current = session.refresh_context(&mut context_cache, &tools)?;
@@ -810,6 +831,7 @@ pub(crate) async fn run(
                     continue;
                 }
                 session.validate_stopped_runtime(&agent)?;
+                let discovered_mcp = composition.mcp_runtime().current_tools();
                 if let Some(path) = line.strip_prefix("/agent use ") {
                     let path = path.trim();
                     if path.is_empty() {
@@ -912,6 +934,11 @@ pub(crate) async fn run(
                 )?);
                 agent.resume_from_session(&state, provider_session, validation.as_ref())?;
                 session.set_binding(candidate_session.binding)?;
+                tools.bind_mcp(
+                    &project,
+                    composition.mcp_runtime(),
+                    session.binding.definition(),
+                );
                 disposition = resumed;
                 context_cache = context::ChatContextCache::default();
                 console_println!(
@@ -1474,7 +1501,6 @@ pub(crate) async fn run(
                 end_answer: &end_answer,
                 composition,
                 tools: &tools,
-                discovered_mcp: &discovered_mcp,
                 task: &improvement_task,
                 history_start: improvement_history_start,
                 no_pending_images: pending_images.is_empty() && pending_audio.is_empty(),
@@ -1544,7 +1570,6 @@ pub(crate) async fn run(
                             signal_cancellation.clone(),
                             &audit_context,
                             composition,
-                            &discovered_mcp,
                         ),
                         &signal_cancellation,
                         lines,
@@ -1558,7 +1583,6 @@ pub(crate) async fn run(
                         &mut agent,
                         &tools,
                         composition,
-                        &discovered_mcp,
                         pending_images.is_empty() && pending_audio.is_empty(),
                     )? {
                         disposition = SessionDisposition::Resumed;

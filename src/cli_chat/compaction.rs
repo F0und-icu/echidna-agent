@@ -31,7 +31,6 @@ pub(super) struct AutomaticToolBatchCompaction<'a> {
     pub(super) end_answer: &'a dyn Fn(),
     pub(super) composition: &'a crate::provider_composition::ProviderComposition,
     pub(super) tools: &'a ToolRegistry,
-    pub(super) discovered_mcp: &'a [crate::adapters::mcp::McpCatalogTool],
     pub(super) task: &'a str,
     pub(super) history_start: usize,
     pub(super) no_pending_images: bool,
@@ -97,7 +96,6 @@ impl<Provider: ModelProvider + ?Sized>
                     self.request.cancellation.clone(),
                     self.request.audit,
                     self.composition,
-                    self.discovered_mcp,
                     crate::app::agent_loop::ImprovementBoundary::ToolBatch(active),
                     &mut accepted,
                 )

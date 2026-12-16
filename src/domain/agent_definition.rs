@@ -441,6 +441,10 @@ impl AgentDefinition {
         &self.context
     }
 
+    pub(crate) fn declares_tool(&self, name: &ToolName) -> bool {
+        self.tools.exposures.contains_key(name)
+    }
+
     pub fn research(&self) -> Option<&AgentResearchDefinition> {
         self.research.as_ref()
     }
@@ -539,6 +543,9 @@ impl AgentDefinition {
                             .copied()
                             .unwrap_or_else(|| {
                                 if spec.name.as_str() == "context_read"
+                                    || spec.version == "native-mcp-v1"
+                                    || (spec.version.starts_with("mcp-project-v1-")
+                                        && spec.name.as_str().starts_with("mcp__"))
                                     || (spec.version == "native-media-v1"
                                         && matches!(
                                             spec.name.as_str(),

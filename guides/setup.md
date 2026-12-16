@@ -4,7 +4,7 @@
 
 命令按仓库根目录起步，并在同一终端中执行；进入研究目录后继续使用 `ECHIDNA_BIN`。
 
-[1. 构建](#1-构建) · [2. 配置模型](#2-配置模型) · [环境变量与密钥](#环境变量与密钥) · [可选远程 HTTP MCP 工具](#可选远程-http-mcp-工具) · [可选本地 stdio MCP 工具](#可选本地-stdio-mcp-工具) · [ChatGPT 订阅登录](#chatgpt-订阅登录) · [Codex 兼容订阅登录](#codex-兼容订阅登录) · [单个多模态模型](#单个多模态模型) · [文本与视觉模型分开配置](#文本与视觉模型分开配置) · [3. 建立研究项目](#3-建立研究项目)
+[1. 构建](#1-构建) · [2. 配置模型](#2-配置模型) · [环境变量与密钥](#环境变量与密钥) · [项目内管理 MCP](#项目内管理-mcp) · [可选远程 HTTP MCP 工具](#可选远程-http-mcp-工具) · [可选本地 stdio MCP 工具](#可选本地-stdio-mcp-工具) · [ChatGPT 订阅登录](#chatgpt-订阅登录) · [Codex 兼容订阅登录](#codex-兼容订阅登录) · [单个多模态模型](#单个多模态模型) · [文本与视觉模型分开配置](#文本与视觉模型分开配置) · [3. 建立研究项目](#3-建立研究项目)
 
 ---
 
@@ -93,6 +93,56 @@ export CYBER_AGENT_VISION_API_KEY='replace-with-your-vision-key'
 也可以在本地 TOML 中用 `api_key = "…"` 替换 `credential_ref`；每个 Provider 必须且只能选择一种。
 真实密钥及配置保存在仓库之外，不要提交到 Git。
 
+### 项目内管理 MCP
+
+在已初始化项目的 Chat 中，Agent 可以用 `tool_search` 搜索 `mcp server management`，找到八个延迟加载的管理工具。
+例如，可以直接说“将已安装的本地 MCP 服务接入当前项目，测试并重载，然后列出它的工具”。
+管理操作不需要打开 Web 设置页，也没有额外的确认弹窗。请只注册可信的可执行文件和地址。
+
+| 工具 | 用途 |
+| --- | --- |
+| `mcp_list` | 对照项目登记、启用状态和本会话中的连接 |
+| `mcp_register` | 新增或完整替换同名配置。默认启用，保存前先验证连接和目录 |
+| `mcp_test` | 用独立连接测试保存的配置，不执行业务调用 |
+| `mcp_enable` | 用 `enabled` 暂停或重新启用服务 |
+| `mcp_reload` | 应用指定 `name` 的修改。省略名称则重载全部服务 |
+| `mcp_tools` | 分页查看当前目录的远端原名、本地名和输入输出 Schema |
+| `mcp_remove` | 删除项目登记。对继承的条目只在本项目中屏蔽 |
+| `mcp_status` | 查看配置版本、运行版本、最近错误和是否还需重载 |
+
+下面是同一个 Chat 中的原生工具调用示例。请把路径换成已安装的服务程序。
+
+```jsonl
+{"tool":"tool_search","arguments":{"query":"mcp server management"}}
+{"tool":"mcp_register","arguments":{"name":"demo-mac","scope":"project","transport":"stdio","command":"/path/to/.venv/bin/python","args":["-I","-m","demo_mcp"],"protocol_version":"2025-11-25","enabled":true}}
+{"tool":"mcp_test","arguments":{"name":"demo-mac","discover_tools":true,"timeout_ms":15000}}
+{"tool":"mcp_reload","arguments":{"name":"demo-mac","scope":"project","session":"current"}}
+{"tool":"mcp_tools","arguments":{"name":"demo-mac"}}
+{"tool":"mcp_status","arguments":{"name":"demo-mac"}}
+```
+
+重载所在的批次结束后，用 `tool_search` 搜索 `mcp_tools` 返回的 `local_name`
+或远端原名。模型在下一次请求中即可调用已激活的工具。多个服务提供同名工具时，
+用包含服务名和哈希的完整 `local_name` 精确选择。分页时，把 `next_offset`
+传给下一次的 `offset`，直到其值为 `null`。每轮对话重新搜索所需的延迟工具。
+
+可在 `mcp_status` 的对应服务条目中核对结果。启用的服务生效后，`connection`
+应为 `ready`，`active_version` 与 `config_version` 相同，`reload_required`
+为 `false`。重载失败时，`last_error` 会保留失败阶段和具体原因。连接状态来自
+上次观察，实时探测请用 `mcp_test`。探测会启动独立的 stdio 进程或建立 HTTP
+连接，不调用服务的业务工具。
+
+项目设置保存在 `.echidna/mcp.json`，旧项目沿用 `.cyber-agent`。注册、启停、
+删除先保存为待应用修改。重载成功后，当前批次仍用原目录，下一次模型请求使用新目录。
+其他正在运行的会话保持原连接，显式重载后才会切换。新 Chat 读取上次生效的配置。
+重载失败时旧连接和生效配置保持不变，可以修正待应用的配置再重载。
+若已注册的项目服务在下次启动时不可用，Chat 会报告故障，仍可通过管理工具修复。
+继承的静态配置和 Agent 显式绑定仍需通过启动校验。
+
+项目级 stdio 的相对路径以项目根目录为准。HTTP 使用 `transport: "http"` 和
+`url`，认证使用下节的专用 `credential_ref`。工具参数会进入会话历史，项目配置是
+明文文件，切勿在参数或 `env` 中填写密钥。静态配置和项目配置共用下述协议约束。
+
 ### 可选远程 HTTP MCP 工具
 
 使用 [MCP 模板](../examples/provider-mcp.toml)，在 `mcp_servers` 下声明一个或多个远程
@@ -112,8 +162,8 @@ export CYBER_AGENT_MCP_EXAMPLE_API_KEY='replace-with-your-MCP-key'
 ```
 
 `doctor` 不读取 MCP 凭据，也不会连接 MCP 服务器。Chat 启动时会按配置名顺序各解析
-一次凭据并发现有限工具目录；该目录在本进程内保持不变，压缩和 `/resume` 也复用它。
-远程工具初始为延迟项，通过已有工具搜索流程暴露。它们的 schema 与参数按值传给服务端，
+一次凭据并发现有限工具目录。压缩和 `/resume` 会复用最近一次成功加载的目录。
+静态配置中的远程工具遵循 [Agent 定义](agents.md) 的显式可见性。它们的 schema 与参数按值传给服务端，
 MCP 输出在核验前仍只是传输输出。远端断线或结果不完整会停止本轮，不会虚构收据或重放调用。
 
 ### 可选本地 stdio MCP 工具

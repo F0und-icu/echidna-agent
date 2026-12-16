@@ -30,7 +30,11 @@ Tool 声明时，先对尚未声明该远程 Tool 的定义运行 `agent inspect
 该命令只发现一次已配置的 MCP 目录，即使工具当前隐藏也会输出
 `discovered_mcp_tools`，随后继续进行原有静态绑定和预算验证；它不会发起模型请求或
 持久化目录。将输出中的精确本地名称写入 `[tools]`，例如
-`mcp__fixture__0123456789abcdef0123 = "deferred"`；不支持通配符或默认规则。
+`mcp__fixture__0123456789abcdef0123 = "deferred"`。不支持通配符。
+
+[项目 MCP 管理](setup.md#项目内管理-mcp)的八个原生工具和项目内注册的业务工具默认
+为 `deferred`，可以直接搜索。静态配置中继承的工具仍按精确名称声明。
+显式 `hidden` 仍然生效。若重载将删除当前定义中显式声明的工具，重载会被拒绝。
 
 定义目录的 `agent.toml` 使用 `schema_version = 1`：
 
@@ -40,7 +44,7 @@ Tool 声明时，先对尚未声明该远程 Tool 的定义运行 `agent inspect
 | `instructions` | `persona_file`、`work_file`、有序 `method_files`；路径相对定义目录。 |
 | `context.personal` / `project` | `configured` 加载 Provider 配置指定的指导文件；`none` 不加载。 |
 | `context.memory` | `none`、`project` 或 `agent`；Agent 记忆按项目和稳定 `id` 隔离。 |
-| `tools` | 已知内置工具或精确发现的 MCP 名称的 `direct`、`deferred`、`hidden`；省略即 Hidden，但 Chat 的已绑定 `context_read` 默认 Direct。显式声明优先，延迟工具要求直接提供 `tool_search`。 |
+| `tools` | 已知内置工具或精确发现的 MCP 名称可设为 `direct`、`deferred` 或 `hidden`。未声明的工具通常隐藏。Chat 默认直接提供已绑定的 `context_read`，项目 MCP 按上文处理。显式声明优先，延迟工具要求直接提供 `tool_search`。 |
 | 可选 `research` | 研究领域、阶段及完整的外部指导文件映射；省略后没有研究状态或默认研究事件。 |
 
 研究定义的 Direct/Deferred 是基础可见性，现有 Domain/Phase 规则可进一步调整；

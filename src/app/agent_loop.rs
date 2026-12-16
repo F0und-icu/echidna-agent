@@ -1105,7 +1105,7 @@ where
         self.next_turn_sequence += 1;
         let turn_id = TurnId::new(format!("turn:{}", self.next_turn_sequence));
         let mut deferred_activations = DeferredActivationSet::default();
-        let unactivated_tool_plan = self
+        let mut unactivated_tool_plan = self
             .tools
             .resolve_tool_plan(&self.active_tool_exposure_plan, &deferred_activations)?;
         let mut selected_plan_hash = None;
@@ -1614,7 +1614,19 @@ where
                     &mut record_execution,
                     &mut durability,
                 )
-                .await?;
+                .await;
+            // Calls in this batch must use the catalog which planned them.
+            // Even a later persistence error must not strand an applied reload.
+            if self.tools.publish_catalog_changes() {
+                self.active_tool_exposure_plan = self
+                    .prompt_composition
+                    .tool_exposure_for_catalog(&self.tools.catalog())?;
+                unactivated_tool_plan = self.tools.resolve_tool_plan(
+                    &self.active_tool_exposure_plan,
+                    &DeferredActivationSet::default(),
+                )?;
+            }
+            let scheduled = scheduled?;
             for execution in &scheduled.executions {
                 deferred_activations
                     .apply_search_result(&execution.result, sampling_step.resolved_tool_plan())?;

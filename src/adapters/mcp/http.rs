@@ -82,7 +82,7 @@ impl McpClient {
                 None,
             )
             .await?;
-        let result = into_result(result)?;
+        let result = into_result("initialize", result)?;
         if result.get("protocolVersion").and_then(Value::as_str) != Some(self.protocol.as_str())
             || !result
                 .get("capabilities")
@@ -105,15 +105,10 @@ impl McpClient {
         if let Some(cursor) = cursor {
             params.insert("cursor".to_owned(), Value::String(cursor.to_owned()));
         }
-        match self
+        let reply = self
             .request("tools/list", Value::Object(params), None)
-            .await?
-        {
-            CompletedCall::Result(result) => Ok(result),
-            CompletedCall::Error(error) => Err(McpError::Catalog {
-                message: format!("tools/list returned JSON-RPC error: {error}"),
-            }),
-        }
+            .await?;
+        into_result("tools/list", reply)
     }
 
     pub(super) async fn call(

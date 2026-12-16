@@ -37,9 +37,34 @@ pub(crate) fn replace_durable_file(
     destination: &Path,
     bytes: &[u8],
 ) -> Result<(), ProjectEventStoreError> {
+    replace_with_permissions(destination, bytes, preserve_existing_permissions)
+}
+
+/// Project launch settings may include explicit child environment values.
+/// Restrict the temporary file before writing any of those bytes.
+pub(crate) fn replace_private_durable_file(
+    destination: &Path,
+    bytes: &[u8],
+) -> Result<(), ProjectEventStoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        replace_with_permissions(destination, bytes, |_, file| {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+        })
+    }
+    #[cfg(not(unix))]
+    replace_durable_file(destination, bytes)
+}
+
+fn replace_with_permissions(
+    destination: &Path,
+    bytes: &[u8],
+    permissions: fn(&Path, &File) -> io::Result<()>,
+) -> Result<(), ProjectEventStoreError> {
     let parent = destination_parent(destination)?;
     let (mut temporary_file, temporary_path) = create_durable_temporary_file(parent)?;
-    if let Err(source) = preserve_existing_permissions(destination, &temporary_file) {
+    if let Err(source) = permissions(destination, &temporary_file) {
         drop(temporary_file);
         remove_durable_temporary_file_best_effort(&temporary_path);
         return Err(ProjectEventStoreError::Io {

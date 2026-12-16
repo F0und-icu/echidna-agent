@@ -9,7 +9,7 @@ use super::config::{
     AgentProfileDefinition, CapabilityMappingDefinition, PROVIDER_CONFIG_SCHEMA_VERSION,
     ProviderConfigV1, ProviderDefinition,
 };
-use crate::adapters::mcp::McpServerConfig;
+use crate::adapters::mcp::McpConfigError;
 use crate::adapters::responses::WireApi;
 
 impl ProviderConfigV1 {
@@ -78,7 +78,15 @@ impl ProviderConfigV1 {
             self.agent_model_profile(name)?;
         }
         for (id, server) in &self.mcp_servers {
-            validate_mcp_server(id, server)?;
+            server.validate(id).map_err(|error| match error {
+                McpConfigError::Invalid(message) => ProviderCompositionError::InvalidMcpServer {
+                    server: id.clone(),
+                    message,
+                },
+                McpConfigError::Timeout { field } => {
+                    ProviderCompositionError::InvalidTimeout { field }
+                }
+            })?;
         }
         Ok(())
     }
@@ -189,117 +197,6 @@ impl ProviderConfigV1 {
         }
         Ok(())
     }
-}
-
-fn validate_mcp_server(id: &str, server: &McpServerConfig) -> Result<(), ProviderCompositionError> {
-    if !(1..=32).contains(&id.len())
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-    {
-        return Err(ProviderCompositionError::InvalidMcpServer {
-            server: id.to_owned(),
-            message: "server id must contain 1..32 ASCII letters, digits, underscores, or hyphens"
-                .to_owned(),
-        });
-    }
-    let invalid = |message: &str| ProviderCompositionError::InvalidMcpServer {
-        server: id.to_owned(),
-        message: message.to_owned(),
-    };
-    match (&server.url, &server.command) {
-        (Some(url), None) => {
-            if server.args.is_some() || server.env.is_some() || server.cwd.is_some() {
-                return Err(invalid("args, env and cwd require a stdio command"));
-            }
-            let url = reqwest::Url::parse(url).map_err(|error| {
-                ProviderCompositionError::InvalidMcpServer {
-                    server: id.to_owned(),
-                    message: error.to_string(),
-                }
-            })?;
-            if !matches!(url.scheme(), "http" | "https")
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                return Err(ProviderCompositionError::InvalidMcpServer {
-                    server: id.to_owned(),
-                    message:
-                        "expected an absolute http(s) URL without credentials, query, or fragment"
-                            .to_owned(),
-                });
-            }
-        }
-        (None, Some(command)) => {
-            if !cfg!(unix) {
-                return Err(invalid("stdio MCP requires Unix"));
-            }
-            if server.protocol_version != crate::adapters::mcp::McpProtocolVersion::Legacy20251125 {
-                return Err(invalid("stdio MCP supports only protocol 2025-11-25"));
-            }
-            if server.credential_ref.is_some() {
-                return Err(invalid(
-                    "credential_ref is HTTP-only; use explicit stdio env",
-                ));
-            }
-            if command.as_os_str().is_empty()
-                || command.as_os_str().as_encoded_bytes().contains(&0)
-                || server.args.iter().flatten().any(|arg| arg.contains('\0'))
-                || server.env.iter().flatten().any(|(key, value)| {
-                    key.is_empty() || key.contains(['=', '\0']) || value.contains('\0')
-                })
-                || server.cwd.as_ref().is_some_and(|cwd| {
-                    cwd.as_os_str().is_empty() || cwd.as_os_str().as_encoded_bytes().contains(&0)
-                })
-            {
-                return Err(invalid(
-                    "stdio command, arguments, environment or cwd are invalid",
-                ));
-            }
-        }
-        _ => return Err(invalid("select exactly one MCP url or command")),
-    }
-    if server.timeout_ms == 0 || server.timeout_ms > 86_400_000 {
-        return Err(ProviderCompositionError::InvalidTimeout {
-            field: "mcp_servers.timeout_ms",
-        });
-    }
-    if server
-        .startup_timeout_ms
-        .is_some_and(|timeout| timeout == 0 || timeout > 86_400_000)
-    {
-        return Err(ProviderCompositionError::InvalidTimeout {
-            field: "mcp_servers.startup_timeout_ms",
-        });
-    }
-    if let Some(reference) = &server.credential_ref {
-        let Some(name) = reference
-            .strip_prefix("CYBER_AGENT_MCP_")
-            .and_then(|name| name.strip_suffix("_API_KEY"))
-        else {
-            return Err(ProviderCompositionError::InvalidMcpServer {
-                server: id.to_owned(),
-                message:
-                    "credential_ref must use the dedicated CYBER_AGENT_MCP_*_API_KEY namespace"
-                        .to_owned(),
-            });
-        };
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-        {
-            return Err(ProviderCompositionError::InvalidMcpServer {
-                server: id.to_owned(),
-                message:
-                    "credential_ref must use the dedicated CYBER_AGENT_MCP_*_API_KEY namespace"
-                        .to_owned(),
-            });
-        }
-    }
-    Ok(())
 }
 
 impl ProviderDefinition {

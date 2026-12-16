@@ -39,8 +39,7 @@ pub struct ProviderComposition {
     prompt_sources: PromptSources,
     agent_definition_path: Option<std::path::PathBuf>,
     runtime: RuntimeSettings,
-    mcp: McpRuntime,
-    mcp_config: std::collections::BTreeMap<String, crate::adapters::mcp::McpServerConfig>,
+    mcp: Arc<McpRuntime>,
     media_bindings: crate::adapters::tools::MediaBindings,
     media_selection: MediaSelections,
 
@@ -215,7 +214,7 @@ impl ProviderComposition {
     }
 
     pub(crate) fn mcp_changed(&self, candidate: &Self) -> bool {
-        self.mcp_config != candidate.mcp_config
+        self.mcp.servers != candidate.mcp.servers
     }
 
     pub(crate) fn media_bindings(&self) -> crate::adapters::tools::MediaBindings {
@@ -231,13 +230,16 @@ impl ProviderComposition {
     }
 
     pub(crate) fn mcp_server_ids(&self) -> Vec<String> {
-        self.mcp_config.keys().cloned().collect()
+        self.mcp.session().connections.keys().cloned().collect()
+    }
+
+    pub(crate) fn mcp_runtime(&self) -> &Arc<McpRuntime> {
+        &self.mcp
     }
 
     pub(crate) fn install_model_composition(&mut self, mut candidate: Self) {
         if self.mcp_changed(&candidate) {
             std::mem::swap(&mut self.mcp, &mut candidate.mcp);
-            self.mcp_config = candidate.mcp_config.clone();
         }
         self.agent_profile = candidate.agent_profile;
         self.primary = candidate.primary;
@@ -313,7 +315,6 @@ impl ProviderComposition {
         debug: bool,
     ) -> Result<Self, ProviderCompositionError> {
         let config = config.0;
-        let mcp_config = config.mcp_servers.clone();
         let prompt_sources = config.prompts.clone();
         let agent_definition_path = config.agent_definition_path().map(Path::to_path_buf);
         let mcp = McpRuntime::new(config.mcp_servers.clone(), Arc::clone(&credential_source))
@@ -440,8 +441,7 @@ impl ProviderComposition {
             prompt_sources,
             agent_definition_path,
             runtime: config.runtime,
-            mcp,
-            mcp_config,
+            mcp: Arc::new(mcp),
             media_bindings,
             media_selection,
 

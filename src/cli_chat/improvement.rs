@@ -69,7 +69,6 @@ pub(super) async fn after_completed<Provider: ModelProvider + ?Sized>(
     cancellation: AgentCancellation,
     audit_context: &RequestAuditRunContext,
     composition: &ProviderComposition,
-    discovered_mcp: &[crate::adapters::mcp::McpCatalogTool],
 ) -> Result<(), ChatError> {
     let mut accepted = None;
     assess(
@@ -84,7 +83,6 @@ pub(super) async fn after_completed<Provider: ModelProvider + ?Sized>(
         cancellation,
         audit_context,
         composition,
-        discovered_mcp,
         ImprovementBoundary::CompletedTurn,
         &mut accepted,
     )
@@ -104,7 +102,6 @@ pub(super) async fn assess<Provider: ModelProvider + ?Sized>(
     cancellation: AgentCancellation,
     audit_context: &RequestAuditRunContext,
     composition: &ProviderComposition,
-    discovered_mcp: &[crate::adapters::mcp::McpCatalogTool],
     boundary: ImprovementBoundary<'_>,
     accepted: &mut Option<AcceptedImprovement>,
 ) -> Result<(), ChatError> {
@@ -376,7 +373,11 @@ pub(super) async fn assess<Provider: ModelProvider + ?Sized>(
         session.session_id.clone(),
         trial.clone(),
     )?;
-    if let Err(error) = trial_session.preflight_binding(&state, composition, discovered_mcp) {
+    if let Err(error) = trial_session.preflight_binding(
+        &state,
+        composition,
+        &composition.mcp_runtime().current_tools(),
+    ) {
         if evolution::is_budget_error(&error) {
             session.finish_improvement(
                 &attempt,

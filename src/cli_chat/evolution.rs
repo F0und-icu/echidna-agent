@@ -1,7 +1,6 @@
 //! The fixed normal-completion RSI boundary; never runs during recovery.
 
 use crate::adapters::agent_evolution::{EvolutionError, EvolutionStore};
-use crate::adapters::mcp::McpCatalogTool;
 use crate::adapters::tools::ToolRegistry;
 use crate::app::agent_loop::AgentLoop;
 use crate::provider_composition::ProviderComposition;
@@ -134,7 +133,6 @@ pub(super) fn apply_completed<Provider: crate::ports::model::ModelProvider + ?Si
     agent: &mut AgentLoop<'_, '_, Provider, ToolRegistry>,
     tools: &ToolRegistry,
     composition: &ProviderComposition,
-    discovered_mcp: &[McpCatalogTool],
     no_pending_images: bool,
 ) -> Result<bool, ChatError> {
     if session.binding.definition().rsi().is_none() {
@@ -167,7 +165,8 @@ pub(super) fn apply_completed<Provider: crate::ports::model::ModelProvider + ?Si
         session.session_id.clone(),
         candidate,
     )?;
-    if let Err(error) = preview.preflight_binding(&state, composition, discovered_mcp) {
+    let discovered_mcp = composition.mcp_runtime().current_tools();
+    if let Err(error) = preview.preflight_binding(&state, composition, &discovered_mcp) {
         if is_budget_error(&error) {
             console_eprintln!("[RSI rejected] preflight: {error}; candidate retained.");
             return Ok(false);
@@ -182,7 +181,7 @@ pub(super) fn apply_completed<Provider: crate::ports::model::ModelProvider + ?Si
     // durable Session transition second, publication pointer third. A later
     // failure is fatal and keeps the pending file for explicit reconciliation.
     let (state, provider_session, _, facts, capacity_required) =
-        preview.start_or_resume(true, composition, true, discovered_mcp)?;
+        preview.start_or_resume(true, composition, true, &discovered_mcp)?;
     if capacity_required {
         return Err(ChatError::CompactionNotUseful);
     }

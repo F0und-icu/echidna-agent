@@ -10,6 +10,7 @@ mod filesystem;
 mod http_request;
 mod job;
 mod mcp;
+mod mcp_management;
 mod media;
 mod memory;
 mod operation_time;
@@ -64,6 +65,7 @@ enum BuiltinTool {
     Memory(memory::Tool),
     Research(research::Tool),
     Media(media::Tool),
+    McpManagement(mcp_management::Tool),
     SearchFiles,
     ReadOutput,
     ContextRead,
@@ -88,6 +90,7 @@ pub struct ToolRegistry {
     project_root: PathBuf,
     control_directory_name: &'static str,
     tools: std::sync::RwLock<BTreeMap<ToolName, RegisteredTool>>,
+    mcp_management: std::sync::RwLock<Option<Arc<mcp_management::Binding>>>,
     jobs: job::BackgroundJobs,
     ptys: pty::PtySessions,
     active_leases: ActiveProcessLeases,
@@ -196,6 +199,7 @@ impl ToolRegistry {
             project_root,
             control_directory_name: Project::DEFAULT_CONTROL_DIRECTORY,
             tools: std::sync::RwLock::new(tools),
+            mcp_management: std::sync::RwLock::new(None),
             jobs: job::BackgroundJobs::new(),
             ptys: pty::PtySessions::new(),
             active_leases: ActiveProcessLeases::new(),
@@ -300,6 +304,13 @@ impl ToolRegistry {
     pub(crate) fn with_project(mut self, project: &Project) -> Self {
         self.project_root = project.root().to_path_buf();
         self.control_directory_name = project.control_directory_name();
+        let tools = self.tools.get_mut().expect("tool catalog lock poisoned");
+        for tool in mcp_management::Tool::ALL {
+            tools.insert(
+                ToolName::new(tool.name()),
+                RegisteredTool::Builtin(BuiltinTool::McpManagement(tool)),
+            );
+        }
         self
     }
 
@@ -338,6 +349,13 @@ impl ToolRegistry {
 
     fn register_mcp(&mut self, discovered: &[McpCatalogTool]) -> Result<(), McpError> {
         let tools = self.tools.get_mut().expect("tool catalog lock poisoned");
+        Self::insert_mcp(tools, discovered)
+    }
+
+    fn insert_mcp(
+        tools: &mut BTreeMap<ToolName, RegisteredTool>,
+        discovered: &[McpCatalogTool],
+    ) -> Result<(), McpError> {
         for tool in discovered {
             let spec = mcp::spec(tool)?;
             let name = spec.name.clone();
@@ -470,6 +488,22 @@ impl ToolRegistry {
 }
 
 impl ToolExecutor for ToolRegistry {
+    fn publish_catalog_changes(&self) -> bool {
+        let Some(binding) = self.mcp_binding() else {
+            return false;
+        };
+        let Some(next) = binding
+            .prepared
+            .lock()
+            .expect("MCP catalog mutex poisoned")
+            .take()
+        else {
+            return false;
+        };
+        *self.tools.write().expect("tool catalog lock poisoned") = next;
+        true
+    }
+
     fn live_processes(&self) -> Option<Vec<crate::domain::tools::LiveProcessObservation>> {
         use crate::domain::tools::LiveProcessObservation;
         let mut observed = self
@@ -621,7 +655,11 @@ impl ToolRegistry {
                 ));
             };
             if let RegisteredTool::Mcp { tool, .. } = tool {
-                return mcp::execute(&tool, plan).await;
+                let result = mcp::execute(&tool, plan).await;
+                if let Some(binding) = self.mcp_binding() {
+                    binding.record_call(&tool, &result);
+                }
+                return result;
             }
             let RegisteredTool::Builtin(tool) = tool else {
                 unreachable!("registered tool is builtin or MCP")
@@ -697,6 +735,7 @@ impl BuiltinTool {
             Self::Memory(tool) => tool.name(),
             Self::Research(tool) => tool.name(),
             Self::Media(tool) => tool.name(),
+            Self::McpManagement(tool) => tool.name(),
             Self::SearchFiles => search::NAME,
             Self::ReadOutput => read_output::NAME,
             Self::ContextRead => context_read::NAME,
@@ -718,6 +757,7 @@ impl BuiltinTool {
             Self::Memory(tool) => tool.spec(registry),
             Self::Research(tool) => tool.spec(),
             Self::Media(tool) => tool.spec(),
+            Self::McpManagement(tool) => tool.spec(),
             Self::SearchFiles => search::spec(),
             Self::ReadOutput => read_output::spec(registry),
             Self::ContextRead => context_read::spec(registry),
@@ -745,6 +785,7 @@ impl BuiltinTool {
             Self::Job(tool) => tool.normalize(registry, arguments),
             Self::Pty(tool) => tool.normalize(registry, arguments),
             Self::Memory(tool) => tool.normalize(registry, arguments),
+            Self::McpManagement(tool) => tool.normalize(registry, arguments),
             Self::Research(tool) => tool.normalize(registry, arguments),
             Self::Media(tool) => tool.normalize(registry, arguments),
             Self::SearchFiles => search::normalize(project_root, arguments),
@@ -784,6 +825,7 @@ impl BuiltinTool {
             Self::Job(tool) => tool.execute(registry, plan).await,
             Self::Pty(tool) => tool.execute(registry, plan).await,
             Self::Memory(tool) => tool.execute(registry, plan).await,
+            Self::McpManagement(tool) => tool.execute(registry, plan).await,
             Self::Research(tool) => tool.execute(registry, plan).await,
             Self::Media(tool) => return tool.execute(registry, plan).await,
             Self::SearchFiles => search::execute(&registry.project_root, plan).await,

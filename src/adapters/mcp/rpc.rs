@@ -24,11 +24,11 @@ pub(super) fn decode_message(value: Value, expected_id: &str) -> Result<Complete
     }
 }
 
-pub(super) fn into_result(completed: CompletedCall) -> Result<Value, McpError> {
+pub(super) fn into_result(method: &str, completed: CompletedCall) -> Result<Value, McpError> {
     match completed {
         CompletedCall::Result(result) => Ok(result),
         CompletedCall::Error(error) => Err(McpError::Catalog {
-            message: format!("initialize returned JSON-RPC error: {error}"),
+            message: format!("{method} returned JSON-RPC error: {error}"),
         }),
     }
 }

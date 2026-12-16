@@ -68,6 +68,13 @@ fresh ProviderSession. A rejected reload leaves the active model unchanged.
 Successful reload adds a Session event that older Echidna binaries do not
 understand; use a binary with model-reload support to reopen that Session.
 
+The [native project MCP controls](setup.en.md#manage-project-mcp-servers)
+use ordinary Tool events. A successful `mcp_reload` switches the active Chat's
+catalog after the current batch finishes. It retains the existing model and
+ProviderSession. A background Chat keeps its own connections until it reloads.
+Use `mcp_status` to compare saved and active versions, and `tool_search` to
+activate a newly discovered tool in the current Turn.
+
 Each physical attempt starts a new process-local request ID, including retries.
 Combine it with the child process identity across invocations. `sample` starts
 before the request observation and ends with `completed`, `rejected`, or
