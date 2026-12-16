@@ -108,6 +108,7 @@ impl ChatInput {
         mode: InputMode,
         recovery: Option<&str>,
         active_processes: bool,
+        mcp: Option<&crate::adapters::mcp::McpRuntime>,
     ) -> io::Result<()> {
         if let Some(stream) = crate::chat_display::JsonLines::current() {
             return stream.send(crate::chat_display::Event::Input {
@@ -118,6 +119,7 @@ impl ChatInput {
                 },
                 recovery,
                 active_processes,
+                mcp: mcp.map(|runtime| runtime.session().observations()),
             });
         }
         match self {
@@ -132,7 +134,7 @@ impl ChatInput {
     }
 
     pub(super) fn processing(&self, follow_up: bool) -> io::Result<()> {
-        self.prompt(InputMode::Processing, None, false)?;
+        self.prompt(InputMode::Processing, None, false, None)?;
         if follow_up && matches!(self, Self::Terminal { .. }) {
             use std::io::Write;
             writeln!(

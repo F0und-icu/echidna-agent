@@ -334,20 +334,14 @@ fn status(
     let servers = names.iter().map(|name| {
         let saved = desired.get(name);
         let active = session.servers.get(name);
-        let connection = session.connections.get(name);
-        let state = match connection {
-            Some(client) if client.is_closed() => "closed",
-            Some(_) if session.uncertain.contains(name) => "unknown",
-            Some(_) => "ready",
-            None => "disconnected",
-        };
+        let (state, count) = session.connection_status(name);
         let info = saved.or(active);
         json!({"name":name,"registered":saved.is_some(),"enabled":saved.is_some_and(|s| s.enabled),
-            "transport":info.map(|s| if s.config.command.is_some() { "stdio" } else { "http" }),
+            "transport":info.map(Server::transport),
             "protocol_version":info.map(|s| s.config.protocol_version),
             "config_version":saved.map(|s| s.version), "active_version":active.map(|s| s.version),
             "reload_required":saved != active || settings.pending(name),
-            "connection":state,"tool_count":connection.map_or(0, |client| client.tools.len()),"last_error":session.errors.get(name)})
+            "connection":state,"tool_count":count,"last_error":session.errors.get(name)})
     }).collect::<Vec<_>>();
     Ok(
         json!({"scope":"project","session":"current","config_version":settings.version,"servers":servers}),

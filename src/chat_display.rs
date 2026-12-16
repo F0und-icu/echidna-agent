@@ -56,6 +56,7 @@ pub(crate) enum Event<'a> {
         auto_compact: bool,
         compaction_reasoning_effort: Option<&'a str>,
         task_selection_reasoning_effort: Option<&'a str>,
+        configured_mcp_servers: Vec<&'a str>,
         mcp_servers: Vec<String>,
         mcp_tools: Vec<String>,
     },
@@ -65,6 +66,8 @@ pub(crate) enum Event<'a> {
         recovery: Option<&'a str>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         active_processes: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mcp: Option<Vec<crate::adapters::mcp::project::ServerObservation>>,
     },
     AssistantDelta {
         text: &'a str,

@@ -297,6 +297,7 @@ pub(crate) async fn run(
                 crate::terminal_console::InputMode::Task,
                 recovery,
                 display.is_some() && tools.has_active_processes(),
+                Some(composition.mcp_runtime()),
             )?;
             let follow_up = pending_input.is_some();
             let line = if pending_input.is_some() {
@@ -336,7 +337,7 @@ pub(crate) async fn run(
                 console_println!("Paste mode; finish with /end on its own line.");
                 let mut pasted = Vec::new();
                 let pasted = loop {
-                    lines.prompt(crate::terminal_console::InputMode::Paste, None, false)?;
+                    lines.prompt(crate::terminal_console::InputMode::Paste, None, false, None)?;
                     let next = tokio::select! {
                         line = lines.next_line() => match line {
                             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
@@ -1164,7 +1165,12 @@ pub(crate) async fn run(
             // Show local preparation immediately; a follow-up is only accepted
             // after its current sources and durable Session have been checked.
             completed_turn_boundary = false;
-            lines.prompt(crate::terminal_console::InputMode::Processing, None, false)?;
+            lines.prompt(
+                crate::terminal_console::InputMode::Processing,
+                None,
+                false,
+                None,
+            )?;
             let timing = timing::TurnTiming::new(composition.diagnostic_output_enabled());
             if research_enabled {
                 let (domain, phase) = session.prepare_research_for_turn(
@@ -2789,6 +2795,12 @@ fn report_model_reload(
                 .task_selection_reasoning_effort
                 .as_ref()
                 .map(|value| value.as_str()),
+            configured_mcp_servers: composition
+                .mcp_runtime()
+                .servers
+                .keys()
+                .map(String::as_str)
+                .collect(),
             mcp_servers: composition.mcp_server_ids(),
             mcp_tools: tools
                 .discovered_mcp_specs()

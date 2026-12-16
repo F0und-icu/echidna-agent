@@ -9,7 +9,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::lifecycle::McpConnection;
-use super::{McpCatalogTool, McpError, McpRuntime, McpServerConfig, validate_server_id};
+use super::{
+    McpCatalogTool, McpError, McpProtocolVersion, McpRuntime, McpServerConfig, validate_server_id,
+};
 use crate::adapters::project_event_store::{Project, replace_private_durable_file};
 
 const FILE: &str = "mcp.json";
@@ -46,6 +48,29 @@ pub(crate) struct Server {
     pub(crate) managed: bool,
     pub(crate) enabled: bool,
     pub(crate) version: u64,
+}
+
+impl Server {
+    pub(crate) fn transport(&self) -> &'static str {
+        if self.config.command.is_some() {
+            "stdio"
+        } else {
+            "http"
+        }
+    }
+}
+
+/// The connected Chat reports its own catalog. Project settings can already
+/// describe a newer revision applied in a different Chat.
+#[derive(Serialize)]
+pub(crate) struct ServerObservation {
+    name: String,
+    active_version: u64,
+    enabled: bool,
+    transport: &'static str,
+    protocol_version: McpProtocolVersion,
+    connection: &'static str,
+    tool_count: usize,
 }
 
 #[derive(Clone, Default)]
@@ -187,6 +212,38 @@ impl Settings {
 }
 
 impl Session {
+    pub(crate) fn connection_status(&self, name: &str) -> (&'static str, usize) {
+        let Some(client) = self.connections.get(name) else {
+            return ("disconnected", 0);
+        };
+        let state = if client.is_closed() {
+            "closed"
+        } else if self.uncertain.contains(name) {
+            "unknown"
+        } else {
+            "ready"
+        };
+        (state, client.tools.len())
+    }
+
+    pub(crate) fn observations(&self) -> Vec<ServerObservation> {
+        self.servers
+            .iter()
+            .map(|(name, server)| {
+                let (connection, tool_count) = self.connection_status(name);
+                ServerObservation {
+                    name: name.clone(),
+                    active_version: server.version,
+                    enabled: server.enabled,
+                    transport: server.transport(),
+                    protocol_version: server.config.protocol_version,
+                    connection,
+                    tool_count,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn tools(&self) -> Vec<McpCatalogTool> {
         self.connections
             .values()

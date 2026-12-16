@@ -263,7 +263,16 @@ fn current_chat_registers_probes_reloads_searches_and_calls_without_restarting()
         .find(|event| event["type"] == "model_reload")
         .unwrap();
     assert_eq!(reload["status"], "applied", "{reload}");
+    assert_eq!(reload["configured_mcp_servers"], json!([]));
     assert_eq!(reload["mcp_servers"], json!([]));
+    assert_eq!(
+        events
+            .iter()
+            .rev()
+            .find(|event| event["type"] == "input" && event["mode"] == "task")
+            .unwrap()["mcp"],
+        json!([])
+    );
     assert!(events.iter().any(|event| event["type"] == "tool"
         && event["name"] == local_name()
         && event["stage"] == "recorded"
@@ -371,7 +380,12 @@ fn failed_reload_keeps_the_previous_connection_and_restart_configuration() {
         Response(200, text_response("kept the earlier client", "step5")),
     ]);
     let config = write_context_window_config(harness.path(), &provider.base_url, 272000);
-    let output = run_chat(root.path(), &config, "Check replacement.\n/exit\n", &[]);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Check replacement.\n/exit\n",
+        &["--output-format", "jsonl"],
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -394,6 +408,16 @@ fn failed_reload_keeps_the_previous_connection_and_restart_configuration() {
     assert_eq!(status["active_version"], 1);
     assert_eq!(status["reload_required"], true);
     assert_eq!(status["last_error"], cause);
+    let prompts = super::super::jsonl_display::records(&output.stdout);
+    let prompt = prompts
+        .iter()
+        .rev()
+        .find(|event| event["type"] == "input" && event["mode"] == "task")
+        .unwrap();
+    assert_eq!(
+        prompt["mcp"],
+        json!([{"name":"fixture","transport":"http","protocol_version":"2026-07-28","active_version":1,"enabled":true,"connection":"ready","tool_count":1}])
+    );
     assert_eq!(
         success(&state, "old-client")["mcp_result"]["structuredContent"]["tag"],
         "old client still usable"
@@ -554,7 +578,23 @@ fn stdio_project_registration_is_isolated_and_survives_resume() {
         .find(|event| event["type"] == "model_reload")
         .unwrap();
     assert_eq!(reload["status"], "applied", "{reload}");
+    assert_eq!(reload["configured_mcp_servers"], json!([]));
     assert_eq!(reload["mcp_servers"], json!([name]));
+    let mut prompts = events
+        .iter()
+        .filter(|event| event["type"] == "input" && event["mode"] == "task");
+    assert_eq!(prompts.next().unwrap()["mcp"], json!([]));
+    let server = json!([{"name":name,"transport":"stdio","protocol_version":"2025-11-25","active_version":2,"enabled":true,"connection":"ready","tool_count":2}]);
+    assert_eq!(prompts.next().unwrap()["mcp"], server);
+    for prompt in prompts {
+        assert_eq!(prompt["mcp"], server);
+    }
+    assert!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "input" && event["mode"] != "task")
+            .all(|event| event.get("mcp").is_none())
+    );
     assert!(
         reload["mcp_tools"]
             .as_array()
