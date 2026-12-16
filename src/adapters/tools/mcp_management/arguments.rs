@@ -1,6 +1,7 @@
-//! Strict wire arguments for the eight project controls.
+//! Strict wire arguments for the eight MCP controls.
 
 use super::Tool;
+use crate::adapters::mcp::project::Scope;
 use crate::adapters::mcp::{McpConfigError, McpServerConfig, validate_server_id, validate_timeout};
 use crate::adapters::tools::{ToolRegistry, decode_arguments, invalid_arguments};
 use crate::domain::tools::ResourceKey;
@@ -83,14 +84,15 @@ impl Tool {
         self,
         mut args: Value,
         project: &std::path::Path,
-    ) -> Result<Request, ToolExecutorError> {
+    ) -> Result<(Option<Scope>, Request), ToolExecutorError> {
         let invalid = |message| invalid_arguments(self.name(), message);
         let map = args
             .as_object_mut()
             .ok_or_else(|| invalid("expected an object"))?;
-        if map.remove("scope").is_some_and(|v| v != "project") {
-            return Err(invalid("scope must be project"));
-        }
+        let scope = map
+            .remove("scope")
+            .map(|value| decode_arguments(self.name(), value))
+            .transpose()?;
         if self == Self::Reload && map.remove("session").is_some_and(|v| v != "current") {
             return Err(invalid("session must be current"));
         }
@@ -128,7 +130,7 @@ impl Tool {
             }
             _ => {}
         }
-        Ok(request)
+        Ok((scope, request))
     }
 
     pub(in crate::adapters::tools) fn normalize(

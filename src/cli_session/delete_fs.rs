@@ -106,6 +106,20 @@ fn entries(directory: &File, allowed: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn session_entries(directory: &File) -> io::Result<Option<File>> {
+    entries(directory, &["events.jsonl", "mcp.json"])?;
+    let settings = open_child(directory, "mcp.json", false)?;
+    if let Some(file) = &settings
+        && !file.metadata()?.is_file()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Session MCP settings are not a regular file",
+        ));
+    }
+    Ok(settings)
+}
+
 fn same_file(left: &File, right: &File) -> io::Result<bool> {
     let a = left.metadata()?;
     let b = right.metadata()?;
@@ -196,6 +210,7 @@ pub(super) struct PinnedDeletion {
     source: Option<File>,
     stage: Option<File>,
     staged: Option<File>,
+    mcp: Option<File>,
     session_name: String,
     stage_name: String,
 }
@@ -221,12 +236,17 @@ impl PinnedDeletion {
                 "Session and staged deletion both exist",
             ));
         }
+        let mcp = match source.as_ref().or(staged.as_ref()) {
+            Some(directory) => session_entries(directory)?,
+            None => None,
+        };
         Ok(Self {
             control,
             sessions,
             source,
             stage,
             staged,
+            mcp,
             session_name: session_name.to_owned(),
             stage_name: stage_name.to_owned(),
         })
@@ -250,7 +270,6 @@ impl PinnedDeletion {
         let Some(session) = self.source.as_ref().or(self.staged.as_ref()) else {
             return Ok(None);
         };
-        entries(session, &["events.jsonl"])?;
         let event = open_child(session, "events.jsonl", false)?;
         if let Some(file) = &event {
             if !file.metadata()?.is_file() {
@@ -307,7 +326,16 @@ impl PinnedDeletion {
             }
         }
         if let Some(staged) = &self.staged {
-            entries(staged, &["events.jsonl"])?;
+            let settings = session_entries(staged)?;
+            match (&self.mcp, &settings) {
+                (Some(old), Some(new)) if same_file(old, new)? => {}
+                (None, None) => {}
+                _ => {
+                    return Err(io::Error::other(
+                        "Session MCP settings changed during deletion",
+                    ));
+                }
+            }
             let current = open_child(staged, "events.jsonl", false)?;
             match (expected_event, current.as_ref()) {
                 (Some(old), Some(new))
@@ -323,6 +351,10 @@ impl PinnedDeletion {
                 }
                 (None, None) => {}
                 _ => return Err(io::Error::other("Session event changed during deletion")),
+            }
+            if settings.is_some() {
+                unlink(staged, "mcp.json", false)?;
+                staged.sync_all()?;
             }
             let current = open_child(stage, "session", true)?
                 .ok_or_else(|| io::Error::other("staged Session disappeared"))?;

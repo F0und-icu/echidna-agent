@@ -109,6 +109,13 @@ and list its tools. The Agent finds the eight Deferred controls through
 There is no additional confirmation dialog or Web settings step. Register only
 trusted programs and endpoints.
 
+To keep a server in one Chat, use `"scope":"session"` for registration
+and reload. Reopening that Session restores the server. Other Chats do
+not load it. Use `"scope":"project"` to share a server. New names default
+to the project. Named operations follow the existing registration.
+`"session":"current"` only selects the Chat to reload. It does not
+change where the registration is stored.
+
 | Tool | Purpose |
 | --- | --- |
 | `mcp_list` | Compare registered servers, enabled flags and current connections |
@@ -117,7 +124,7 @@ trusted programs and endpoints.
 | `mcp_enable` | Change the enabled flag with `enabled` |
 | `mcp_reload` | Apply one server by `name` or omit it to reload all |
 | `mcp_tools` | Page through the active remote names, local names and original schemas |
-| `mcp_remove` | Remove a registration or mask an inherited entry in this project |
+| `mcp_remove` | Remove a registration or mask an inherited entry in the selected scope |
 | `mcp_status` | Inspect saved and active versions, recent errors and pending changes |
 
 These example calls belong to a single Chat. Substitute the installed server path.
@@ -144,21 +151,24 @@ server should have `connection` set to `ready`, matching `active_version` and
 observation. For a fresh probe, `mcp_test` starts a separate stdio process or
 opens an HTTP connection without invoking business tools.
 
-Project settings live in `.echidna/mcp.json` or the existing `.cyber-agent`
-directory. Registration, enablement and removal stage changes. A successful
+Project settings live in `.echidna/mcp.json` and Session registrations in
+`.echidna/sessions/<id>/mcp.json`. Legacy projects keep using `.cyber-agent`.
+Session registrations take precedence over project entries of the same
+name. When both scopes have staged changes, reload each scope separately.
+Registration, enablement and removal stage changes. A successful
 reload keeps the current batch on its original catalog and publishes the new
 catalog for the next model request. Other running Chats retain their own
-connections until explicitly reloaded. New Chats start from the applied
-settings. If discovery or admission fails, the previous settings and clients
+connections until explicitly reloaded. New Chats inherit only the applied
+project registrations. If discovery or admission fails, the previous settings and clients
 remain available. Correct the staged entry before reloading again.
 Chat reports an unavailable project registration at startup and keeps the
 controls available for repair. Inherited settings and explicitly bound tool
 names still have to pass startup validation.
 
-Project stdio paths resolve from the project root. Use `transport: "http"`
+Registered stdio paths resolve from the project root. Use `transport: "http"`
 with `url` and a dedicated `credential_ref` for HTTP. Tool arguments enter
-Chat history and the project file is plain text. Keep secrets out of arguments
-and `env`. Both registration paths share the protocol rules below.
+Chat history and registration files use plain text. Keep secrets out of arguments
+and `env`. Both scopes share the protocol rules below.
 
 ### Optional remote HTTP MCP tools
 

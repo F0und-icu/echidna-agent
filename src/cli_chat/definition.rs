@@ -50,15 +50,6 @@ pub(super) fn initial_binding(
                 .map_err(crate::app::agent_loop::AgentLoopError::from)?,
         );
     if resume {
-        if !project
-            .existing_session_ids()?
-            .iter()
-            .any(|id| id == session)
-        {
-            return Err(ChatError::SessionNotFound {
-                session_id: session.as_str().to_owned(),
-            });
-        }
         let projection =
             super::persistence::CachedSessionProjection::load(project, session, receipts)?;
         if let Some(binding) = projection.state().agent_definition_binding() {

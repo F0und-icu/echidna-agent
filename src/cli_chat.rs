@@ -88,7 +88,7 @@ pub(crate) async fn run(
     mut active_composition: ProviderComposition,
     debug_failures: Option<PathBuf>,
     mut requested_agent: Option<PathBuf>,
-    mut requested_session: Option<String>,
+    requested_session: Option<String>,
     mut requested_domain: Option<DomainProfile>,
     mut requested_phase: Option<ResearchPhase>,
 ) -> Result<(), ChatError> {
@@ -99,9 +99,23 @@ pub(crate) async fn run(
     // would also prevent the driver's own subsequent reads and appends.
     let shared = cfg!(unix) && display.is_some();
     let _runtime_lease = project.acquire_runtime_lease(shared)?;
+    let mut explicit_resume = requested_session.is_some();
+    let mut destination = requested_session
+        .map(StreamId::new)
+        .unwrap_or_else(new_session_id);
+    // Validate the destination before reading any Session-owned launch settings.
+    if explicit_resume && !project.existing_session_ids()?.contains(&destination) {
+        return Err(ChatError::SessionNotFound {
+            session_id: destination.as_str().to_owned(),
+        });
+    }
     active_composition
         .mcp_runtime()
-        .start_project(&project, crate::adapters::mcp::project::Startup::Chat)
+        .start_project(
+            &project,
+            crate::adapters::mcp::project::Startup::Chat,
+            Some(&destination),
+        )
         .await?;
     startup_timing.checkpoint("resume_discovery");
     let terminal_input = display.is_none() && io::stdin().is_terminal();
@@ -111,12 +125,8 @@ pub(crate) async fn run(
     let mut next_binding = None;
     'sessions: loop {
         let composition = &active_composition;
+        let session_id = destination;
         let discovered_mcp = composition.mcp_runtime().current_tools();
-        let explicit_resume = requested_session.is_some();
-        let session_id = match requested_session.take() {
-            Some(session_id) => StreamId::new(session_id),
-            None => new_session_id(),
-        };
         let mut receipts = Default::default();
         let (binding, projection) = match next_binding.take() {
             Some(binding) => (binding, None),
@@ -557,6 +567,7 @@ pub(crate) async fn run(
                                     .start_project(
                                         &project,
                                         crate::adapters::mcp::project::Startup::Verify,
+                                        Some(&session_id),
                                     )
                                     .await
                                     .map_err(|error| error.to_string())?;
@@ -832,13 +843,29 @@ pub(crate) async fn run(
                     continue;
                 }
                 session.validate_stopped_runtime(&agent)?;
-                let discovered_mcp = composition.mcp_runtime().current_tools();
                 if let Some(path) = line.strip_prefix("/agent use ") {
                     let path = path.trim();
                     if path.is_empty() {
                         console_println!("Usage: /agent use <path>");
                         continue;
                     }
+                    let next_id = new_session_id();
+                    let next_mcp = match composition
+                        .mcp_runtime()
+                        .prepare_session(
+                            &project,
+                            crate::adapters::mcp::project::Startup::Chat,
+                            Some(&next_id),
+                        )
+                        .await
+                    {
+                        Ok(mcp) => mcp,
+                        Err(error) => {
+                            console_println!("Agent change rejected: {error}");
+                            continue;
+                        }
+                    };
+                    let discovered_mcp = next_mcp.tools();
                     let catalog = crate::adapters::tools::ToolRegistry::for_project_with_mcp(
                         session.project.root(),
                         &discovered_mcp,
@@ -857,7 +884,7 @@ pub(crate) async fn run(
                     };
                     let preview = DurableChatSession::new(
                         session.project.clone(),
-                        new_session_id(),
+                        next_id.clone(),
                         candidate.clone(),
                     )?;
                     if let Err(error) = preview.preflight_binding(
@@ -873,11 +900,15 @@ pub(crate) async fn run(
                         session_id.as_str(),
                         candidate.definition().id().as_str()
                     );
+                    *composition.mcp_runtime().session() = next_mcp;
+                    destination = next_id;
+                    explicit_resume = false;
                     next_binding = Some(candidate);
                     requested_domain = None;
                     requested_phase = None;
                     continue 'sessions;
                 }
+                let discovered_mcp = composition.mcp_runtime().current_tools();
                 let path = line.strip_prefix("/agent reload ").map(str::trim);
                 let catalog = crate::adapters::tools::ToolRegistry::for_project_with_mcp(
                     session.project.root(),

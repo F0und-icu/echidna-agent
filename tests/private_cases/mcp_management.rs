@@ -11,6 +11,7 @@ use crate::adapters::mcp::{McpRuntime, project::Settings};
 use crate::adapters::project_event_store::Project;
 use crate::adapters::tools::ToolRegistry;
 use crate::domain::agent_definition::BuiltinAgentTemplate;
+use crate::domain::events::StreamId;
 use crate::domain::tools::{
     ExecutionId, ToolCall, ToolCallId, ToolExecutionPlan, ToolExposure, ToolName, ToolParallelism,
     ToolResultStatus, ToolRetryPolicy,
@@ -26,9 +27,13 @@ impl CredentialSource for NoCredentials {
 }
 
 async fn chat(project: &Project) -> ToolRegistry {
+    bound_chat(project, None).await
+}
+
+async fn bound_chat(project: &Project, id: Option<&StreamId>) -> ToolRegistry {
     let runtime = Arc::new(McpRuntime::new(BTreeMap::new(), Arc::new(NoCredentials)));
     runtime
-        .start_project(project, crate::adapters::mcp::project::Startup::Chat)
+        .start_project(project, crate::adapters::mcp::project::Startup::Chat, id)
         .await
         .unwrap();
     let tools = ToolRegistry::for_project_with_mcp(project.root(), &runtime.current_tools())
@@ -117,6 +122,10 @@ async fn management_contracts_are_deferred_strict_and_default_for_projects() {
     }
     for (name, args) in [
         ("mcp_reload", json!({"session":"other"})),
+        (
+            "mcp_register",
+            json!({"scope":"session","session":"other","name":"demo","transport":"http","url":"https://example.invalid/mcp","protocol_version":"2026-07-28"}),
+        ),
         ("mcp_enable", json!({"name":"example"})),
         ("mcp_tools", json!({"name":"example","limit":0})),
         ("mcp_test", json!({"name":"example","timeout_ms":86400001})),
@@ -137,12 +146,113 @@ async fn management_contracts_are_deferred_strict_and_default_for_projects() {
 }
 
 #[tokio::test]
+async fn scoped_changes_do_not_publish_or_remove_another_scopes_pending_edit() {
+    let root = TemporaryDirectory::new("mcp-scoped-pending");
+    let project = Project::initialize(root.path()).unwrap();
+    let id = StreamId::new("first");
+    project
+        .open_writer()
+        .unwrap()
+        .open_session(id.clone(), None)
+        .unwrap();
+    let owner = bound_chat(&project, Some(&id)).await;
+    let local = project.control_directory().join("sessions/first/mcp.json");
+    let shared = project.control_directory().join("mcp.json");
+    for (scope, name) in [("session", "mine"), ("project", "shared")] {
+        let registered = invoke(
+            &owner,
+            "mcp_register",
+            json!({"scope":scope,"name":name,"transport":"http",
+            "url":"https://example.invalid/mcp","protocol_version":"2026-07-28","enabled":false}),
+        )
+        .await;
+        assert_eq!(registered["scope"], scope);
+        assert_eq!(registered["config_version"], 1);
+    }
+    let staged = fs::read(&shared).unwrap();
+    let pending = fs::read(&local).unwrap();
+    for (name, args) in [
+        ("mcp_reload", json!({})),
+        ("mcp_remove", json!({"name":"mine","scope":"project"})),
+        (
+            "mcp_enable",
+            json!({"name":"shared","scope":"session","enabled":true}),
+        ),
+    ] {
+        let result = owner
+            .execute(plan(&owner, name, args).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(result.result.status, ToolResultStatus::Failed);
+        assert!(!owner.publish_catalog_changes());
+    }
+    assert_eq!(fs::read(&shared).unwrap(), staged);
+    assert_eq!(fs::read(&local).unwrap(), pending);
+    let loaded = invoke(&owner, "mcp_reload", json!({"scope":"session"})).await;
+    assert_eq!(loaded["servers"], json!(["mine"]));
+    assert_eq!(fs::read(&shared).unwrap(), staged);
+    let status = invoke(&owner, "mcp_list", json!({"scope":"session"})).await;
+    assert_eq!(status["servers"].as_array().unwrap().len(), 1);
+    assert_eq!(status["servers"][0]["active_version"], 1);
+    let other = chat(&project).await;
+    assert_eq!(
+        invoke(&other, "mcp_list", json!({})).await["servers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    invoke(&owner, "mcp_remove", json!({"name":"mine"})).await;
+    invoke(&owner, "mcp_reload", json!({"name":"mine"})).await;
+    assert_eq!(
+        invoke(&owner, "mcp_list", json!({"scope":"session"})).await["servers"],
+        json!([])
+    );
+    assert_eq!(fs::read(&shared).unwrap(), staged);
+    // Removing a same-name Session registration exposes the *applied*
+    // project entry without publishing the project's pending edit.
+    invoke(&owner, "mcp_reload", json!({"scope":"project"})).await;
+    invoke(
+        &owner,
+        "mcp_enable",
+        json!({"name":"shared","enabled":true}),
+    )
+    .await;
+    let project_before = fs::read(&shared).unwrap();
+    invoke(
+        &owner,
+        "mcp_register",
+        json!({"scope":"session","name":"shared",
+        "transport":"http","url":"https://example.invalid/local",
+        "protocol_version":"2026-07-28","enabled":false}),
+    )
+    .await;
+    invoke(&owner, "mcp_reload", json!({"name":"shared"})).await;
+    let local_status = invoke(&owner, "mcp_status", json!({"name":"shared"})).await;
+    assert_eq!(local_status["servers"][0]["scope"], "session");
+    assert_eq!(local_status["servers"][0]["reload_required"], false);
+    invoke(&owner, "mcp_remove", json!({"name":"shared"})).await;
+    invoke(&owner, "mcp_reload", json!({"scope":"session"})).await;
+    let status = invoke(&owner, "mcp_status", json!({"name":"shared"})).await;
+    assert_eq!(status["servers"][0]["scope"], "project");
+    assert_eq!(status["servers"][0]["active_version"], 1);
+    assert_eq!(status["servers"][0]["reload_required"], true);
+    assert_eq!(fs::read(&shared).unwrap(), project_before);
+    #[cfg(unix)]
+    {
+        fs::remove_file(&local).unwrap();
+        std::os::unix::fs::symlink(&shared, &local).unwrap();
+        assert!(Settings::load(&project, Some(&id)).is_err());
+    }
+}
+
+#[tokio::test]
 async fn project_writes_detect_interleaving_and_reload_is_local_and_selective() {
     let root = TemporaryDirectory::new("mcp-two-sessions");
     let project = Project::initialize(root.path()).unwrap();
     let one = chat(&project).await;
     let two = chat(&project).await;
-    let before = Settings::load(&project).unwrap();
+    let before = Settings::load(&project, None).unwrap();
     for (chat, id) in [(&one, "a"), (&two, "b")] {
         invoke(chat,"mcp_register",json!({"name":id,"transport":"http","url":"https://example.invalid/mcp",
             "credential_ref":"CYBER_AGENT_MCP_DEMO_API_KEY","protocol_version":"2025-11-25","enabled":false})).await;
@@ -230,7 +340,11 @@ async fn selective_reload_preserves_the_peer_and_missing_program_is_repairable_i
     let strict = McpRuntime::new(BTreeMap::new(), Arc::new(NoCredentials));
     assert!(
         strict
-            .start_project(&project, crate::adapters::mcp::project::Startup::Verify)
+            .start_project(
+                &project,
+                crate::adapters::mcp::project::Startup::Verify,
+                None
+            )
             .await
             .is_err()
     );
@@ -246,7 +360,11 @@ async fn selective_reload_preserves_the_peer_and_missing_program_is_repairable_i
     assert_eq!(list["servers"].as_array().unwrap().len(), 1);
     assert_eq!(list["servers"][0]["name"], "other");
     strict
-        .start_project(&project, crate::adapters::mcp::project::Startup::Verify)
+        .start_project(
+            &project,
+            crate::adapters::mcp::project::Startup::Verify,
+            None,
+        )
         .await
         .unwrap();
 }

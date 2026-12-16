@@ -325,7 +325,7 @@ fn staged_peers(
         let Some(session) = child(&stage, "session", true)? else {
             continue;
         };
-        ensure_entries(&session, &["events.jsonl"])?;
+        super::delete_fs::session_entries(&session).map_err(error)?;
         let Some(mut file) = child(&session, "events.jsonl", false)? else {
             continue;
         };

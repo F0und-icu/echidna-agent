@@ -1,4 +1,4 @@
-//! Deferred project MCP controls. Discovery uses the same clients as startup.
+//! Deferred MCP controls. Discovery uses the same clients as startup.
 //! A verified replacement is published by the executor at batch settlement.
 
 mod arguments;
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use super::{RegisteredTool, ToolRegistry, invalid_plan, mcp};
-use crate::adapters::mcp::project::{Server, Session, Settings};
+use crate::adapters::mcp::project::{Scope, Server, Session, Settings};
 use crate::adapters::mcp::{McpCatalogTool, McpError, McpProtocolVersion, McpRuntime};
 use crate::adapters::project_event_store::Project;
 use crate::domain::agent_definition::AgentDefinition;
@@ -120,13 +120,14 @@ impl Tool {
                 json!({"error":"MCP management requires a running project Chat"}),
             );
         };
-        let request = match self.parse(plan.call.arguments.clone(), &registry.project_root) {
+        let (scope, request) = match self.parse(plan.call.arguments.clone(), &registry.project_root)
+        {
             Ok(request) => request,
             Err(error) => return invalid_plan(plan, error),
         };
         let name = request.name().map(str::to_owned);
         match binding
-            .run(registry, request, plan.output_policy.max_bytes)
+            .run(registry, scope, request, plan.output_policy.max_bytes)
             .await
         {
             Ok(output) => ToolExecutionOutcome::succeeded(plan, output),
@@ -202,16 +203,39 @@ impl Binding {
     async fn run(
         &self,
         registry: &ToolRegistry,
+        scope: Option<Scope>,
         request: Request,
         output_limit: usize,
     ) -> Result<Value, McpError> {
-        let original = Settings::load(&self.project)?;
+        let mut session = self.runtime.session().clone();
+        let original = Settings::load(&self.project, session.id.as_ref())?;
         let mut settings = original.clone();
         let mut desired = settings.resolve(&self.runtime, true);
-        let mut session = self.runtime.session().clone();
+        let owner = request
+            .name()
+            .map(|name| settings.owner(name, &desired))
+            .unwrap_or(Scope::Project);
+        let target = scope.unwrap_or(owner);
+        if let Some(name) = request.name()
+            && target != owner
+        {
+            let can_override = match request {
+                Request::Register(_) if target == Scope::Session => true,
+                // Config v1 connections support explicit project overrides.
+                Request::Register(_) | Request::Enable { .. } | Request::Remove { .. } => {
+                    desired.get(name).is_some_and(|s| s.version == 0)
+                }
+                _ => false,
+            };
+            if !can_override {
+                return Err(McpError::Project(format!(
+                    "MCP server `{name}` is not registered in the requested scope"
+                )));
+            }
+        }
         let (name, entry, verified) = match request {
-            Request::List {} => return status(None, &settings, &desired, &session),
-            Request::Status { name } => return status(name, &settings, &desired, &session),
+            Request::List {} => return status(None, scope, &settings, &desired, &session),
+            Request::Status { name } => return status(name, scope, &settings, &desired, &session),
             Request::Tools {
                 name,
                 offset,
@@ -257,6 +281,7 @@ impl Binding {
                 (
                     item.name,
                     Some(Server {
+                        scope: target,
                         config: item.config,
                         managed: true,
                         enabled: item.enabled,
@@ -277,16 +302,20 @@ impl Binding {
                 (name, None, None)
             }
             Request::Reload { name } => {
-                let mut names = settings.server_names(&desired, &session);
+                let mut names = settings.server_names(&desired, &session, scope);
                 if let Some(name) = name {
                     if !names.contains(&name) {
                         return Err(missing(&name));
                     }
                     names = BTreeSet::from([name]);
                 }
+                let applied_scope = settings.promote(&names, &self.runtime)?.unwrap_or(target);
+                // Removing an override can reveal an inherited server. Only
+                // resolve committed values plus this reload's selected edits.
+                let mut applied = settings.resolve(&self.runtime, false);
                 for id in &names {
                     session
-                        .replace(&self.runtime, id, desired.remove(id))
+                        .replace(&self.runtime, id, applied.remove(id))
                         .await?;
                 }
                 let mut next = registry
@@ -300,31 +329,32 @@ impl Binding {
                 let discovered = session.tools();
                 ToolRegistry::insert_mcp(&mut next, &discovered)?;
                 self.validate_catalog(&next)?;
-                settings.promote(&names, &self.runtime);
                 settings.commit(&self.project, &original)?;
                 let output = json!({"applied":true,"session":"current","effective":"next_model_request",
-                    "servers":names, "config_version":settings.version,"tool_count":discovered.len()});
+                    "servers":names, "config_version":settings.version(applied_scope),"tool_count":discovered.len()});
                 *self.runtime.session() = session;
                 *self.prepared.lock().expect("MCP catalog mutex poisoned") = Some(next);
                 return Ok(output);
             }
         };
         let enabled = entry.as_ref().map(|server| server.enabled);
-        settings.stage(name.clone(), entry)?;
+        settings.stage(target, name.clone(), entry)?;
         settings.commit(&self.project, &original)?;
         Ok(
-            json!({"name":name,"enabled":enabled,"config_version":settings.version,"reload_required":true,"verified_tool_count":verified}),
+            json!({"name":name,"scope":target,"enabled":enabled,"config_version":settings.version(target),"reload_required":true,"verified_tool_count":verified}),
         )
     }
 }
 
 fn status(
     name: Option<String>,
+    scope: Option<Scope>,
     settings: &Settings,
     desired: &BTreeMap<String, Server>,
     session: &Session,
 ) -> Result<Value, McpError> {
-    let mut names = settings.server_names(desired, session);
+    let mut names = settings.server_names(desired, session, scope);
+    let selected = scope.or_else(|| name.as_ref().map(|name| settings.owner(name, desired)));
     if let Some(name) = name {
         if !names.contains(&name) && !session.errors.contains_key(&name) {
             return Err(missing(&name));
@@ -336,7 +366,7 @@ fn status(
         let active = session.servers.get(name);
         let (state, count) = session.connection_status(name);
         let info = saved.or(active);
-        json!({"name":name,"registered":saved.is_some(),"enabled":saved.is_some_and(|s| s.enabled),
+        json!({"name":name,"scope":settings.owner(name, desired),"registered":saved.is_some(),"enabled":saved.is_some_and(|s| s.enabled),
             "transport":info.map(Server::transport),
             "protocol_version":info.map(|s| s.config.protocol_version),
             "config_version":saved.map(|s| s.version), "active_version":active.map(|s| s.version),
@@ -344,7 +374,9 @@ fn status(
             "connection":state,"tool_count":count,"last_error":session.errors.get(name)})
     }).collect::<Vec<_>>();
     Ok(
-        json!({"scope":"project","session":"current","config_version":settings.version,"servers":servers}),
+        json!({"scope":selected.map_or(json!("all"),|s|json!(s)),"session":"current",
+            "config_version":settings.version(selected.unwrap_or(Scope::Project)),
+            "session_config_version":settings.version(Scope::Session),"servers":servers}),
     )
 }
 

@@ -254,6 +254,11 @@ fn deletes_exact_session_with_unrelated_research_and_is_idempotent() {
     research(&project, false);
     let source = root.path().join(".echidna/sessions/target/events.jsonl");
     let peer = root.path().join(".echidna/sessions/peer/events.jsonl");
+    let local = source.with_file_name("mcp.json");
+    let shared = root.path().join(".echidna/mcp.json");
+    let registrations = br#"{"version":1,"applied":{},"pending":{}}"#;
+    fs::write(&local, registrations).unwrap();
+    fs::write(&shared, registrations).unwrap();
     let peer_bytes = fs::read(&peer).unwrap();
     let project_path = root.path().join(".echidna/research.jsonl");
     let project_bytes = fs::read(&project_path).unwrap();
@@ -265,6 +270,7 @@ fn deletes_exact_session_with_unrelated_research_and_is_idempotent() {
     );
     assert_eq!(value.unwrap()["status"], "eligible");
     assert!(source.exists());
+    assert_eq!(fs::read(&local).unwrap(), registrations);
     let (out, value) = run(root.path(), "target", false);
     assert!(
         out.status.success(),
@@ -273,6 +279,8 @@ fn deletes_exact_session_with_unrelated_research_and_is_idempotent() {
     );
     assert_eq!(value.unwrap()["status"], "deleted");
     assert!(!source.exists());
+    assert!(!local.exists());
+    assert_eq!(fs::read(shared).unwrap(), registrations);
     assert_eq!(fs::read(peer).unwrap(), peer_bytes);
     assert_eq!(fs::read(project_path).unwrap(), project_bytes);
     assert_eq!(
@@ -345,6 +353,19 @@ fn unexpected_source_entry_rejects_deletion_without_mutation() {
     assert_eq!(fs::read(&source).unwrap(), source_before);
     assert_eq!(fs::read(&extra).unwrap(), b"preserve this file");
     assert!(!stage(root.path(), "target").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_session_mcp_file_blocks_deletion() {
+    let root = TemporaryDirectory::new("delete-linked-mcp");
+    let project = Project::initialize(root.path()).unwrap();
+    session(&project, "target", false);
+    let path = root.path().join(".echidna/sessions/target");
+    std::os::unix::fs::symlink("events.jsonl", path.join("mcp.json")).unwrap();
+    assert!(!run(root.path(), "target", false).0.status.success());
+    assert!(path.join("events.jsonl").exists());
+    assert!(path.join("mcp.json").is_symlink());
 }
 
 #[test]

@@ -16,8 +16,8 @@ impl Tool {
                 ToolEffect::ReadOnly,
             ),
             Self::Register => (
-                "register or replace a project MCP server",
-                "a complete stdio command or HTTP URL. Enabled registrations are probed before saving. Use credential_ref for HTTP secrets. Arguments enter Chat history",
+                "register or replace a project or session MCP server",
+                "scope=session for this Session only, project to share. Supply a complete stdio command or HTTP URL. Enabled registrations are probed before saving. Use credential_ref for HTTP secrets. Arguments enter Chat history",
                 "staged version and verification count. Call mcp_reload to apply",
                 ToolEffect::ExternalMutation,
             ),
@@ -35,7 +35,7 @@ impl Tool {
             ),
             Self::Reload => (
                 "apply MCP settings to this Chat",
-                "one server by name or omit name for all. Search for the remote tool in the next model step",
+                "one server by name or omit name for all. Reload pending changes one scope at a time. Search for the remote tool in the next model step",
                 "verified catalog publication at the next request boundary. Failure retains existing clients",
                 ToolEffect::ExternalMutation,
             ),
@@ -46,7 +46,7 @@ impl Tool {
                 ToolEffect::ReadOnly,
             ),
             Self::Remove => (
-                "remove a project MCP registration",
+                "remove a project or session MCP registration",
                 "mcp_enable to pause instead. Call mcp_reload to apply",
                 "staged removal without changing provider settings",
                 ToolEffect::LocalMutation,
@@ -62,7 +62,7 @@ impl Tool {
             self.name(),
             "native-mcp-v1",
             description(
-                &format!("{purpose} (project MCP server management)."),
+                &format!("{purpose} (MCP server management)."),
                 "the task is a remote business operation.",
                 guidance,
                 result,
@@ -85,7 +85,8 @@ impl Tool {
     }
 
     fn input(self) -> Value {
-        let mut properties = json!({"scope":{"type":"string","enum":["project"]}});
+        let mut properties = json!({"scope":{"type":"string","enum":["project","session"],
+            "description":"session persists only for the current Session, project is shared. New names default to project. Named operations follow the existing registration."}});
         let mut required = Vec::new();
         if self != Self::List {
             properties["name"] = json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,32}$"});
@@ -137,16 +138,16 @@ impl Tool {
         let properties = match self {
             Self::List | Self::Status => {
                 let server = object(json!({
-                    "name":text,"registered":flag,"enabled":flag,
+                    "name":text,"scope":text,"registered":flag,"enabled":flag,
                     "transport":optional_text,"protocol_version":optional_text,
                     "config_version":optional_number,"active_version":optional_number,
                     "reload_required":flag,"connection":{"type":"string","enum":["ready","closed","unknown","disconnected"]},
                     "tool_count":number,"last_error":optional_text
                 }));
-                json!({"scope":text,"session":text,"config_version":number,"servers":{"type":"array","items":server}})
+                json!({"scope":text,"session":text,"config_version":number,"session_config_version":number,"servers":{"type":"array","items":server}})
             }
             Self::Enable | Self::Register | Self::Remove => json!({
-                "name":text,"enabled":{"type":["boolean","null"]},"config_version":number,
+                "name":text,"scope":text,"enabled":{"type":["boolean","null"]},"config_version":number,
                 "reload_required":flag,"verified_tool_count":optional_number
             }),
             Self::Test => {

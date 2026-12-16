@@ -128,11 +128,11 @@ pub(crate) fn run(config: Option<&Path>, command: AgentCommand) -> Result<(), Cl
             .map_err(definition_error)?;
         if let Some(project) = &project {
             runtime
-                .block_on(
-                    composition
-                        .mcp_runtime()
-                        .start_project(project, crate::adapters::mcp::project::Startup::Verify),
-                )
+                .block_on(composition.mcp_runtime().start_project(
+                    project,
+                    crate::adapters::mcp::project::Startup::Verify,
+                    None,
+                ))
                 .map_err(definition_error)?;
             composition.mcp_runtime().current_tools()
         } else {

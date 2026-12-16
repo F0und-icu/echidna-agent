@@ -1,9 +1,10 @@
-//! Project-local desired settings and the connections owned by one Chat.
+//! Project and Session registrations and the connections owned by one Chat.
 //! No project writer is held while a child starts or a peer responds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -12,13 +13,23 @@ use super::lifecycle::McpConnection;
 use super::{
     McpCatalogTool, McpError, McpProtocolVersion, McpRuntime, McpServerConfig, validate_server_id,
 };
-use crate::adapters::project_event_store::{Project, replace_private_durable_file};
+use crate::adapters::project_event_store::{
+    Project, ProjectEventStream, replace_private_durable_file,
+};
+use crate::domain::events::StreamId;
 
 const FILE: &str = "mcp.json";
 
 pub(crate) enum Startup {
     Chat,
     Verify,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Scope {
+    Project,
+    Session,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -35,15 +46,23 @@ type Overrides = BTreeMap<String, Option<Registration>>;
 
 #[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Settings {
-    pub(crate) version: u64,
+struct Registry {
+    version: u64,
     // A null entry masks an inherited server without editing Config v1.
     applied: Overrides,
     pending: Overrides,
 }
 
 #[derive(Clone, Eq, PartialEq)]
+pub(crate) struct Settings {
+    project: Registry,
+    local: Registry,
+    local_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct Server {
+    pub(crate) scope: Scope,
     pub(crate) config: McpServerConfig,
     pub(crate) managed: bool,
     pub(crate) enabled: bool,
@@ -65,6 +84,7 @@ impl Server {
 #[derive(Serialize)]
 pub(crate) struct ServerObservation {
     name: String,
+    scope: Scope,
     active_version: u64,
     enabled: bool,
     transport: &'static str,
@@ -75,6 +95,7 @@ pub(crate) struct ServerObservation {
 
 #[derive(Clone, Default)]
 pub(crate) struct Session {
+    pub(crate) id: Option<StreamId>,
     pub(crate) servers: BTreeMap<String, Server>,
     pub(crate) connections: BTreeMap<String, Arc<McpConnection>>,
     pub(crate) errors: BTreeMap<String, String>,
@@ -85,14 +106,16 @@ fn project_error(error: impl std::fmt::Display) -> McpError {
     McpError::Project(error.to_string())
 }
 
-impl Settings {
-    pub(crate) fn load(project: &Project) -> Result<Self, McpError> {
-        let path = project.control_directory().join(FILE);
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
+impl Registry {
+    fn load(project: &Project, path: &Path) -> Result<Self, McpError> {
+        // Following a link here could start a different Session's server.
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(project_error(format!("{FILE} must be a regular file"))),
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(project_error(error)),
-        };
+        }
+        let bytes = fs::read(path).map_err(project_error)?;
         let mut settings: Self = serde_json::from_slice(&bytes)
             .map_err(|error| project_error(format!("invalid {FILE}: {error}")))?;
         for (name, entry) in settings.applied.iter_mut().chain(&mut settings.pending) {
@@ -106,22 +129,7 @@ impl Settings {
         Ok(settings)
     }
 
-    pub(crate) fn resolve(&self, runtime: &McpRuntime, pending: bool) -> BTreeMap<String, Server> {
-        let mut servers: BTreeMap<_, _> = runtime
-            .servers
-            .iter()
-            .map(|(id, config)| {
-                (
-                    id.clone(),
-                    Server {
-                        config: config.clone(),
-                        enabled: true,
-                        managed: false,
-                        version: 0,
-                    },
-                )
-            })
-            .collect();
+    fn apply(&self, servers: &mut BTreeMap<String, Server>, scope: Scope, pending: bool) {
         for (name, entry) in self
             .applied
             .iter()
@@ -129,11 +137,15 @@ impl Settings {
         {
             match entry {
                 Some(entry) => {
-                    let config = entry.config.as_ref().or_else(|| runtime.servers.get(name));
+                    let config = entry
+                        .config
+                        .as_ref()
+                        .or_else(|| servers.get(name).map(|s| &s.config));
                     if let Some(config) = config {
                         servers.insert(
                             name.clone(),
                             Server {
+                                scope,
                                 config: config.clone(),
                                 enabled: entry.enabled,
                                 managed: entry.config.is_some(),
@@ -147,35 +159,122 @@ impl Settings {
                 }
             }
         }
+    }
+}
+
+impl Settings {
+    pub(crate) fn load(project: &Project, id: Option<&StreamId>) -> Result<Self, McpError> {
+        let local_path = id
+            .map(|id| {
+                project
+                    .stream_path(&ProjectEventStream::Session(id.clone()))
+                    .map(|path| path.with_file_name(FILE))
+            })
+            .transpose()
+            .map_err(project_error)?;
+        Self::read(project, local_path)
+    }
+
+    fn read(project: &Project, local_path: Option<PathBuf>) -> Result<Self, McpError> {
+        Ok(Self {
+            project: Registry::load(project, &project.control_directory().join(FILE))?,
+            local: match &local_path {
+                Some(path) => Registry::load(project, path)?,
+                None => Registry::default(),
+            },
+            local_path,
+        })
+    }
+
+    pub(crate) fn resolve(&self, runtime: &McpRuntime, pending: bool) -> BTreeMap<String, Server> {
+        let mut servers = runtime
+            .servers
+            .iter()
+            .map(|(id, config)| {
+                (
+                    id.clone(),
+                    Server {
+                        scope: Scope::Session,
+                        config: config.clone(),
+                        enabled: true,
+                        managed: false,
+                        version: 0,
+                    },
+                )
+            })
+            .collect();
+        self.project.apply(&mut servers, Scope::Project, pending);
+        self.local.apply(&mut servers, Scope::Session, pending);
         servers
+    }
+
+    fn registration_scope(&self, name: &str) -> Scope {
+        if self.local.applied.contains_key(name) || self.local.pending.contains_key(name) {
+            Scope::Session
+        } else {
+            Scope::Project
+        }
+    }
+
+    pub(crate) fn owner(&self, name: &str, desired: &BTreeMap<String, Server>) -> Scope {
+        // A Config v1 connection belongs to the Chat without needing an
+        // mcp.json entry. A staged removal still has its registration scope.
+        desired
+            .get(name)
+            .map_or_else(|| self.registration_scope(name), |server| server.scope)
+    }
+
+    pub(crate) fn version(&self, scope: Scope) -> u64 {
+        match scope {
+            Scope::Project => self.project.version,
+            Scope::Session => self.local.version,
+        }
+    }
+
+    fn registry_mut(&mut self, scope: Scope) -> &mut Registry {
+        match scope {
+            Scope::Project => &mut self.project,
+            Scope::Session => &mut self.local,
+        }
     }
 
     pub(crate) fn server_names(
         &self,
         desired: &BTreeMap<String, Server>,
         session: &Session,
+        scope: Option<Scope>,
     ) -> BTreeSet<String> {
         desired
             .keys()
             .chain(session.servers.keys())
-            .chain(self.pending.keys())
+            .chain(self.project.pending.keys())
+            .chain(self.local.pending.keys())
+            .filter(|name| scope.is_none_or(|scope| self.owner(name, desired) == scope))
             .cloned()
             .collect()
     }
 
     pub(crate) fn pending(&self, name: &str) -> bool {
-        self.pending.contains_key(name)
+        self.local.pending.contains_key(name)
+            || (self.registration_scope(name) == Scope::Project
+                && self.project.pending.contains_key(name))
     }
 
-    pub(crate) fn stage(&mut self, name: String, server: Option<Server>) -> Result<(), McpError> {
-        self.version = self
+    pub(crate) fn stage(
+        &mut self,
+        scope: Scope,
+        name: String,
+        server: Option<Server>,
+    ) -> Result<(), McpError> {
+        let registry = self.registry_mut(scope);
+        registry.version = registry
             .version
             .checked_add(1)
             .ok_or_else(|| project_error("configuration version exhausted"))?;
-        self.pending.insert(
+        registry.pending.insert(
             name,
             server.map(|server| Registration {
-                version: self.version,
+                version: registry.version,
                 enabled: server.enabled,
                 config: server.managed.then_some(server.config),
             }),
@@ -183,31 +282,56 @@ impl Settings {
         Ok(())
     }
 
-    pub(crate) fn promote(&mut self, names: &BTreeSet<String>, runtime: &McpRuntime) {
+    pub(crate) fn promote(
+        &mut self,
+        names: &BTreeSet<String>,
+        runtime: &McpRuntime,
+    ) -> Result<Option<Scope>, McpError> {
+        let mut edited = None;
         for name in names {
-            if let Some(entry) = self.pending.remove(name) {
+            let scope = self.registration_scope(name);
+            let registry = self.registry_mut(scope);
+            if let Some(entry) = registry.pending.remove(name) {
+                // A single atomic replace cannot commit two distinct files.
+                if edited
+                    .replace(scope)
+                    .is_some_and(|previous| previous != scope)
+                {
+                    return Err(project_error(
+                        "Reload pending project and session changes separately using scope",
+                    ));
+                }
                 if entry.is_none() && !runtime.servers.contains_key(name) {
-                    self.applied.remove(name);
+                    registry.applied.remove(name);
                 } else {
-                    self.applied.insert(name.clone(), entry);
+                    registry.applied.insert(name.clone(), entry);
                 }
             }
         }
+        Ok(edited)
     }
 
     pub(crate) fn commit(&self, project: &Project, original: &Self) -> Result<(), McpError> {
         let _writer = project.serialized_writer().map_err(project_error)?;
-        if Self::load(project)? != *original {
+        if Self::read(project, self.local_path.clone())? != *original {
             return Err(project_error(
-                "project MCP settings changed during preparation. Inspect mcp_status before applying another change",
+                "MCP settings changed during preparation. Inspect mcp_status before applying another change",
             ));
         }
-        if self != original {
-            let bytes = serde_json::to_vec_pretty(self).map_err(project_error)?;
-            replace_private_durable_file(&project.control_directory().join(FILE), &bytes)
-                .map_err(project_error)?;
-        }
-        Ok(())
+        let (path, registry) = if self.local != original.local {
+            (
+                self.local_path
+                    .clone()
+                    .ok_or_else(|| project_error("Session scope requires an active Chat"))?,
+                &self.local,
+            )
+        } else if self.project != original.project {
+            (project.control_directory().join(FILE), &self.project)
+        } else {
+            return Ok(());
+        };
+        let bytes = serde_json::to_vec_pretty(registry).map_err(project_error)?;
+        replace_private_durable_file(&path, &bytes).map_err(project_error)
     }
 }
 
@@ -233,6 +357,7 @@ impl Session {
                 let (connection, tool_count) = self.connection_status(name);
                 ServerObservation {
                     name: name.clone(),
+                    scope: server.scope,
                     active_version: server.version,
                     enabled: server.enabled,
                     transport: server.transport(),
@@ -285,9 +410,35 @@ impl McpRuntime {
         &self,
         project: &Project,
         startup: Startup,
+        id: Option<&StreamId>,
     ) -> Result<(), McpError> {
-        let mut session = Session::default();
-        for (name, server) in Settings::load(project)?.resolve(self, false) {
+        let session = self.prepare_session(project, startup, id).await?;
+        *self.session() = session;
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_session(
+        &self,
+        project: &Project,
+        startup: Startup,
+        id: Option<&StreamId>,
+    ) -> Result<Session, McpError> {
+        let mut session = Session {
+            id: id.cloned(),
+            ..Session::default()
+        };
+        let previous = self.session().clone();
+        for (name, server) in Settings::load(project, id)?.resolve(self, false) {
+            // /agent use starts a different Session in this process. Reuse
+            // only unchanged inherited clients, never Session registrations.
+            if previous.servers.get(&name) == Some(&server)
+                && let Some(client) = previous.connections.get(&name)
+                && !client.is_closed()
+            {
+                session.connections.insert(name.clone(), Arc::clone(client));
+                session.servers.insert(name, server);
+                continue;
+            }
             // A missing project executable must remain repairable from Chat.
             // StartupFailed is emitted by connect. Explicit inspection, model
             // replacement and inherited Config v1 entries still fail closed.
@@ -299,8 +450,7 @@ impl McpRuntime {
                 session.errors.insert(name, error.to_string());
             }
         }
-        *self.session() = session;
-        Ok(())
+        Ok(session)
     }
 
     pub(crate) fn current_tools(&self) -> Vec<McpCatalogTool> {

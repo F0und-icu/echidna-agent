@@ -55,6 +55,119 @@ fn http_registration(url: &str) -> Value {
 }
 
 #[test]
+fn session_registration_survives_resume_without_reaching_sibling_chats() {
+    let root = TemporaryDirectory::new("mcp-session");
+    let harness = TemporaryDirectory::new("mcp-session-config");
+    initialize_project(root.path());
+    let first = writing_agent(root.path(), "session-owner");
+    let next = writing_agent(root.path(), "session-peer");
+    let peer = spawn_responses_server(vec![(200, catalog_response()); 3]);
+    let mut local = http_registration(&peer.base_url);
+    local["scope"] = json!("session");
+    let provider = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        batch(
+            "step1",
+            &[(
+                "controls",
+                "tool_search",
+                json!({"query":"mcp server management"}),
+            )],
+        ),
+        batch(
+            "step2",
+            &[
+                ("register", "mcp_register", local),
+                (
+                    "reload",
+                    "mcp_reload",
+                    json!({"name":"fixture","scope":"session"}),
+                ),
+                ("project", "mcp_list", json!({"scope":"project"})),
+                ("local", "mcp_status", json!({"name":"fixture"})),
+            ],
+        ),
+        batch(
+            "step3",
+            &[("search", "tool_search", json!({"query":REMOTE_TOOL}))],
+        ),
+        Response(200, text_response("ready", "step4")),
+    ]);
+    let config = write_context_window_config(harness.path(), &provider.base_url, 272000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Use only this Session.\n/exit\n",
+        &["--agent", first.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let id = session_id(root.path());
+    let state = reduced_session(&Project::discover(root.path()).unwrap(), &id);
+    assert_eq!(success(&state, "register")["scope"], "session");
+    assert_eq!(success(&state, "reload")["tool_count"], 1);
+    assert_eq!(success(&state, "project")["servers"], json!([]));
+    assert_eq!(success(&state, "local")["servers"][0]["scope"], "session");
+    assert_eq!(
+        success(&state, "search")["matches"][0]["name"],
+        local_name()
+    );
+    let registry = root
+        .path()
+        .join(".echidna/sessions")
+        .join(&id)
+        .join("mcp.json");
+    let before = fs::read(&registry).unwrap();
+    assert!(!root.path().join(".echidna/mcp.json").exists());
+    let sibling = run_chat(
+        root.path(),
+        &config,
+        "/exit\n",
+        &["--output-format", "jsonl"],
+    );
+    assert!(
+        sibling.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sibling.stderr)
+    );
+    let events = super::super::jsonl_display::records(&sibling.stdout);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "input" && e["mcp"] == json!([]))
+    );
+    let resumed = run_chat(
+        root.path(),
+        &config,
+        &format!("/agent use {}\n/exit\n", next.display()),
+        &["--resume", &id, "--output-format", "jsonl"],
+    );
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let events = super::super::jsonl_display::records(&resumed.stdout);
+    let mut prompts = events
+        .iter()
+        .filter(|e| e["type"] == "input" && e["mode"] == "task");
+    let server = &prompts.next().unwrap()["mcp"][0];
+    assert_eq!(server["scope"], "session");
+    assert_eq!(server["connection"], "ready");
+    assert_eq!(prompts.next().unwrap()["mcp"], json!([]));
+    assert_eq!(fs::read(registry).unwrap(), before);
+    assert!(
+        take_requests(peer, 3, "registration, reload, resume")
+            .iter()
+            .all(|v| v["method"] == "tools/list")
+    );
+    take_requests(provider, 5, "session registration");
+}
+
+#[test]
 fn current_chat_registers_probes_reloads_searches_and_calls_without_restarting() {
     let root = TemporaryDirectory::new("mcp-managed-chat");
     let harness = TemporaryDirectory::new("mcp-managed-config");
@@ -416,7 +529,7 @@ fn failed_reload_keeps_the_previous_connection_and_restart_configuration() {
         .unwrap();
     assert_eq!(
         prompt["mcp"],
-        json!([{"name":"fixture","transport":"http","protocol_version":"2026-07-28","active_version":1,"enabled":true,"connection":"ready","tool_count":1}])
+        json!([{"name":"fixture","scope":"project","transport":"http","protocol_version":"2026-07-28","active_version":1,"enabled":true,"connection":"ready","tool_count":1}])
     );
     assert_eq!(
         success(&state, "old-client")["mcp_result"]["structuredContent"]["tag"],
@@ -584,7 +697,7 @@ fn stdio_project_registration_is_isolated_and_survives_resume() {
         .iter()
         .filter(|event| event["type"] == "input" && event["mode"] == "task");
     assert_eq!(prompts.next().unwrap()["mcp"], json!([]));
-    let server = json!([{"name":name,"transport":"stdio","protocol_version":"2025-11-25","active_version":2,"enabled":true,"connection":"ready","tool_count":2}]);
+    let server = json!([{"name":name,"scope":"project","transport":"stdio","protocol_version":"2025-11-25","active_version":2,"enabled":true,"connection":"ready","tool_count":2}]);
     assert_eq!(prompts.next().unwrap()["mcp"], server);
     for prompt in prompts {
         assert_eq!(prompt["mcp"], server);
@@ -681,7 +794,7 @@ fn rejected_registration_cannot_persist_an_invalid_schema_or_unbind_a_named_tool
             &[(
                 "controls",
                 "tool_search",
-                json!({"query":"mcp_register mcp_remove mcp_reload mcp_status"}),
+                json!({"query":"mcp_register mcp_remove mcp_reload mcp_status mcp_list"}),
             )],
         ),
         batch(
@@ -693,7 +806,12 @@ fn rejected_registration_cannot_persist_an_invalid_schema_or_unbind_a_named_tool
                     http_registration(&malformed.base_url),
                 ),
                 ("before", "mcp_status", json!({"name":"fixture"})),
-                ("stage-remove", "mcp_remove", json!({"name":"fixture"})),
+                ("manual", "mcp_list", json!({"scope":"session"})),
+                (
+                    "stage-remove",
+                    "mcp_remove",
+                    json!({"name":"fixture","scope":"project"}),
+                ),
                 ("would-unbind", "mcp_reload", json!({"name":"fixture"})),
                 ("hidden", "tool_search", json!({"query":local_name()})),
             ],
@@ -725,6 +843,9 @@ fn rejected_registration_cannot_persist_an_invalid_schema_or_unbind_a_named_tool
         ToolResultStatus::Failed
     );
     assert_eq!(success(&state, "before")["config_version"], 0);
+    assert_eq!(success(&state, "before")["servers"][0]["scope"], "session");
+    assert_eq!(success(&state, "manual")["servers"][0]["name"], "fixture");
+    assert_eq!(success(&state, "stage-remove")["scope"], "project");
     assert_eq!(
         result(&state, "would-unbind").status,
         ToolResultStatus::Failed

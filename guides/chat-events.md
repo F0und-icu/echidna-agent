@@ -38,7 +38,7 @@ containing it and need a compatible newer binary.
 | `host_context` | `session_id`, `status` (`applied` or `rejected`), `message` and `revision` (BLAKE3 of the applied UTF-8 text or null on rejection). Applied includes unchanged text. The Session event records changes, while user History and model admission remain unchanged by this control. |
 | `model_reload` | `session_id`, `status` (`applied` or `rejected`), `message`, active primary `model` and nullable `reasoning_effort`, `vision_mode`, nullable dedicated `vision_model` and `vision_reasoning_effort`, `model_request_limit_per_turn` (0 means unlimited), `auto_compact`, nullable configured `compaction_reasoning_effort` and `task_selection_reasoning_effort`. Sorted arrays report `configured_mcp_servers` (active TOML IDs before project overrides), `mcp_servers` (connection IDs) and `mcp_tools` (local tool names). Both outcomes report the active values. Wait for the following `input.mode=task` before sending another command. |
 | `input` | `mode` is `task`, `processing` or `paste`. A task prompt with `active_processes: true` still owns Jobs or PTYs. Keep that child alive when switching views. A task prompt can carry `recovery` while normal task input is blocked. For `resume`, send `/resume` to rebuild the provider session. For `context`, inspect `/context` or request `/compact`. Neither operation replays the stopped task. Wait for the next task prompt without `recovery` before sending a new task. |
-| `input.mcp` | At each task prompt the child reports the servers loaded in this Chat, sorted by `name`. Each entry has `active_version` (0 for an inherited TOML entry), `enabled`, `transport` (`stdio` or `http`), `protocol_version`, `connection` (`ready`, `closed`, `unknown` or `disconnected`) and discovered `tool_count`. An empty array means no servers are loaded. Older children omit this field and `configured_mcp_servers`. This observation performs no probe. Project settings can differ when another Chat applies a change or a server fails to start. |
+| `input.mcp` | At each task prompt the child reports the servers loaded in this Chat, sorted by `name`. Each entry has `scope` (`session` or `project`), `active_version` (0 for inherited TOML), `enabled`, `transport` (`stdio` or `http`), `protocol_version`, `connection` (`ready`, `closed`, `unknown` or `disconnected`) and discovered `tool_count`. An empty array means no servers are loaded. Children predating Session registrations omit `scope` and report positive versions only for project entries. Earlier builds can omit the whole array. This observation performs no probe. Saved settings can differ from the active catalog. |
 | `assistant_delta` | Append `text` to the assistant's draft. Preserve embedded whitespace. |
 | `sample` | `role`, process-local `request_id` and `state` (`started`, `completed`, `rejected` or `interrupted`). Use the primary sample boundary to mark abandoned draft output. Completion here refers to the Provider stream. |
 | `turn` | `state` is `completed`, `cancelled` or `stopped`. Wait for the next input event before soliciting a new task. |
@@ -69,8 +69,9 @@ fresh ProviderSession. A rejected reload leaves the active model unchanged.
 Successful reload adds a Session event that older Echidna binaries do not
 understand; use a binary with model-reload support to reopen that Session.
 
-The [native project MCP controls](setup.en.md#manage-project-mcp-servers)
-use ordinary Tool events. A successful `mcp_reload` switches the active Chat's
+The [native MCP controls](setup.en.md#manage-project-mcp-servers)
+use ordinary Tool events. A registration with `scope=session` follows this
+Session across restarts. A successful `mcp_reload` switches the active Chat's
 catalog after the current batch finishes. It retains the existing model and
 ProviderSession. A background Chat keeps its own connections until it reloads.
 Use `mcp_status` to compare saved and active versions, and `tool_search` to
