@@ -157,7 +157,11 @@ Session registrations take precedence over project entries of the same
 name. When both scopes have staged changes, reload each scope separately.
 Registration, enablement and removal stage changes. A successful
 reload keeps the current batch on its original catalog and publishes the new
-catalog for the next model request. Other running Chats retain their own
+catalog for the next model request. Replacing or disabling an active tool
+mid-turn preserves the conversation when the original input and completed
+reasoning can be retained exactly. In the request audit, `TOOLS_CHANGED`
+indicates a full request with updated tool definitions.
+Other running Chats retain their own
 connections until explicitly reloaded. New Chats inherit only the applied
 project registrations. If discovery or admission fails, the previous settings and clients
 remain available. Correct the staged entry before reloading again.

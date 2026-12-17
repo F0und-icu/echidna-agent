@@ -139,6 +139,90 @@ impl ResolvedToolPlan {
         &self.resolved_specs
     }
 
+    /// The plans are captured before activation. The two advertised lists
+    /// include the promotions for each Step.
+    pub(crate) fn permits_delivery_change<'a>(
+        &self,
+        prior: &Self,
+        previous: &[ToolSpec],
+        current: &[ToolSpec],
+        same_turn: bool,
+        results: impl Iterator<Item = &'a ToolResult>,
+    ) -> bool {
+        if !same_turn {
+            return self.fingerprint == prior.fingerprint
+                && current == self.advertised_specs
+                && self.is_deferred_extension(current, previous);
+        }
+        // Older task captures first recorded a Deferred catalog on a later
+        // source refresh. Exact additions preserve all advertised definitions
+        // even when the catalog first appears at the discovery Step.
+        self.is_deferred_extension(previous, current)
+            || (self.fingerprint != prior.fingerprint && self.is_mcp_reload_of(prior, results))
+    }
+
+    fn is_deferred_extension(&self, base: &[ToolSpec], promoted: &[ToolSpec]) -> bool {
+        promoted.len() > base.len()
+            && base.iter().all(|spec| promoted.contains(spec))
+            && promoted.iter().all(|spec| {
+                base.contains(spec)
+                    || self
+                        .deferred_specs
+                        .iter()
+                        .find(|deferred| deferred.name == spec.name)
+                        .is_some_and(|deferred| {
+                            let mut activated = deferred.clone();
+                            activated.exposure = ToolExposure::Direct;
+                            &activated == spec
+                        })
+            })
+    }
+
+    /// Only servers in a successful native reload may replace or withdraw
+    /// their definitions.
+    fn is_mcp_reload_of<'a>(
+        &self,
+        prior: &Self,
+        results: impl Iterator<Item = &'a ToolResult>,
+    ) -> bool {
+        let mut servers = BTreeSet::new();
+        for result in results {
+            if result.tool_name.as_str() != "mcp_reload"
+                || result.status != ToolResultStatus::Succeeded
+            {
+                continue;
+            }
+            let Some(names) = result.output["servers"].as_array() else {
+                return false;
+            };
+            if result.output["applied"] != true {
+                return false;
+            }
+            for name in names {
+                let Some(name) = name.as_str() else {
+                    return false;
+                };
+                servers.insert(name);
+            }
+        }
+        let unchanged = |spec: &&ToolSpec| {
+            // Server IDs may themselves contain double underscores.
+            !spec
+                .name
+                .as_str()
+                .strip_prefix("mcp__")
+                .and_then(|remote| remote.rsplit_once("__"))
+                .is_some_and(|(server, _)| {
+                    servers.contains(server) && spec.version.starts_with("mcp-")
+                })
+        };
+        prior
+            .resolved_specs
+            .iter()
+            .filter(unchanged)
+            .eq(self.resolved_specs.iter().filter(unchanged))
+    }
+
     pub fn advertised_spec(&self, name: &ToolName) -> Option<&ToolSpec> {
         self.advertised_specs
             .binary_search_by(|spec| spec.name.cmp(name))

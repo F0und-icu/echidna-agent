@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::domain::model::{ContentItem, ModelInputIR};
-use crate::domain::tools::{ResolvedToolPlan, ToolExposure};
+use crate::domain::tools::ResolvedToolPlan;
 
 use super::canonical::{
     ContextError, ProviderSessionId, ProviderSessionRef, ProviderSessionRole, RequestHash,
@@ -35,7 +35,7 @@ pub enum BaselineInvalidationReason {
 impl BaselineInvalidationReason {
     /// Coarse reason whitelist for distinct Full delivery in manifests.
     /// Actual input pairs also require permits_full_input_relationship;
-    /// Tool activation/expiry continuation additionally needs the live Baseline proof.
+    /// Tool activation, expiry and reload also require the live Baseline proof.
     pub(crate) const fn permits_distinct_full_delivery(self) -> bool {
         matches!(
             self,
@@ -56,7 +56,7 @@ impl BaselineInvalidationReason {
     }
 
     /// Shared current-input relationship for runtime admission and audit.
-    /// ToolsChanged additionally needs the live prior-prefix/activation proof;
+    /// ToolsChanged additionally needs the live prior-prefix and Tool-plan proof;
     /// an audit records that admitted delivery, not a second ProviderSession.
     pub(crate) fn permits_full_input_relationship(
         self,
@@ -166,41 +166,33 @@ impl ProviderSession {
         snapshot: &StepSnapshot,
         previous: &ModelInputIR,
         candidate: &ModelInputIR,
-        expired_plan: Option<&ResolvedToolPlan>,
+        prior_plan: &ResolvedToolPlan,
+        current_plan: &ResolvedToolPlan,
+        same_turn: bool,
     ) -> bool {
         let Some(baseline) = &self.baseline else {
             return false;
         };
-        let additive = candidate.tool_specs.len() > previous.tool_specs.len()
-            && previous
-                .tool_specs
-                .iter()
-                .all(|spec| candidate.tool_specs.contains(spec));
-        let expiry = expired_plan.is_some_and(|plan| {
-            candidate.tool_specs == plan.advertised_specs()
-                && candidate.tool_specs.len() < previous.tool_specs.len()
-                && candidate
-                    .tool_specs
-                    .iter()
-                    .all(|spec| previous.tool_specs.contains(spec))
-                && previous.tool_specs.iter().all(|spec| {
-                    candidate.tool_specs.contains(spec)
-                        || plan.deferred_specs().iter().any(|base| {
-                            let mut activated = base.clone();
-                            activated.exposure = ToolExposure::Direct;
-                            &activated == spec
-                        })
-                })
-        });
-        if self.pending_reset.is_some()
-            || self.reference != snapshot.provider_session
-            || !(additive || expiry)
-        {
+        if self.pending_reset.is_some() || self.reference != snapshot.provider_session {
             return false;
         }
-        matches!(
-            baseline.assess(snapshot, &baseline.request.tool_schema_hash),
-            BaselineAssessment::AppendOnlyCandidate { .. }
+        let BaselineAssessment::AppendOnlyCandidate { delta_items } =
+            baseline.assess(snapshot, &baseline.request.tool_schema_hash)
+        else {
+            return false;
+        };
+        // A previous batch's reload cannot justify a later edit. Only read
+        // results appended after the verified input and model output.
+        let results = delta_items.iter().filter_map(|item| match item {
+            ContentItem::ToolResult { result } => Some(result),
+            _ => None,
+        });
+        current_plan.permits_delivery_change(
+            prior_plan,
+            &previous.tool_specs,
+            &candidate.tool_specs,
+            same_turn,
+            results,
         )
     }
 

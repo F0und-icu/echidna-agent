@@ -1108,6 +1108,7 @@ where
         let mut unactivated_tool_plan = self
             .tools
             .resolve_tool_plan(&self.active_tool_exposure_plan, &deferred_activations)?;
+        let mut catalog_refresh_pending = false;
         let mut selected_plan_hash = None;
         let current_input_ref = input_provenance
             .get(&0)
@@ -1182,7 +1183,7 @@ where
                     .resolve_tool_plan(&self.active_tool_exposure_plan, &deferred_activations)?
             };
             let tool_specs = resolved_tool_plan.advertised_specs();
-            if self.selected_task_common_source_changed() {
+            if catalog_refresh_pending || self.selected_task_common_source_changed() {
                 let stage = task_context
                     .as_deref_mut()
                     .ok_or(AgentLoopError::TaskContextSourceChanged)?;
@@ -1218,15 +1219,8 @@ where
                         Err(error) => return Err(error),
                     },
                 );
+                catalog_refresh_pending = false;
             }
-            let expired_plan = (!turn_has_committed_sample)
-                .then_some(())
-                .and_then(|_| {
-                    self.committed_delivery
-                        .as_ref()
-                        .map(|state| &state.unactivated_tool_plan)
-                })
-                .filter(|prior| *prior == &resolved_tool_plan);
             let turn = TurnContext::new(
                 turn_id.clone(),
                 self.model.clone(),
@@ -1344,9 +1338,8 @@ where
                     request_index,
                     capabilities: &capabilities,
                     renderer: sampling_step.prompt_renderer(),
-                    activation_or_expiry: !deferred_activations.names().is_empty()
-                        || expired_plan.is_some(),
-                    expired_plan,
+                    same_turn: turn_has_committed_sample,
+                    unactivated_tools: &unactivated_tool_plan,
                 })?;
             self.last_baseline_assessment = Some(assessment.clone());
             let (request, request_delivery_map) =
@@ -1621,10 +1614,15 @@ where
                 self.active_tool_exposure_plan = self
                     .prompt_composition
                     .tool_exposure_for_catalog(&self.tools.catalog())?;
-                unactivated_tool_plan = self.tools.resolve_tool_plan(
+                let published = self.tools.resolve_tool_plan(
                     &self.active_tool_exposure_plan,
                     &DeferredActivationSet::default(),
                 )?;
+                // The task capture supplies the catalog for replay, including
+                // Deferred tools which may only be discovered in a later step.
+                catalog_refresh_pending = task_context.is_some()
+                    && published.fingerprint() != unactivated_tool_plan.fingerprint();
+                unactivated_tool_plan = published;
             }
             let scheduled = scheduled?;
             for execution in &scheduled.executions {
@@ -1687,7 +1685,7 @@ where
                     detached: detached_input,
                     tool_specs: tool_plan.advertised_specs(),
                     task_selection_pending: selected_plan_hash.is_some(),
-                    source_refresh_pending: selected_source_changed
+                    source_refresh_pending: (catalog_refresh_pending || selected_source_changed)
                         && request_budget.remaining() != Some(0),
                 };
                 stage.apply(self, &active).await?;
@@ -1745,6 +1743,7 @@ where
                             Err(error) => return Err(error),
                         },
                     );
+                    catalog_refresh_pending = false;
                 }
             }
         }

@@ -96,14 +96,6 @@ impl TaskDeliveryReplay {
             .as_ref()
             .and_then(|prior| prior.step_id.rsplit_once(":step:"))
             .map(|(turn, _)| turn);
-        let expired = self
-            .committed
-            .as_ref()
-            .filter(|prior| {
-                prior_turn != Some(turn_id) && prior.unactivated_tool_plan == sources.tools
-            })
-            .map(|prior| &prior.unactivated_tool_plan);
-        let activation_or_expiry = sources.tools != sources.unactivated_tools || expired.is_some();
         let (mut candidate, mut candidate_map, mut snapshot, assessment) =
             context_state::choose_delivery(DeliveryChoiceInput {
                 state_diff: StateDiffDeliveryInput {
@@ -128,8 +120,8 @@ impl TaskDeliveryReplay {
                 request_index,
                 capabilities,
                 renderer: sources.plan.prompt_renderer(),
-                activation_or_expiry,
-                expired_plan: expired,
+                same_turn: prior_turn == Some(turn_id),
+                unactivated_tools: &sources.unactivated_tools,
             })?;
         let provider_rejected = manifest.delivery().reason()
             == RequestAuditDeliveryReason::Full(BaselineInvalidationReason::ProviderRejected);

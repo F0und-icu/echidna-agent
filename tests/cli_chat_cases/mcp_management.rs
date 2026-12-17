@@ -54,6 +54,154 @@ fn http_registration(url: &str) -> Value {
         "protocol_version":"2026-07-28","enabled":true})
 }
 
+fn verify_catalog_replay(root: &std::path::Path) {
+    let show = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root)
+        .args(["session", "show", &session_id(root)])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+}
+
+#[test]
+fn session_reload_preserves_opaque_reasoning_and_project_diff() {
+    let root = TemporaryDirectory::new("mcp-reasoning");
+    let harness = TemporaryDirectory::new("mcp-reasoning-config");
+    initialize_project(root.path());
+    let agent = writing_agent(root.path(), "writer");
+    let revised = rpc_frame(json!({"jsonrpc":"2.0","id":"1","result":{"tools":[
+        {"name":REMOTE_TOOL,"inputSchema":{"type":"object","properties":{"message":{"type":"string"}}}},
+        {"name":"another.tool","inputSchema":{"type":"object"}}
+    ]}}));
+    let peer = spawn_responses_server(vec![
+        (200, catalog_response()),
+        (200, catalog_response()),
+        (200, revised.clone()),
+        (200, revised),
+    ]);
+    let mut first = http_registration(&peer.base_url);
+    first["scope"] = json!("session");
+    let mut replacement = first.clone();
+    replacement["timeout_ms"] = json!(45000);
+    let reasoning = json!({"type":"response.output_item.done","item":{
+        "type":"reasoning","id":"rs_reload","summary":[],"encrypted_content":"retained-reload"}});
+    let search = tool_calls_response(
+        &[
+            ("activate", "tool_search", json!({"query":REMOTE_TOOL})),
+            (
+                "edit",
+                "write_file",
+                json!({"path":"notes.txt","content":"project diff","expected_hash":null}),
+            ),
+        ],
+        "discover",
+    );
+    let provider = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        batch(
+            "manage",
+            &[(
+                "controls",
+                "tool_search",
+                json!({"query":"mcp server management"}),
+            )],
+        ),
+        batch(
+            "load",
+            &[
+                ("first", "mcp_register", first),
+                ("apply", "mcp_reload", json!({"name":"fixture"})),
+            ],
+        ),
+        Response(200, format!("data: {reasoning}\n\n{search}")),
+        batch("change", &[("replace", "mcp_register", replacement)]),
+        batch(
+            "switch",
+            &[(
+                "reload",
+                "mcp_reload",
+                json!({"name":"fixture","scope":"session","session":"current"}),
+            )],
+        ),
+        batch(
+            "disable",
+            &[
+                (
+                    "stop",
+                    "mcp_enable",
+                    json!({"name":"fixture","enabled":false}),
+                ),
+                ("unload", "mcp_reload", json!({"scope":"session"})),
+            ],
+        ),
+        Response(200, text_response("reload complete", "finished")),
+    ]);
+    let config = write_context_window_config(harness.path(), &provider.base_url, 272_000);
+    let settings = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        settings.replace("incremental_input = true", "incremental_input = false"),
+    )
+    .unwrap();
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Update this session.\n/exit\n",
+        &["--agent", agent.to_str().unwrap()],
+    );
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("reload complete"),
+        "{diagnostics}"
+    );
+    let wire = take_requests(provider, 8, "MCP reasoning");
+    let remote_schema = |index: usize| {
+        wire[index]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|spec| spec["name"] == local_name())
+            .unwrap()["parameters"]
+            .clone()
+    };
+    assert!(remote_schema(5)["properties"]["execution"].is_object());
+    assert!(remote_schema(6)["properties"]["message"].is_object());
+    assert!(!advertises_remote(&wire[7]));
+    let before = wire[5]["input"].as_array().unwrap();
+    assert!(
+        wire[5]["input"]
+            .to_string()
+            .contains("project_snapshot_diff")
+    );
+    assert!(
+        before
+            .iter()
+            .any(|item| item["encrypted_content"] == "retained-reload")
+    );
+    for (pair, call_id) in wire[5..].windows(2).zip(["reload", "unload"]) {
+        let prior = pair[0]["input"].as_array().unwrap();
+        let next = pair[1]["input"].as_array().unwrap();
+        assert!(pair[1].get("previous_response_id").is_none());
+        assert!(next.starts_with(prior));
+        assert!(
+            next[prior.len()..].iter().any(|item| {
+                item["type"] == "function_call_output" && item["call_id"] == call_id
+            })
+        );
+    }
+    verify_catalog_replay(root.path());
+    assert!(
+        take_requests(peer, 4, "MCP discovery")
+            .iter()
+            .all(|r| r["method"] == "tools/list")
+    );
+}
+
 #[test]
 fn session_registration_survives_resume_without_reaching_sibling_chats() {
     let root = TemporaryDirectory::new("mcp-session");
@@ -370,6 +518,7 @@ fn current_chat_registers_probes_reloads_searches_and_calls_without_restarting()
     assert_eq!(state.execution_receipt_count(), 21);
     assert_eq!(state.request_audits().len(), 9);
     assert_eq!(fs::read(&config).unwrap(), original);
+    verify_catalog_replay(root.path());
     let events = super::super::jsonl_display::records(&output.stdout);
     let reload = events
         .iter()

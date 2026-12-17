@@ -13,8 +13,9 @@ use crate::adapters::tools::ToolRegistry;
 use crate::domain::agent_definition::BuiltinAgentTemplate;
 use crate::domain::events::StreamId;
 use crate::domain::tools::{
-    ExecutionId, ToolCall, ToolCallId, ToolExecutionPlan, ToolExposure, ToolName, ToolParallelism,
-    ToolResultStatus, ToolRetryPolicy,
+    DeferredActivationSet, ExecutionId, ResolvedToolPlan, ToolCall, ToolCallId, ToolExecutionPlan,
+    ToolExposure, ToolExposurePlan, ToolName, ToolParallelism, ToolResult, ToolResultStatus,
+    ToolRetryPolicy,
 };
 use crate::ports::tool::{ToolExecutor, ToolExecutorError};
 use crate::support::TemporaryDirectory;
@@ -69,6 +70,85 @@ async fn invoke(tools: &ToolRegistry, name: &str, args: Value) -> Value {
     );
     assert_eq!(tools.publish_catalog_changes(), name == "mcp_reload");
     outcome.result.output
+}
+
+#[tokio::test]
+async fn reload_proof_covers_only_the_named_servers_in_the_settled_batch() {
+    let root = TemporaryDirectory::new("mcp-reload-proof");
+    let project = Project::initialize(root.path()).unwrap();
+    let registry = chat(&project).await;
+    let reload = registry
+        .catalog()
+        .into_iter()
+        .find(|tool| tool.name.as_str() == "mcp_reload")
+        .unwrap();
+    let catalog = |one: &str, two: &str, builtin: &str| {
+        let mut first = reload.clone();
+        first.name = ToolName::new("mcp__notes__00000000000000000001");
+        first.version = format!("mcp-project-v1-{one}");
+        let mut second = first.clone();
+        second.name = ToolName::new("mcp__notes__local__00000000000000000002");
+        second.version = format!("mcp-project-v1-{two}");
+        let mut control = reload.clone();
+        control.version = builtin.to_owned();
+        ResolvedToolPlan::resolve(
+            [control, first, second],
+            &ToolExposurePlan::default(),
+            &DeferredActivationSet::default(),
+        )
+        .unwrap()
+    };
+    let before = catalog("a", "a", &reload.version);
+    let after = catalog("b", "a", &reload.version);
+    let activated = |plan: &ResolvedToolPlan| {
+        let mut active = plan.deferred_specs().to_vec();
+        for spec in &mut active {
+            spec.exposure = ToolExposure::Direct;
+        }
+        active
+    };
+    let previous = activated(&before);
+    let permits = |next: &ResolvedToolPlan, result: Option<&ToolResult>| {
+        next.permits_delivery_change(
+            &before,
+            &previous,
+            &activated(next),
+            true,
+            result.into_iter(),
+        )
+    };
+    let mut result = ToolResult {
+        call_id: ToolCallId::new("publish"),
+        tool_name: reload.name.clone(),
+        status: ToolResultStatus::Succeeded,
+        output: json!({"applied":true,"servers":["notes"]}),
+    };
+    assert!(permits(&after, Some(&result)));
+    assert!(!permits(&catalog("b", "b", &reload.version), Some(&result)));
+    assert!(!permits(&catalog("b", "a", "changed"), Some(&result)));
+    assert!(!permits(&after, None));
+    assert!(!after.permits_delivery_change(&before, &previous, &[], false, [&result].into_iter()));
+    result.output["applied"] = json!(false);
+    assert!(!permits(&after, Some(&result)));
+    result.output["applied"] = json!(true);
+    result.status = ToolResultStatus::Failed;
+    assert!(!permits(&after, Some(&result)));
+
+    // Earlier captures could first include the new Deferred definitions
+    // after tool_search, one Step after the reload had already settled.
+    let old = ResolvedToolPlan::resolve(
+        [reload],
+        &ToolExposurePlan::default(),
+        &DeferredActivationSet::default(),
+    )
+    .unwrap();
+    assert!(before.permits_delivery_change(
+        &old,
+        &activated(&old),
+        &previous,
+        true,
+        std::iter::empty()
+    ));
 }
 
 #[tokio::test]

@@ -902,8 +902,8 @@ pub(super) struct DeliveryChoiceInput<'a> {
     pub(super) request_index: usize,
     pub(super) capabilities: &'a ModelCapabilities,
     pub(super) renderer: &'a crate::domain::context::PromptRendererIdentity,
-    pub(super) activation_or_expiry: bool,
-    pub(super) expired_plan: Option<&'a crate::domain::tools::ResolvedToolPlan>,
+    pub(super) same_turn: bool,
+    pub(super) unactivated_tools: &'a crate::domain::tools::ResolvedToolPlan,
 }
 
 pub(super) fn choose_delivery(
@@ -970,15 +970,16 @@ pub(super) fn choose_delivery(
                 if reason.permits_full_input_relationship(full_input, &candidate)
                     && (reason != BaselineInvalidationReason::ToolsChanged
                         || candidate.is_reasoning_replay_of(full_input)
-                        || (choice.activation_or_expiry
-                            && committed.is_some_and(|previous| {
-                                choice.provider_session.tool_change_preserves_delivery(
-                                    &snapshot,
-                                    &previous.input,
-                                    &candidate,
-                                    choice.expired_plan,
-                                )
-                            }))) =>
+                        || committed.is_some_and(|previous| {
+                            choice.provider_session.tool_change_preserves_delivery(
+                                &snapshot,
+                                &previous.input,
+                                &candidate,
+                                &previous.unactivated_tool_plan,
+                                choice.unactivated_tools,
+                                choice.same_turn,
+                            )
+                        })) =>
             {
                 return Ok((candidate, map, snapshot, assessment));
             }
