@@ -126,7 +126,8 @@ impl ProviderConfigV1 {
                         | super::config::ProviderCredential::Inline(_)
                 ) {
                     return Err(invalid(
-                        "hosted image generation requires standard API-key Responses".to_owned(),
+                        "hosted_image_model overrides require standard API-key Responses"
+                            .to_owned(),
                     ));
                 }
             }

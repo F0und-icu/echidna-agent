@@ -146,14 +146,13 @@ impl ProviderComposition {
         match definition.credential() {
             ProviderCredential::Reference(_) | ProviderCredential::Inline(_) => {
                 let (adapter, _) = compose_provider(
-                    provider_id,
                     definition,
                     config.capabilities(definition),
-                    credential_source,
+                    provider_credentials(provider_id, definition, credential_source)?,
                     None,
                     None,
                     false,
-                )?;
+                );
                 Ok(ConfiguredModelCatalog::ApiKey(adapter))
             }
             ProviderCredential::ChatGptSubscription(subscription) => {
@@ -322,24 +321,43 @@ impl ProviderComposition {
 
         let agent = config.active_agent_definition();
         let media_selection = agent.media.clone();
-        let media_bindings = compose_media_bindings(&config, &media_selection, &credential_source);
+        let mut media_bindings =
+            compose_media_bindings(&config, &media_selection, &credential_source);
         let primary_definition = config.provider(&agent.primary);
-        let hosted_image = agent.media.image_provider.is_none()
-            && config.capability_mappings[&primary_definition.capability_mapping]
-                .hosted_image_generation
-            && matches!(
-                primary_definition.credential(),
-                ProviderCredential::Reference(_) | ProviderCredential::Inline(_)
-            );
-        let (primary, primary_request_adapter_version) = compose_provider(
+        let credentials = provider_credentials(
             &agent.primary,
             primary_definition,
-            config.capabilities(primary_definition),
             Arc::clone(&credential_source),
+        )?;
+        let built_in = agent.media.image_provider.is_none()
+            && config.capability_mappings[&primary_definition.capability_mapping]
+                .hosted_image_generation;
+        let profile = wire_profile(primary_definition);
+        let hosted_image = built_in && profile == ResponsesWireProfile::Standard;
+        let capabilities = config.capabilities(primary_definition);
+        // Codex uses account-bound Images requests issued by local tools.
+        // Do not also advertise a hosted Responses tool on the same sample.
+        if built_in && profile == ResponsesWireProfile::CodexSubscription {
+            use crate::adapters::tools::{MediaBinding, MediaCredential};
+            let images = MediaBinding::new(
+                primary_definition.base_url.clone(),
+                MediaBinding::CODEX_IMAGE_MODEL.to_owned(),
+                MediaCredential::CodexSubscription(credentials.0.clone()),
+                Arc::clone(&credentials.1),
+                std::time::Duration::from_millis(primary_definition.connect_timeout_ms),
+                std::time::Duration::from_millis(primary_definition.read_timeout_ms),
+            );
+            media_bindings.edit_image = capabilities.image_input.then(|| images.clone());
+            media_bindings.generate_image = Some(images);
+        }
+        let (primary, primary_request_adapter_version) = compose_provider(
+            primary_definition,
+            capabilities,
+            credentials.clone(),
             project.as_ref(),
             project.as_ref().map(|_| "primary"),
             debug,
-        )?;
+        );
         let primary = primary
             .with_hosted_image_model(
                 hosted_image && agent.media.hosted_image_model.is_none(),
@@ -356,21 +374,18 @@ impl ProviderComposition {
             .as_deref()
             .map(|vision_id| {
                 let definition = config.provider(vision_id);
-                compose_provider(
-                    vision_id,
+                let (provider, version) = compose_provider(
                     definition,
                     config.capabilities(definition),
-                    Arc::clone(&credential_source),
+                    provider_credentials(vision_id, definition, Arc::clone(&credential_source))?,
                     project.as_ref(),
                     project.as_ref().map(|_| "vision"),
                     debug,
-                )
-                .map(|(provider, version)| {
-                    (
-                        provider.with_failure_capture(debug_failures.as_deref()),
-                        version,
-                    )
-                })
+                );
+                Ok::<_, ProviderCompositionError>((
+                    provider.with_failure_capture(debug_failures.as_deref()),
+                    version,
+                ))
             })
             .transpose()?;
         let (vision, vision_request_adapter_version) = match vision {
@@ -392,14 +407,13 @@ impl ProviderComposition {
                 capabilities.reasoning_effort = Some(effort.clone());
             }
             let (provider, _) = compose_provider(
-                &agent.primary,
                 primary_definition,
                 capabilities.clone(),
-                Arc::clone(&credential_source),
+                credentials.clone(),
                 project.as_ref(),
                 project.as_ref().map(|_| label),
                 debug,
-            )?;
+            );
             let primary_profile = agent_profile.primary();
             let scoped_profile = AgentModelProfile::new(
                 agent_profile.profile().clone(),
@@ -503,16 +517,12 @@ fn compose_media_bindings(
     }
 }
 
-fn compose_provider(
+fn provider_credentials(
     provider_id: &str,
     definition: &ProviderDefinition,
-    capabilities: ModelCapabilities,
     credential_source: Arc<dyn CredentialSource>,
-    project: Option<&Project>,
-    cli_role: Option<&'static str>,
-    debug: bool,
-) -> Result<(ResponsesHttpAdapter, RequestAdapterVersion), ProviderCompositionError> {
-    let (credential_reference, credential_source) = match definition.credential() {
+) -> Result<(String, Arc<dyn CredentialSource>), ProviderCompositionError> {
+    Ok(match definition.credential() {
         ProviderCredential::Reference(reference) => (reference.to_owned(), credential_source),
         ProviderCredential::Inline(value) => {
             let reference = format!("config:inline:{provider_id}");
@@ -538,7 +548,17 @@ fn compose_provider(
             });
             (reference, source)
         }
-    };
+    })
+}
+
+fn compose_provider(
+    definition: &ProviderDefinition,
+    capabilities: ModelCapabilities,
+    (credential_reference, credential_source): (String, Arc<dyn CredentialSource>),
+    project: Option<&Project>,
+    cli_role: Option<&'static str>,
+    debug: bool,
+) -> (ResponsesHttpAdapter, RequestAdapterVersion) {
     match definition.binding {
         ProviderBinding::HttpSse => {
             let config = ResponsesHttpConfig::new(
@@ -573,7 +593,7 @@ fn compose_provider(
             };
             let adapter = adapter
                 .with_observer(cli_role.map(|role| crate::cli_model_output::observer(role, debug)));
-            Ok((adapter, request_adapter_version))
+            (adapter, request_adapter_version)
         }
     }
 }

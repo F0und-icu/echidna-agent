@@ -91,6 +91,11 @@ ECHIDNA_BIN="$HOME/.local/bin/echidna"
 并通过显式配置的 Provider 生成、编辑图片，合成语音或转写音频。Web 工作台可展示
 持久化的图片和音频；重新打开 Session 时继续使用原有 Artifact。
 
+使用 [Codex 订阅](guides/setup.md#codex-兼容订阅登录)时，在主连接的能力映射中设置
+`hosted_image_generation = true` 即可直接在 Chat 请求生图。订阅图片工具使用
+`gpt-image-2` 和当前订阅额度，无需另填 API Key 或 `hosted_image_model`。
+同时声明 `image_input = true` 可编辑已有图片。专用图片连接优先。
+
 媒体操作不会从模型名称自动推断。下面是在现有配置中添加的选择项示例；各 mapping
 须先按[配置模板](examples/README.md)定义完整字段，并仅声明对应模型实际支持的能力：
 

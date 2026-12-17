@@ -8,7 +8,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use crate::adapters::artifact_store::LocalArtifactStore;
-use crate::adapters::credentials::{CredentialSource, CredentialSourceError};
+use crate::adapters::credentials::{
+    AccountBoundCredential, CredentialResolution, CredentialSource, CredentialSourceError,
+};
 use crate::adapters::project_event_store::Project;
 use crate::adapters::tools::{
     MediaBinding, MediaBindings, MediaCredential, MediaObserver, ToolRegistry,
@@ -21,6 +23,7 @@ use crate::domain::events::{EventId, OccurredAt, StreamId};
 use crate::domain::tools::{ExecutionId, ToolCall, ToolCallId, ToolName, ToolResultStatus};
 use crate::ports::artifact::ArtifactStore;
 use crate::ports::tool::ToolExecutor;
+use crate::provider_composition::ProviderComposition;
 use crate::support::TemporaryDirectory;
 
 struct Credentials;
@@ -480,6 +483,255 @@ fn png() -> Vec<u8> {
     let mut bytes = std::io::Cursor::new(Vec::new());
     image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
     bytes.into_inner()
+}
+
+#[test]
+fn codex_images_follow_the_session_mapping_without_a_hosted_responses_tool() {
+    let directory = TemporaryDirectory::new("codex-images");
+    let store = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("private-auth");
+    let path = directory.path().join("provider.toml");
+    let codex = crate::provider_config::fixture()
+        .replacen(
+            "http://127.0.0.1:1/v1",
+            "https://chatgpt.com/backend-api/codex",
+            1,
+        )
+        .replacen(
+            "credential_ref = \"CYBER_AGENT_PRIMARY_API_KEY\"",
+            &format!("codex_subscription = {{ account = \"fixture\", auth_store = {store:?} }}"),
+            1,
+        )
+        .replacen("incremental_input = true", "incremental_input = false", 1)
+        .replacen("image_input = false", "image_input = true", 1)
+        .replace("context_window = 32768", "context_window = 272000");
+    let declared = codex.replace(
+        "[capability_mappings.text-v1]",
+        "[capability_mappings.text-v1]\nhosted_image_generation = true",
+    );
+    let compose = |source: &str| {
+        std::fs::write(&path, source).unwrap();
+        let config = ProviderComposition::load(&path, Arc::new(Credentials)).unwrap();
+        assert!(!config.primary_provider().hosted_image_default());
+        assert!(config.primary_provider().hosted_image_model().is_none());
+        let session = StreamId::new("codex-image-session");
+        ToolRegistry::for_agent(directory.path(), session.clone(), None, false)
+            .with_media_operations(session, config.media_bindings(), None)
+            .unwrap()
+    };
+    let operations = |registry: &ToolRegistry| {
+        registry
+            .catalog()
+            .into_iter()
+            .filter(|spec| spec.version == "native-media-v1")
+            .map(|spec| spec.name.to_string())
+            .collect::<Vec<_>>()
+    };
+    let ordinary = compose(&codex);
+    assert!(operations(&ordinary).is_empty());
+    let active = compose(&declared);
+    assert_eq!(operations(&active), ["edit_image", "generate_image"]);
+    assert!(operations(&ordinary).is_empty());
+    let generation_only =
+        compose(&declared.replacen("image_input = true", "image_input = false", 1));
+    assert_eq!(operations(&generation_only), ["generate_image"]);
+    let public_subscription = declared
+        .replace("codex_subscription =", "chatgpt_subscription =")
+        .replace(
+            "https://chatgpt.com/backend-api/codex",
+            crate::adapters::subscription_auth::API_BASE_URL,
+        );
+    assert!(operations(&compose(&public_subscription)).is_empty());
+    let dedicated = compose(&format!(
+        "{}\n[agent_profiles.default.media]\nimage_provider = \"vision\"\n",
+        declared.replace(
+            "[capability_mappings.vision-v1]",
+            "[capability_mappings.vision-v1]\nimage_edit = true"
+        )
+    ));
+    active.replace_media_from(&dedicated);
+    assert_eq!(operations(&active), ["edit_image"]);
+    active.replace_media_from(&ordinary);
+    assert!(operations(&active).is_empty());
+    assert!(
+        !store.exists(),
+        "building a catalog must not read or create an OAuth store"
+    );
+}
+
+struct CodexImages;
+impl CredentialSource for CodexImages {
+    fn read(&self, _: &str) -> Result<Option<String>, CredentialSourceError> {
+        panic!("subscription requests must use the paired credential")
+    }
+
+    fn resolve(&self, reference: &str) -> CredentialResolution {
+        assert_eq!(reference, "codex_subscription:fixture");
+        CredentialResolution::PendingAccountBound(Box::pin(async {
+            Ok(AccountBoundCredential::new(
+                "fixture-bearer".into(),
+                "fixture-account".into(),
+            ))
+        }))
+    }
+}
+
+fn codex_image_binding(url: String, source: Arc<dyn CredentialSource>) -> MediaBinding {
+    MediaBinding::new(
+        url,
+        MediaBinding::CODEX_IMAGE_MODEL.into(),
+        MediaCredential::CodexSubscription("codex_subscription:fixture".into()),
+        source,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+}
+
+#[tokio::test]
+async fn codex_images_generate_and_edit_artifacts_with_account_bound_json() {
+    let directory = TemporaryDirectory::new("codex-media-wire");
+    let project = Project::initialize(directory.path()).unwrap();
+    let encoded = STANDARD.encode(png());
+    let metadata = format!("{}null{}", r#"{"child":"#.repeat(128), "}".repeat(128));
+    let response = format!(r#"{{"created":1,"data":[{{"b64_json":"{encoded}","generation_id":"generated","image_metadata":{metadata}}}],"usage":{{"total_tokens":19}}}}"#).into_bytes();
+    let (generate_url, generate) = server("200 OK", "application/json", response.clone()).await;
+    let (edit_url, edit) = server("200 OK", "application/json", response).await;
+    let session = StreamId::new("codex-media");
+    let registry = ToolRegistry::for_agent(project.root(), session.clone(), None, false)
+        .with_media_operations(
+            session,
+            MediaBindings {
+                generate_image: Some(codex_image_binding(generate_url, Arc::new(CodexImages))),
+                edit_image: Some(codex_image_binding(edit_url, Arc::new(CodexImages))),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let wire = |raw: Vec<u8>, operation: &str| {
+        let request = String::from_utf8(raw).unwrap();
+        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with(&format!("POST /v1/images/{operation} HTTP/1.1")));
+        let headers = headers.to_ascii_lowercase();
+        assert!(headers.contains("authorization: bearer fixture-bearer"));
+        assert!(headers.contains("chatgpt-account-id: fixture-account"));
+        assert!(!headers.contains("x-codex-image-turn-id"));
+        assert!(headers.contains("content-type: application/json"));
+        serde_json::from_str::<Value>(body).unwrap()
+    };
+    let generated = invoke(
+        &registry,
+        "first",
+        "generate_image",
+        json!({"prompt":"draw"}),
+    )
+    .await;
+    assert_eq!(generated.result.status, ToolResultStatus::Succeeded);
+    let sent = wire(generate.await.unwrap(), "generations");
+    assert_eq!(
+        sent,
+        json!({"model":"gpt-image-2","prompt":"draw","size":"auto","quality":"auto","background":"opaque"})
+    );
+    assert_eq!(generated.result.output["request"]["request"], sent);
+    let image = &generated.result.output["response"]["data"][0];
+    assert_eq!(image["generation_id"], "generated");
+    assert_eq!(image["image_metadata_json"], metadata);
+    assert_eq!(
+        generated.result.output["response"]["usage"]["total_tokens"],
+        19
+    );
+    let source = &generated.result.output["media"][0]["artifact_id"];
+    let edited = invoke(
+        &registry,
+        "next",
+        "edit_image",
+        json!({"prompt":"edit","images":[source],"background":"transparent","quality":"high"}),
+    )
+    .await;
+    assert_eq!(edited.result.status, ToolResultStatus::Succeeded);
+    assert_eq!(edited.receipt.output_artifact_ids.len(), 1);
+    let sent = wire(edit.await.unwrap(), "edits");
+    assert_eq!(
+        sent,
+        json!({"model":"gpt-image-2","prompt":"edit","size":"auto","quality":"high","background":"transparent",
+        "images":[{"image_url":format!("data:image/png;base64,{encoded}")}]})
+    );
+    assert_eq!(
+        &edited.result.output["request"]["request"]["image_files"][0]["artifact_id"],
+        source
+    );
+    for result in [generated, edited] {
+        let output = result.result.output.to_string();
+        assert!(!output.contains(&encoded));
+        assert!(!output.contains("fixture-bearer"));
+    }
+}
+
+#[tokio::test]
+async fn codex_images_refuse_unbound_credentials_and_surface_quota_failures_once() {
+    let directory = TemporaryDirectory::new("codex-media-errors");
+    let project = Project::initialize(directory.path()).unwrap();
+    let (url, stop, count) =
+        tracked_server("429 Too Many Requests", br#"{"error":"quota"}"#, false).await;
+    let registry = |source| {
+        let session = StreamId::new("codex-errors");
+        ToolRegistry::for_agent(project.root(), session.clone(), None, false)
+            .with_media_operations(
+                session,
+                MediaBindings {
+                    generate_image: Some(codex_image_binding(url.clone(), source)),
+                    edit_image: Some(codex_image_binding(url.clone(), Arc::new(CodexImages))),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+    };
+    struct Unbound;
+    impl CredentialSource for Unbound {
+        fn read(&self, _: &str) -> Result<Option<String>, CredentialSourceError> {
+            Ok(Some("unbound-fixture-key".into()))
+        }
+    }
+    let invalid = registry(Arc::new(Unbound));
+    let denied = invoke(
+        &invalid,
+        "unbound",
+        "generate_image",
+        json!({"prompt":"draw"}),
+    )
+    .await;
+    assert_eq!(
+        denied.result.output["error_code"],
+        "media_credential_unavailable"
+    );
+    let active = registry(Arc::new(CodexImages));
+    let invalid_input = store_fixture_audio(&active, &project, "image/\ninvalid");
+    let bad_edit = invoke(
+        &active,
+        "invalid-input",
+        "edit_image",
+        json!({"prompt":"edit","images":[invalid_input]}),
+    )
+    .await;
+    assert_eq!(bad_edit.result.output["error_code"], "media_input_invalid");
+    assert!(bad_edit.result.output.get("request").is_none());
+    let rejected = invoke(
+        &active,
+        "limited",
+        "generate_image",
+        json!({"prompt":"draw"}),
+    )
+    .await;
+    assert_eq!(rejected.result.status, ToolResultStatus::Failed);
+    assert_eq!(rejected.result.output["status"], 429);
+    assert!(rejected.result.output.to_string().contains("quota"));
+    assert!(rejected.receipt.output_artifact_ids.is_empty());
+    stop.send(()).unwrap();
+    assert_eq!(count.await.unwrap(), 1);
 }
 
 #[tokio::test]

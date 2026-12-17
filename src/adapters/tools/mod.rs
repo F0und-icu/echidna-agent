@@ -756,7 +756,7 @@ impl BuiltinTool {
             Self::Pty(tool) => tool.spec(),
             Self::Memory(tool) => tool.spec(registry),
             Self::Research(tool) => tool.spec(),
-            Self::Media(tool) => tool.spec(),
+            Self::Media(tool) => tool.spec(registry),
             Self::McpManagement(tool) => tool.spec(),
             Self::SearchFiles => search::spec(),
             Self::ReadOutput => read_output::spec(registry),

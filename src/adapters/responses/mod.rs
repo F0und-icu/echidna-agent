@@ -17,10 +17,11 @@ use std::time::{Duration, Instant};
 use async_stream::try_stream;
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 
 use crate::adapters::credentials::{
-    AccountBoundCredential, CredentialResolution, CredentialSource, CredentialSourceError,
+    AccountBoundCredential, CHATGPT_ACCOUNT_ID, CredentialResolution, CredentialSource,
+    CredentialSourceError, bearer_header,
 };
 use crate::adapters::http_error_body::{
     HttpErrorBody, MAX_HTTP_ERROR_BODY_BYTES, read_bounded_http_error_body,
@@ -46,8 +47,6 @@ const MAX_OPAQUE_CONTINUATION_STORE_BYTES: usize = 16 * 1024 * 1024;
 // Standard incremental rejection classification accepts complete envelopes
 // larger than the presentation limit, but must not read an unbounded body.
 const MAX_CONTINUATION_HTTP_ERROR_BODY_BYTES: usize = 1024 * 1024;
-const MAX_CHATGPT_ACCOUNT_ID_BYTES: usize = 256;
-const CHATGPT_ACCOUNT_ID: HeaderName = HeaderName::from_static("chatgpt-account-id");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -840,15 +839,10 @@ fn validate_credential(
             credential_ref: credential_reference.to_owned(),
             message: error.to_string(),
         })?
-        .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| ModelProviderError::CredentialUnavailable {
             credential_ref: credential_reference.to_owned(),
         })?;
-    let authorization = HeaderValue::from_str(&format!("Bearer {credential}")).map_err(|_| {
-        ModelProviderError::CredentialInvalid {
-            credential_ref: credential_reference.to_owned(),
-        }
-    })?;
+    let authorization = bearer_header(&credential, credential_reference)?;
     Ok(StreamCredential {
         authorization,
         account_id: None,
@@ -859,24 +853,16 @@ fn validate_account_bound_credential(
     result: Result<AccountBoundCredential, CredentialSourceError>,
     credential_reference: &str,
 ) -> Result<StreamCredential, ModelProviderError> {
-    let (bearer, account_id) = result
+    let (authorization, account_id) = result
         .map_err(|error| ModelProviderError::CredentialSourceFailure {
             credential_ref: credential_reference.to_owned(),
             message: error.to_string(),
         })?
-        .into_parts();
-    let mut credential = validate_credential(Ok(Some(bearer)), credential_reference)?;
-    if account_id.is_empty() || account_id.len() > MAX_CHATGPT_ACCOUNT_ID_BYTES {
-        return Err(ModelProviderError::CredentialInvalid {
-            credential_ref: credential_reference.to_owned(),
-        });
-    }
-    let account_id =
-        HeaderValue::from_str(&account_id).map_err(|_| ModelProviderError::CredentialInvalid {
-            credential_ref: credential_reference.to_owned(),
-        })?;
-    credential.account_id = Some(account_id);
-    Ok(credential)
+        .into_headers(credential_reference)?;
+    Ok(StreamCredential {
+        authorization,
+        account_id: Some(account_id),
+    })
 }
 
 #[derive(Default)]

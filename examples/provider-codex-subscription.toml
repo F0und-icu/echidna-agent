@@ -31,6 +31,9 @@ supports_reasoning_summary_parameter = true
 version = 1
 text_input = true
 image_input = false
+# Enable subscription image generation after confirming account support.
+# Image edits also require image_input = true.
+# hosted_image_generation = true
 streaming = true
 tool_call = true
 structured_output = false

@@ -52,12 +52,12 @@ async fn fixture(
 }
 
 fn client(url: String) -> media::MediaHttpClient {
-    media::MediaHttpClient::new(
-        url,
-        "fixture-secret".into(),
-        Duration::from_secs(5),
-        Duration::from_secs(5),
-    )
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        "Bearer fixture-secret".parse().unwrap(),
+    );
+    media::MediaHttpClient::new(url, headers, Duration::from_secs(5), Duration::from_secs(5))
 }
 
 fn input(name: &str, mime: &str, bytes: &[u8]) -> media::MediaInput {
@@ -99,13 +99,9 @@ async fn image_generation_and_edit_preserve_actual_response_and_files() {
     let body = r#"{"created":12,"data":[{"b64_json":"aW1hZ2U="}],"usage":{"input_tokens":4,"output_tokens":5,"total_tokens":9},"output_format":"png"}"#;
     let (url, server) = fixture("200 OK", "application/json", body).await;
     let result = client(url)
-        .generate_image(
-            "image-model",
-            "draw",
-            media::ImageOptions {
-                size: Some("1024x1024".into()),
-                ..Default::default()
-            },
+        .json_image(
+            serde_json::json!({"model":"image-model","prompt":"draw","size":"1024x1024"}),
+            vec![],
         )
         .await
         .unwrap();
@@ -194,7 +190,10 @@ async fn server_failures_and_malformed_successes_are_not_accepted() {
     )
     .await;
     let error = match client(url)
-        .generate_image("image-model", "draw", Default::default())
+        .json_image(
+            serde_json::json!({"model":"image-model","prompt":"draw"}),
+            vec![],
+        )
         .await
     {
         Ok(_) => panic!("accepted error"),
@@ -208,7 +207,10 @@ async fn server_failures_and_malformed_successes_are_not_accepted() {
         let (url, server) = fixture("200 OK", "application/json", body).await;
         assert!(
             client(url)
-                .generate_image("image-model", "draw", Default::default())
+                .json_image(
+                    serde_json::json!({"model":"image-model","prompt":"draw"}),
+                    vec![]
+                )
                 .await
                 .is_err()
         );

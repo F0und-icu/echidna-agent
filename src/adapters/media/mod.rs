@@ -5,16 +5,15 @@ pub(crate) mod audio_format;
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use reqwest::header::CONTENT_TYPE;
+use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use reqwest::multipart::{Form, Part};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json, value::RawValue};
 
 use crate::adapters::http_error_body::{MAX_HTTP_ERROR_BODY_BYTES, read_bounded_http_error_bytes};
 
 pub(crate) struct MediaHttpClient {
     client: reqwest::Client,
     base_url: String,
-    api_key: String,
 }
 
 pub(crate) struct MediaInput {
@@ -99,46 +98,44 @@ fn body_error(source: reqwest::Error, status: u16, request_id: &Option<String>) 
 impl MediaHttpClient {
     pub fn new(
         base_url: String,
-        api_key: String,
+        headers: HeaderMap,
         connect_timeout: Duration,
         read_timeout: Duration,
     ) -> Self {
         let client = reqwest::Client::builder()
+            .default_headers(headers)
             .connect_timeout(connect_timeout)
             .read_timeout(read_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("media HTTP client initialization failed");
-        Self {
-            client,
-            base_url,
-            api_key,
-        }
+        Self { client, base_url }
     }
 
-    pub async fn generate_image(
+    /// The subscription endpoint takes inline image URLs for edits. API-key
+    /// edits keep the existing multipart transport.
+    pub async fn json_image(
         &self,
-        model: &str,
-        prompt: &str,
-        options: ImageOptions,
+        mut body: Value,
+        inputs: Vec<MediaInput>,
     ) -> Result<ImageResponse, MediaError> {
-        let mut body = json!({"model": model, "prompt": prompt});
-        let object = body.as_object_mut().expect("fixed JSON object");
-        if let Some(n) = options.n {
-            object.insert("n".into(), json!(n));
-        }
-        for (key, value) in options.fields() {
-            if let Some(value) = value {
-                object.insert(key.into(), json!(value));
-            }
-        }
+        let resource = if inputs.is_empty() {
+            "images/generations"
+        } else {
+            body["images"] = Value::Array(
+                inputs
+                    .into_iter()
+                    .map(|input| {
+                        let mut url = format!("data:{};base64,", input.mime);
+                        STANDARD.encode_string(input.bytes, &mut url);
+                        Value::Object(Map::from_iter([("image_url".into(), Value::String(url))]))
+                    })
+                    .collect(),
+            );
+            "images/edits"
+        };
         let response = self
-            .send(
-                self.client
-                    .post(self.endpoint("images/generations"))
-                    .bearer_auth(&self.api_key)
-                    .json(&body),
-            )
+            .send(self.client.post(self.endpoint(resource)).json(&body))
             .await?;
         decode_images(response).await
     }
@@ -168,7 +165,6 @@ impl MediaHttpClient {
             .send(
                 self.client
                     .post(self.endpoint("images/edits"))
-                    .bearer_auth(&self.api_key)
                     .multipart(form),
             )
             .await?;
@@ -189,12 +185,7 @@ impl MediaHttpClient {
             body["instructions"] = json!(instructions);
         }
         let response = self
-            .send(
-                self.client
-                    .post(self.endpoint("audio/speech"))
-                    .bearer_auth(&self.api_key)
-                    .json(&body),
-            )
+            .send(self.client.post(self.endpoint("audio/speech")).json(&body))
             .await?;
         let request_id = request_id(&response);
         let status = response.status().as_u16();
@@ -244,7 +235,6 @@ impl MediaHttpClient {
             .send(
                 self.client
                     .post(self.endpoint("audio/transcriptions"))
-                    .bearer_auth(&self.api_key)
                     .multipart(form),
             )
             .await?;
@@ -339,9 +329,29 @@ impl MediaInput {
 fn request_id(response: &reqwest::Response) -> Option<String> {
     response
         .headers()
-        .get("x-request-id")
+        .get("x-codex-imagegen-request-id")
+        .or_else(|| response.headers().get("x-request-id"))
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned)
+}
+
+#[derive(serde::Deserialize)]
+struct ImagesReply<'a> {
+    #[serde(borrow)]
+    data: Option<Vec<ImageItem<'a>>>,
+    #[serde(flatten)]
+    fields: Map<String, Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct ImageItem<'a> {
+    b64_json: Option<Value>,
+    // The optional provider metadata can be deeper than a Session event can
+    // decode. Preserve its JSON verbatim without nesting it in the transcript.
+    #[serde(borrow)]
+    image_metadata: Option<&'a RawValue>,
+    #[serde(flatten)]
+    fields: Map<String, Value>,
 }
 
 async fn decode_images(response: reqwest::Response) -> Result<ImageResponse, MediaError> {
@@ -351,7 +361,7 @@ async fn decode_images(response: reqwest::Response) -> Result<ImageResponse, Med
         .bytes()
         .await
         .map_err(|error| body_error(error, status, &request_id))?;
-    let mut metadata: Value = serde_json::from_slice(&body).map_err(|error| {
+    let reply: ImagesReply<'_> = serde_json::from_slice(&body).map_err(|error| {
         response_error(
             status,
             &request_id,
@@ -359,7 +369,8 @@ async fn decode_images(response: reqwest::Response) -> Result<ImageResponse, Med
             Some(malformed_body(&body)),
         )
     })?;
-    let Some(data) = metadata.get_mut("data").and_then(Value::as_array_mut) else {
+    let mut metadata = Value::Object(reply.fields);
+    let Some(data) = reply.data else {
         return Err(response_error(
             status,
             &request_id,
@@ -367,30 +378,28 @@ async fn decode_images(response: reqwest::Response) -> Result<ImageResponse, Med
             Some(metadata),
         ));
     };
-    if data.is_empty() {
-        return Err(response_error(
-            status,
-            &request_id,
-            "image response contains no images",
-            Some(metadata),
-        ));
-    }
-    let mut encoded_images = Vec::with_capacity(data.len());
-    let mut shape_error = None;
-    for item in data {
-        match item.as_object_mut() {
-            Some(object) => match object.remove("b64_json") {
-                Some(Value::String(encoded)) => encoded_images.push(encoded),
-                _ => {
-                    shape_error.get_or_insert("image item has no base64 payload");
-                }
-            },
-            None => {
-                shape_error.get_or_insert("image item is not an object");
-            }
+    let count = data.len();
+    let mut encoded_images = Vec::with_capacity(count);
+    let mut fields = Vec::with_capacity(count);
+    for mut item in data {
+        if let Some(Value::String(encoded)) = item.b64_json {
+            encoded_images.push(encoded);
         }
+        if let Some(raw) = item.image_metadata {
+            item.fields.insert(
+                "image_metadata_json".into(),
+                Value::String(raw.get().to_owned()),
+            );
+        }
+        fields.push(Value::Object(item.fields));
     }
-    if let Some(message) = shape_error {
+    metadata["data"] = Value::Array(fields);
+    if count == 0 || encoded_images.len() != count {
+        let message = if count == 0 {
+            "image response contains no images"
+        } else {
+            "image item has no base64 payload"
+        };
         return Err(response_error(status, &request_id, message, Some(metadata)));
     }
     let mut images = Vec::with_capacity(encoded_images.len());

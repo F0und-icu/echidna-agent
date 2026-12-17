@@ -244,19 +244,26 @@ pub(crate) fn resolve_project_image_artifact_with_provenance(
     ))
 }
 
+pub(crate) fn inspect_image_artifact(
+    bytes: &[u8],
+    media_type: &str,
+) -> Result<ValidatedImageMetadata, LocalImageError> {
+    let metadata = inspect_image_bytes(bytes, LOCAL_IMAGE_INPUT_LIMITS)?;
+    if metadata.format.media_type() != media_type {
+        return Err(LocalImageError::Artifact {
+            message: "image media type differs from immutable bytes".to_owned(),
+        });
+    }
+    Ok(metadata)
+}
+
 pub(crate) fn resolve_vision_geometry(
     project: &crate::adapters::project_event_store::Project,
     selection: &ViewImageSelection,
 ) -> Result<VisionImageGeometry, LocalImageError> {
     let metadata = |id: &ArtifactId| -> Result<ValidatedImageMetadata, LocalImageError> {
         let (media_type, bytes) = resolve_project_image_artifact(project, id)?;
-        let metadata = inspect_image_bytes(&bytes, LOCAL_IMAGE_INPUT_LIMITS)?;
-        if metadata.format.media_type() != media_type {
-            return Err(LocalImageError::Artifact {
-                message: "image media type differs from immutable bytes".to_owned(),
-            });
-        }
-        Ok(metadata)
+        inspect_image_artifact(&bytes, &media_type)
     };
     let source = metadata(&selection.source_artifact_id)?;
     let delivery = if selection.delivery_artifact_id == selection.source_artifact_id {

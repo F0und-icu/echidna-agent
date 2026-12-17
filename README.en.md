@@ -106,6 +106,12 @@ in Chat. Explicitly configured Providers can also generate and edit images,
 synthesize speech, and transcribe audio. The Web workbench displays durable images
 and audio, which remain available when a Session is reopened.
 
+For a [Codex subscription](guides/setup.en.md#codex-compatible-subscription-sign-in),
+set `hosted_image_generation = true` in the primary connection's capability mapping.
+Ask for an image in Chat. The built-in tools use `gpt-image-2` and Codex plan limits
+without an extra API key or a `hosted_image_model` override. Declare `image_input = true`
+to edit existing images. A dedicated image connection takes precedence.
+
 Media capabilities are not inferred from model names. Add only the selections you
 need to an existing configuration. Define each mapping's complete fields first
 using the [configuration templates](examples/README.md), and declare only capabilities

@@ -3,11 +3,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::adapters::artifact_store::LocalArtifactStore;
-use crate::adapters::credentials::CredentialSource;
+use crate::adapters::credentials::{
+    CHATGPT_ACCOUNT_ID, CredentialResolution, CredentialSource, bearer_header,
+};
+use crate::adapters::image::{LOCAL_IMAGE_INPUT_LIMITS, inspect_image_artifact};
 use crate::adapters::media::audio_format;
 use crate::adapters::media::{ImageOptions, MediaError, MediaHttpClient, MediaInput};
 use crate::domain::artifacts::{ArtifactId, ArtifactScope};
@@ -25,12 +29,16 @@ use super::artifact::{
 use super::resources::ResourceKeyResolver;
 use super::{ToolRegistry, decode_arguments, invalid_arguments};
 
-const INPUT_LIMIT: usize = 25 * 1024 * 1024;
+const AUDIO_INPUT_LIMIT: usize = 25 * 1024 * 1024;
+const CODEX_EDIT_IMAGES: usize = 5;
+const CODEX_QUALITY: [&str; 4] = ["auto", "low", "medium", "high"];
+const CODEX_BACKGROUND: [&str; 3] = ["auto", "opaque", "transparent"];
 
 #[derive(Clone)]
 pub(crate) enum MediaCredential {
     Inline(String),
     Reference(String),
+    CodexSubscription(String),
 }
 
 #[derive(Clone)]
@@ -44,6 +52,8 @@ pub(crate) struct MediaBinding {
 }
 
 impl MediaBinding {
+    pub(crate) const CODEX_IMAGE_MODEL: &'static str = "gpt-image-2";
+
     pub(crate) fn new(
         base_url: String,
         model: String,
@@ -62,21 +72,42 @@ impl MediaBinding {
         }
     }
 
-    fn client(&self) -> Result<MediaHttpClient, String> {
-        let key = match &self.credential {
-            MediaCredential::Inline(key) => key.clone(),
-            MediaCredential::Reference(reference) => self
-                .credential_source
-                .read(reference)
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| format!("credential reference {reference} is not set"))?,
-        };
-        if key.trim().is_empty() {
-            return Err("media API credential is empty".into());
+    fn codex(&self) -> bool {
+        matches!(self.credential, MediaCredential::CodexSubscription(_))
+    }
+
+    async fn client(&self) -> Result<MediaHttpClient, String> {
+        let mut headers = HeaderMap::new();
+        let authorization = match &self.credential {
+            MediaCredential::Inline(key) => bearer_header(key, "media"),
+            MediaCredential::Reference(reference) => {
+                let key = self
+                    .credential_source
+                    .read(reference)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("credential reference {reference} is not set"))?;
+                bearer_header(&key, reference)
+            }
+            MediaCredential::CodexSubscription(reference) => {
+                let CredentialResolution::PendingAccountBound(pending) =
+                    self.credential_source.resolve(reference)
+                else {
+                    return Err("Codex Images requires an account-bound credential".into());
+                };
+                let (authorization, account) = pending
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .into_headers(reference)
+                    .map_err(|error| error.to_string())?;
+                headers.insert(CHATGPT_ACCOUNT_ID, account);
+                Ok(authorization)
+            }
         }
+        .map_err(|error| error.to_string())?;
+        headers.insert(AUTHORIZATION, authorization);
         Ok(MediaHttpClient::new(
             self.base_url.clone(),
-            key,
+            headers,
             self.connect_timeout,
             self.read_timeout,
         ))
@@ -252,8 +283,27 @@ impl Tool {
         }
     }
 
-    pub(super) fn spec(self) -> ToolSpec {
-        let image_properties = json!({"prompt":{"type":"string","minLength":1},"images":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":16},"n":{"type":"integer","minimum":1,"maximum":10},"size":{"type":"string"},"quality":{"type":"string"},"background":{"type":"string"},"output_format":{"type":"string","enum":["png","jpeg"]}});
+    fn codex(self, registry: &ToolRegistry) -> bool {
+        registry
+            .media_bindings
+            .read()
+            .expect("media bindings lock poisoned")
+            .as_ref()
+            .and_then(|bindings| bindings.get(self))
+            .expect("registered media Tool has a binding")
+            .codex()
+    }
+
+    pub(super) fn spec(self, registry: &ToolRegistry) -> ToolSpec {
+        let codex = self.codex(registry);
+        let mut image_properties = json!({"prompt":{"type":"string","minLength":1},"images":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":16},"n":{"type":"integer","minimum":1,"maximum":10},"size":{"type":"string"},"quality":{"type":"string"},"background":{"type":"string"},"output_format":{"type":"string","enum":["png","jpeg"]}});
+        if codex {
+            image_properties["images"]["maxItems"] = json!(CODEX_EDIT_IMAGES);
+            image_properties["n"]["maximum"] = json!(1);
+            image_properties["output_format"]["enum"] = json!(["png"]);
+            image_properties["quality"]["enum"] = json!(CODEX_QUALITY);
+            image_properties["background"]["enum"] = json!(CODEX_BACKGROUND);
+        }
         let (properties, required, usage) = match self {
             Self::GenerateImage => {
                 let mut p = image_properties;
@@ -277,7 +327,7 @@ impl Tool {
             ),
         };
         let file = json!({"type":"object","properties":{"field":{"type":"string"},"artifact_id":{"type":"string"},"filename":{"type":"string"},"content_type":{"type":"string"}},"required":["field","artifact_id","filename","content_type"],"additionalProperties":false});
-        let (request_schema, response_schema) = match self {
+        let (mut request_schema, response_schema) = match self {
             Self::GenerateImage | Self::EditImage => (
                 json!({"type":"object","properties":{"model":{"type":"string"},"prompt":{"type":"string"},"n":{"type":"integer"},"size":{"type":"string"},"quality":{"type":"string"},"background":{"type":"string"},"output_format":{"type":"string"},"image_files":{"type":"array","items":file}},"required":["model","prompt","n","output_format"],"additionalProperties":false}),
                 json!({"type":"object","properties":{"data":{"type":"array","items":{"type":"object"}},"usage":{"type":"object"},"output_format":{"type":"string"}}}),
@@ -291,6 +341,10 @@ impl Tool {
                 json!({"type":"object","properties":{"text":{"type":"string"},"usage":{"type":"object"}},"required":["text"]}),
             ),
         };
+        if codex {
+            request_schema["required"] =
+                json!(["model", "prompt", "size", "quality", "background"]);
+        }
         let captured_request = json!({"type":"object","properties":{"operation":{"type":"string"},"endpoint":{"type":"string"},"model":{"type":"string"},"request":request_schema},"required":["operation","endpoint","model","request"],"additionalProperties":false});
         let mut output = json!({"type":"object","properties":{"request":captured_request,"response":response_schema,"status":{"type":"integer"},"request_id":{"type":["string","null"]},"observation_error":{"type":["string","null"]}},"required":["request","response","status","request_id","observation_error"],"additionalProperties":false});
         if self == Self::TranscribeAudio {
@@ -339,25 +393,53 @@ impl Tool {
                 if args.prompt.trim().is_empty() {
                     return Err(invalid_arguments(self.name(), "prompt must not be empty"));
                 }
+                let codex = self.codex(registry);
+                let max_images = if codex { CODEX_EDIT_IMAGES } else { 16 };
                 match (self, &args.images) {
                     (Self::GenerateImage, None) => (),
                     (Self::EditImage, Some(images))
                         if !images.is_empty()
-                            && images.len() <= 16
+                            && images.len() <= max_images
                             && images.iter().all(|id| !id.trim().is_empty()) => {}
                     _ => {
                         return Err(invalid_arguments(
                             self.name(),
-                            "edit requires 1 to 16 image Artifact IDs; generation accepts none",
+                            format!(
+                                "edit requires 1 to {max_images} image Artifact IDs; generation accepts none"
+                            ),
                         ));
                     }
                 }
-                if args.n.is_some_and(|n| !(1..=10).contains(&n)) {
-                    return Err(invalid_arguments(self.name(), "n must be between 1 and 10"));
+                let format = args.output_format.as_deref().unwrap_or("png");
+                if codex {
+                    if args.n.unwrap_or(1) != 1 || format != "png" {
+                        return Err(invalid_arguments(
+                            self.name(),
+                            "Codex Images returns one PNG per call",
+                        ));
+                    }
+                    if args
+                        .quality
+                        .as_deref()
+                        .is_some_and(|q| !CODEX_QUALITY.contains(&q))
+                        || args
+                            .background
+                            .as_deref()
+                            .is_some_and(|b| !CODEX_BACKGROUND.contains(&b))
+                    {
+                        return Err(invalid_arguments(
+                            self.name(),
+                            "unsupported Codex image quality or background",
+                        ));
+                    }
+                } else {
+                    if args.n.is_some_and(|n| !(1..=10).contains(&n)) {
+                        return Err(invalid_arguments(self.name(), "n must be between 1 and 10"));
+                    }
+                    image_media_type(format).ok_or_else(|| {
+                        invalid_arguments(self.name(), "unsupported image output_format")
+                    })?;
                 }
-                image_media_type(args.output_format.as_deref().unwrap_or("png")).ok_or_else(
-                    || invalid_arguments(self.name(), "unsupported image output_format"),
-                )?;
             }
             Self::GenerateSpeech => {
                 let args: SpeechArgs = decode_arguments(self.name(), value.clone())?;
@@ -433,7 +515,7 @@ impl Tool {
             .and_then(|bindings| bindings.get(self))
             .expect("registered media Tool has a binding")
             .clone();
-        let client = match binding.client() {
+        let client = match binding.client().await {
             Ok(client) => client,
             Err(message) => return Ok(failed(plan, "media_credential_unavailable", message)),
         };
@@ -453,19 +535,33 @@ impl Tool {
                 let format = args.output_format.as_deref().unwrap_or("png");
                 let media_type = image_media_type(format).expect("normalized image format");
                 let parent_ids = args.images.clone().unwrap_or_default();
+                let codex = binding.codex();
                 let mut inputs = Vec::new();
                 for id in &parent_ids {
-                    match read_input(registry, id) {
-                        Ok(input) if input.mime.starts_with("image/") => inputs.push(input),
-                        Ok(_) => {
+                    let input = match read_input(
+                        registry,
+                        id,
+                        LOCAL_IMAGE_INPUT_LIMITS.max_input_bytes as usize,
+                    ) {
+                        Ok(input) => input,
+                        Err(message) => return Ok(failed(plan, "media_input_invalid", message)),
+                    };
+                    if codex {
+                        if let Err(error) = inspect_image_artifact(&input.bytes, &input.mime) {
                             return Ok(failed(
                                 plan,
                                 "media_input_invalid",
-                                format!("Artifact {id} is not an image"),
+                                format!("Artifact {id}: {error}"),
                             ));
                         }
-                        Err(message) => return Ok(failed(plan, "media_input_invalid", message)),
+                    } else if !input.mime.starts_with("image/") {
+                        return Ok(failed(
+                            plan,
+                            "media_input_invalid",
+                            format!("Artifact {id} is not an image"),
+                        ));
                     }
+                    inputs.push(input);
                 }
                 let count = args.n.unwrap_or(1);
                 let mut publications = Vec::new();
@@ -486,16 +582,25 @@ impl Tool {
                     }
                     publications.push(publication);
                 }
-                let mut request = json!({"model":binding.model, "prompt":args.prompt, "n":count, "size":args.size, "quality":args.quality, "background":args.background, "output_format":format});
-                if self == Self::EditImage {
-                    request["image_files"] = Value::Array(parent_ids.iter().zip(&inputs).map(|(artifact_id, input)| json!({"field":"image[]","artifact_id":artifact_id,"filename":input.name,"content_type":input.mime})).collect());
-                }
+                let mut request = if codex {
+                    json!({"model":binding.model, "prompt":args.prompt, "size":args.size.as_deref().unwrap_or("auto"),
+                        "quality":args.quality.as_deref().unwrap_or("auto"), "background":args.background.as_deref().unwrap_or("opaque")})
+                } else {
+                    json!({"model":binding.model, "prompt":args.prompt, "n":count, "size":args.size, "quality":args.quality, "background":args.background, "output_format":format})
+                };
                 remove_null_fields(&mut request);
-                let mut parts = Vec::with_capacity(inputs.len());
-                for input in inputs {
-                    match input.into_part() {
-                        Ok(part) => parts.push(part),
-                        Err(error) => return Ok(failed(plan, "media_input_invalid", error)),
+                let mut capture = request.clone();
+                if self == Self::EditImage {
+                    let field = if codex { "images" } else { "image[]" };
+                    capture["image_files"] = Value::Array(parent_ids.iter().zip(&inputs).map(|(artifact_id, input)| json!({"field":field,"artifact_id":artifact_id,"filename":input.name,"content_type":input.mime})).collect());
+                }
+                let mut parts = Vec::new();
+                if !codex {
+                    for input in inputs.drain(..) {
+                        match input.into_part() {
+                            Ok(part) => parts.push(part),
+                            Err(error) => return Ok(failed(plan, "media_input_invalid", error)),
+                        }
                     }
                 }
                 let endpoint = if self == Self::EditImage {
@@ -510,30 +615,24 @@ impl Tool {
                     self.name(),
                     format!("{}/{endpoint}", binding.base_url.trim_end_matches('/')),
                     &binding.model,
-                    request.clone(),
+                    capture,
                 ) {
                     Ok(observation) => observation,
                     Err(error) => return Ok(failed(plan, "media_observer_failed", error)),
                 };
-                let options = ImageOptions {
-                    n: Some(count),
-                    size: args.size,
-                    quality: args.quality,
-                    background: args.background,
-                    output_format: Some(format.to_owned()),
-                };
-                let response = match self {
-                    Self::GenerateImage => {
-                        client
-                            .generate_image(&binding.model, &args.prompt, options)
-                            .await
-                    }
-                    Self::EditImage => {
-                        client
-                            .edit_image(&binding.model, &args.prompt, parts, options)
-                            .await
-                    }
-                    _ => unreachable!(),
+                let response = if self == Self::EditImage && !codex {
+                    let options = ImageOptions {
+                        n: Some(count),
+                        size: args.size,
+                        quality: args.quality,
+                        background: args.background,
+                        output_format: Some(format.to_owned()),
+                    };
+                    client
+                        .edit_image(&binding.model, &args.prompt, parts, options)
+                        .await
+                } else {
+                    client.json_image(request, inputs).await
                 };
                 let response = match response {
                     Ok(response) => response,
@@ -694,7 +793,7 @@ impl Tool {
                 let args: TranscribeArgs =
                     decode_arguments(self.name(), plan.call.arguments.clone())
                         .expect("normalized media arguments");
-                let input = match read_input(registry, &args.audio) {
+                let input = match read_input(registry, &args.audio, AUDIO_INPUT_LIMIT) {
                     Ok(input) if input.mime.starts_with("audio/") || input.mime == "video/mp4" => {
                         input
                     }
@@ -749,7 +848,7 @@ impl Tool {
     }
 }
 
-fn read_input(registry: &ToolRegistry, id: &str) -> Result<MediaInput, String> {
+fn read_input(registry: &ToolRegistry, id: &str, limit: usize) -> Result<MediaInput, String> {
     let artifact_id = ArtifactId::new(id);
     let state = super::research::load_state(&registry.project_root)?;
     let record = state
@@ -763,7 +862,7 @@ fn read_input(registry: &ToolRegistry, id: &str) -> Result<MediaInput, String> {
         .filter(|name| !name.is_empty())
         .unwrap_or("input")
         .to_owned();
-    let bytes = read_artifact_bytes_bounded(&registry.project_root, &artifact_id, INPUT_LIMIT)
+    let bytes = read_artifact_bytes_bounded(&registry.project_root, &artifact_id, limit)
         .map_err(|error| error.message)?;
     Ok(MediaInput { name, mime, bytes })
 }
