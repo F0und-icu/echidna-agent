@@ -1,17 +1,22 @@
 //! Direct operations for one JSONL Chat attached to its local Command Map.
 //! The host still owns reservations, execution attempts and report decisions.
 use std::num::NonZeroU16;
+use std::sync::Mutex;
 
 use reqwest::{Client, redirect, retry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{BuiltinTool, RegisteredTool, ToolRegistry, decode_arguments, description, spec};
+use super::{
+    BuiltinTool, RegisteredTool, ToolRegistry, decode_arguments, description, invalid_arguments,
+    spec,
+};
 use crate::domain::events::StreamId;
 use crate::domain::memory::MemoryScope;
 use crate::domain::tools::{
-    ResourceKey, ToolDeterminism, ToolEffect, ToolExecutionOutcome, ToolExecutionPlan,
-    ToolExposure, ToolName, ToolParallelism, ToolRetryPolicy, ToolSpec,
+    COMMAND_MAP_VERSION, REPORT_SUBMIT, ResourceKey, ToolDeterminism, ToolEffect,
+    ToolExecutionOutcome, ToolExecutionPlan, ToolExposure, ToolName, ToolParallelism,
+    ToolRetryPolicy, ToolSpec,
 };
 use crate::ports::tool::{ToolExecutionError, ToolExecutorError};
 
@@ -20,6 +25,7 @@ pub(super) struct Binding {
     url: String,
     actor: String,
     session: StreamId,
+    wake: Mutex<Option<String>>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -65,14 +71,29 @@ impl ToolRegistry {
             url: format!("http://127.0.0.1:{port}/api/missions/command"),
             actor: actor.to_owned(),
             session: session.clone(),
+            wake: Mutex::new(None),
         });
         Ok(self)
     }
+
+    /// Replace the envelope at every input, including non-graph follow-ups.
+    /// The coordinator still verifies the reservation against the active turn.
+    pub(crate) fn bind_command_map_input(&self, input: &str) {
+        if let Some(binding) = &self.command_map {
+            *binding.wake.lock().expect("Command Map wake lock poisoned") = input
+                .strip_prefix("[Echidna graph wake; not a new operator instruction]\n")
+                .and_then(|body| body.lines().next())
+                .map(str::to_owned);
+        }
+    }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Claim {
+struct Claim {}
+
+#[derive(Deserialize, Serialize)]
+struct Wake {
     wake: String,
 }
 
@@ -121,7 +142,7 @@ impl Tool {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Claim => "task_claim",
-            Self::Submit => "report_submit",
+            Self::Submit => REPORT_SUBMIT,
             Self::Review => "report_review",
         }
     }
@@ -133,13 +154,13 @@ impl Tool {
         let (guide, input, output) = match self {
             Self::Claim => (
                 description(
-                    "a Command Map graph wake arrives. Call this FIRST with its exact wake ID",
+                    "a Command Map graph wake arrives. Call this FIRST with no arguments. The driver binds the current wake",
                     "an assignment already has an attempt or this wake has already been claimed",
                     "one direct call without reading files, help or the graph first. Work only on claimed:true. End on claimed:false",
                     "the reserved task, attempt, Session, source project and any returned review, or a refusal reason",
                     false,
                 ),
-                json!({"type":"object","properties":{"wake":text},"required":["wake"],"additionalProperties":false}),
+                json!({"type":"object","properties":{},"required":[],"additionalProperties":false}),
                 json!({"oneOf":[
                     {"type":"object","properties":{"claimed":{"const":false},"reason":text},"required":["claimed","reason"]},
                     {"type":"object","properties":{"claimed":{"const":true},"attempt":text,"session":text,
@@ -155,8 +176,8 @@ impl Tool {
                 description(
                     "the current child attempt has finished its checks",
                     "the attempt was never assigned or already has a report",
-                    "one check per exact criterion. Evidence entries must be submitted canonical absolute artifact paths or session:<actual Session ID>. End the turn immediately after success",
-                    "the pending report ID and attempt awaiting commander review",
+                    "a standalone call with one check per exact criterion. Evidence entries must be submitted canonical absolute artifact paths or session:<actual Session ID>",
+                    "the pending report ID and attempt awaiting commander review. A successful standalone submission ends this turn",
                     false,
                 ),
                 json!({"type":"object","properties":{"attempt":text,"summary":text,"artifacts":strings,
@@ -183,7 +204,7 @@ impl Tool {
         };
         spec(
             self.name(),
-            "native-command-map-v1",
+            COMMAND_MAP_VERSION,
             guide,
             ToolExposure::Direct,
             input,
@@ -199,10 +220,25 @@ impl Tool {
 
     pub(super) fn normalize(
         self,
+        registry: &ToolRegistry,
         value: Value,
     ) -> Result<(Value, Vec<ResourceKey>), ToolExecutorError> {
         let normalized = match self {
-            Self::Claim => serde_json::to_value(decode_arguments::<Claim>(self.name(), value)?),
+            Self::Claim => {
+                decode_arguments::<Claim>(self.name(), value)?;
+                let binding = registry
+                    .command_map
+                    .as_ref()
+                    .expect("registered Command Map binding");
+                let envelope = binding.wake.lock().expect("Command Map wake lock poisoned");
+                let raw = envelope.as_deref().ok_or_else(|| {
+                    invalid_arguments(self.name(), "No graph wake in the current input.")
+                })?;
+                let wake = serde_json::from_str::<Wake>(raw).map_err(|error| {
+                    invalid_arguments(self.name(), format!("Invalid graph wake: {error}"))
+                })?;
+                serde_json::to_value(wake)
+            }
             Self::Submit => serde_json::to_value(decode_arguments::<Submit>(self.name(), value)?),
             Self::Review => serde_json::to_value(decode_arguments::<Review>(self.name(), value)?),
         };

@@ -790,7 +790,7 @@ impl BuiltinTool {
             Self::Filesystem(tool) => tool.normalize(registry, arguments),
             Self::FileWrite(tool) => tool.normalize(registry, arguments),
             Self::Command(tool) => tool.normalize(registry, arguments),
-            Self::CommandMap(tool) => tool.normalize(arguments),
+            Self::CommandMap(tool) => tool.normalize(registry, arguments),
             Self::Job(tool) => tool.normalize(registry, arguments),
             Self::Pty(tool) => tool.normalize(registry, arguments),
             Self::Memory(tool) => tool.normalize(registry, arguments),

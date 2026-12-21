@@ -1564,6 +1564,7 @@ pub(crate) async fn run(
                 batches: 0,
             };
             let outcome = {
+                tools.bind_command_map_input(&line);
                 let mut task_context = task_context::TaskContextRuntime::new(&session)
                     .with_diagnostics(composition.diagnostic_output_enabled())
                     .with_selection_provider(composition.task_selection_provider());

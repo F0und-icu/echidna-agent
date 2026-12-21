@@ -544,7 +544,11 @@ impl AgentDefinition {
                             .unwrap_or_else(|| {
                                 if spec.name.as_str() == "context_read"
                                     || spec.version == "native-mcp-v1"
-                                    || spec.version == "native-command-map-v1"
+                                    || matches!(
+                                        spec.version.as_str(),
+                                        "native-command-map-v1"
+                                            | crate::domain::tools::COMMAND_MAP_VERSION
+                                    )
                                     || (spec.version.starts_with("mcp-project-v1-")
                                         && spec.name.as_str().starts_with("mcp__"))
                                     || (spec.version == "native-media-v1"

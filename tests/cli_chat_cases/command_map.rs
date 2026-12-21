@@ -1,5 +1,5 @@
 use super::task_context::{
-    ScriptedResponse::{InitialSelection, Response},
+    ScriptedResponse::{InitialSelection, NewSelection, Response},
     definition, spawn_scripted_responses_server,
 };
 use super::*;
@@ -30,10 +30,7 @@ fn first_primary_step_can_claim_and_host_conflict_has_one_receipt() {
         InitialSelection,
         Response(
             200,
-            tool_calls_response(
-                &[("claim-1", "task_claim", json!({"wake":"wake-1"}))],
-                "claim",
-            ),
+            tool_calls_response(&[("claim-1", "task_claim", json!({}))], "claim"),
         ),
         Response(200, text_response("No assignment.", "end")),
     ]);
@@ -41,7 +38,7 @@ fn first_primary_step_can_claim_and_host_conflict_has_one_receipt() {
     let output = run_chat(
         root.path(),
         &config,
-        "Claim wake-1.\n/exit\n",
+        "/paste\n[Echidna graph wake; not a new operator instruction]\n{\"wake\":\"wake-1\",\"item\":\"one\"}\nHost context.\n/end\n/exit\n",
         &[
             "--agent",
             agent.to_str().unwrap(),
@@ -73,7 +70,7 @@ fn first_primary_step_can_claim_and_host_conflict_has_one_receipt() {
         .iter()
         .find(|tool| tool["name"] == "task_claim")
         .unwrap();
-    assert_eq!(claim["parameters"]["required"], json!(["wake"]));
+    assert!(claim["parameters"]["properties"].get("wake").is_none());
     assert!(claim["parameters"]["properties"].get("actor").is_none());
     assert!(tools.iter().any(|tool| tool["name"] == "report_submit"));
     assert!(!tools.iter().any(|tool| tool["name"] == "report_review"));
@@ -113,14 +110,14 @@ fn a_lost_claim_reply_never_becomes_a_receipt_or_a_retry() {
         InitialSelection,
         Response(
             200,
-            tool_calls_response(&[("claim", "task_claim", json!({"wake":"wake-2"}))], "lost"),
+            tool_calls_response(&[("claim", "task_claim", json!({}))], "lost"),
         ),
     ]);
     let config = write_context_window_config(root.path(), &server.base_url, 272_000);
     let output = run_chat(
         root.path(),
         &config,
-        "Claim wake-2.\n/exit\n",
+        "/paste\n[Echidna graph wake; not a new operator instruction]\n{\"wake\":\"wake-2\"}\n/end\n/exit\n",
         &[
             "--agent",
             agent.to_str().unwrap(),
@@ -159,11 +156,15 @@ fn claim_arguments_cannot_change_the_actor_or_coordinator() {
         Response(
             200,
             tool_calls_response(
-                &[(
-                    "forged",
-                    "task_claim",
-                    json!({"wake":"other","actor":"commander","url":"http://127.0.0.1:1/"}),
-                )],
+                &[
+                    (
+                        "forged",
+                        "task_claim",
+                        json!({"actor":"commander","url":"http://127.0.0.1:1/"}),
+                    ),
+                    ("copied", "task_claim", json!({"wake":"other"})),
+                    ("outside", "task_claim", json!({})),
+                ],
                 "bad",
             ),
         ),
@@ -190,20 +191,209 @@ fn claim_arguments_cannot_change_the_actor_or_coordinator() {
     );
     server.join();
     let events = session_events(root.path(), &session_id(root.path()));
-    let failure = events
-        .iter()
-        .find_map(|event| {
-            let result = &event["payload"]["item"]["result"];
-            (result["call_id"] == "forged").then_some(&result["output"]["failure"])
-        })
-        .expect("paired argument failure");
-    assert_eq!(failure["stage"], "pre_execution");
-    assert_eq!(failure["code"], "invalid_arguments");
+    for id in ["forged", "copied", "outside"] {
+        let failure = events
+            .iter()
+            .find_map(|event| {
+                let result = &event["payload"]["item"]["result"];
+                (result["call_id"] == id).then_some(&result["output"]["failure"])
+            })
+            .expect("paired argument failure");
+        assert_eq!(failure["stage"], "pre_execution");
+        assert_eq!(failure["code"], "invalid_arguments");
+    }
     assert!(
         !events
             .iter()
             .any(|e| e["event_type"] == "tool.execution_outcome_recorded")
     );
+}
+
+#[test]
+fn a_confirmed_report_finishes_after_the_paired_result_without_another_sample() {
+    let root = TemporaryDirectory::new("command-map-confirmed-report");
+    let agent = agent(root.path(), "editor");
+    let host = spawn_responses_server(vec![
+        (409, json!({"error":"Missing a check."}).to_string()),
+        (
+            200,
+            json!({"id":"r1","attempt":"a1","decision":"pending"}).to_string(),
+        ),
+    ]);
+    let port = reqwest::Url::parse(&host.base_url)
+        .unwrap()
+        .port()
+        .unwrap()
+        .to_string();
+    let submit = |id: &str, criterion: &str| {
+        tool_calls_response(
+            &[(
+                id,
+                "report_submit",
+                json!({
+                    "attempt":"a1","summary":"Verified the fixture","artifacts":[],"limitations":[],
+                    "checks":[{"criterion":criterion,"result":"passed","evidence":["session:fixture"]}]
+                }),
+            )],
+            id,
+        )
+    };
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(200, submit("first", "Old criterion")),
+        Response(200, submit("corrected", "Checked")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Submit the assigned work.\n/exit\n",
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+            "--command-map-port",
+            &port,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    for criterion in ["Old criterion", "Checked"] {
+        let request = f2a_request_body(&host.requests, "report submission");
+        assert_eq!(request["checks"][0]["criterion"], criterion);
+    }
+    host.join();
+    server.join();
+    let id = session_id(root.path());
+    let events = session_events(root.path(), &id);
+    let boundary = events
+        .iter()
+        .position(|e| {
+            e["event_type"] == "session.operator_turn_boundary_recorded"
+                && e["payload"]["kind"] == "completed"
+        })
+        .expect("settled turn");
+    let last = &events[boundary - 1];
+    assert_eq!(last["event_type"], "session.history_item_recorded");
+    assert_eq!(last["payload"]["item"]["result"]["call_id"], "corrected");
+    assert_eq!(last["payload"]["item"]["result"]["status"], "succeeded");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event_type"] == "session.request_audit_recorded")
+            .count(),
+        3
+    );
+    let execution = events
+        .iter()
+        .position(|e| {
+            e["event_type"] == "tool.execution_outcome_recorded"
+                && e["payload"]["result"]["call_id"] == "corrected"
+        })
+        .unwrap();
+    for (index, field, replacement) in [
+        (
+            boundary - 1,
+            "/payload/item/result/output/id",
+            json!("different-report"),
+        ),
+        (
+            execution,
+            "/payload/receipt/resolved_tool_plan_fingerprint",
+            json!("0".repeat(64)),
+        ),
+    ] {
+        let mut changed = events[..=boundary].to_vec();
+        *changed[index].pointer_mut(field).unwrap() = replacement;
+        let parsed = changed
+            .into_iter()
+            .map(|e| serde_json::from_value::<EventEnvelope<Value>>(e).unwrap());
+        assert!(
+            SessionReducer.reduce(parsed).is_err(),
+            "accepted changed {field}"
+        );
+    }
+    let resumed = run_chat(root.path(), &config, "/exit\n", &["--resume", &id]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+}
+
+#[test]
+fn a_follow_up_cannot_reuse_the_wake_or_hide_another_result_behind_a_report() {
+    let root = TemporaryDirectory::new("command-map-mixed-batch");
+    let agent = agent(root.path(), "editor");
+    let host = spawn_responses_server(vec![(
+        200,
+        json!({"id":"r1","attempt":"a1","decision":"pending"}).to_string(),
+    )]);
+    let port = reqwest::Url::parse(&host.base_url)
+        .unwrap()
+        .port()
+        .unwrap()
+        .to_string();
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(200, text_response("Received.", "wake")),
+        NewSelection,
+        Response(
+            200,
+            tool_calls_response(
+                &[
+                    ("stale", "task_claim", json!({})),
+                    (
+                        "report",
+                        "report_submit",
+                        json!({
+                            "attempt":"a1","summary":"Checked","artifacts":[],"limitations":[],
+                            "checks":[{"criterion":"Checked","result":"passed","evidence":["session:fixture"]}]
+                        }),
+                    ),
+                ],
+                "mixed",
+            ),
+        ),
+        Response(200, text_response("The other call failed.", "end")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "/paste\n[Echidna graph wake; not a new operator instruction]\n{\"wake\":\"wake-1\"}\n/end\nSubmit the report.\n/exit\n",
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+            "--command-map-port",
+            &port,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        f2a_request_body(&host.requests, "report")["action"],
+        "report.submit"
+    );
+    host.join();
+    for label in ["initial", "wake", "selection", "mixed"] {
+        f2a_request_body(&server.requests, label);
+    }
+    let follow_up = f2a_request_body(&server.requests, "follow-up")["input"].to_string();
+    assert!(follow_up.contains("No graph wake in the current input."));
+    assert!(follow_up.contains("pending"));
+    server.join();
 }
 
 #[test]

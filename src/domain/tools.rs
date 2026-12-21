@@ -61,6 +61,9 @@ string_id!(RerunReason);
 string_id!(JobId);
 string_id!(PtySessionId);
 
+pub(crate) const COMMAND_MAP_VERSION: &str = "native-command-map-v2";
+pub(crate) const REPORT_SUBMIT: &str = "report_submit";
+
 impl ExecutionId {
     /// The one stable execution identity for a model-originated Tool Call.
     /// Recovery uses the same identity to distinguish a durable Receipt with a

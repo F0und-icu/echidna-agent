@@ -1862,18 +1862,36 @@ fn completion_anchors(
     if audit.provider_session() != state.primary_provider_session.as_ref()
         || state.rejected_requests.contains(audit.audit_event_id())
         || state.history.items().len() <= state.latest_audit_history_len
-        || !matches!(
-            state.history.items().last(),
-            Some(ContentItem::Text {
-                role: MessageRole::Assistant,
-                ..
-            }) | Some(ContentItem::ImageArtifact {
-                role: MessageRole::Assistant,
-                ..
-            })
-        )
     {
         return Ok(None);
+    }
+    if !matches!(
+        state.history.items().last(),
+        Some(ContentItem::Text {
+            role: MessageRole::Assistant,
+            ..
+        }) | Some(ContentItem::ImageArtifact {
+            role: MessageRole::Assistant,
+            ..
+        })
+    ) {
+        let Some(result) = crate::domain::history::terminal_report(
+            state.current_model_output(),
+            verified.map(|(proof, _)| proof.input().tool_specs.as_slice()),
+        ) else {
+            return Ok(None);
+        };
+        let record = state
+            .receipt_for_call(&result.call_id)
+            .ok_or_else(|| invalid("terminal report is missing its execution receipt"))?;
+        if record.result.as_ref() != Some(result)
+            || record.receipt.resolved_tool_plan_fingerprint.as_ref()
+                != audit.resolved_tool_plan_fingerprint()
+        {
+            return Err(invalid(
+                "terminal report differs from its recorded execution or audited tool plan",
+            ));
+        }
     }
     let Some(map) = audit.full_context_delivery_map() else {
         return Ok(None);

@@ -6,7 +6,40 @@ use thiserror::Error;
 
 use super::events::EventId;
 use super::model::{ContentItem, MessageRole};
-use super::tools::{ToolCall, ToolCallId, ToolName, ToolResult};
+use super::tools::{
+    COMMAND_MAP_VERSION, REPORT_SUBMIT, ToolCall, ToolCallId, ToolName, ToolResult,
+    ToolResultStatus, ToolSpec,
+};
+
+/// Only a standalone, confirmed report can finish a child turn. Structural
+/// replay sees the paired history first, then verifies the audited catalog
+/// when the referenced request blobs are reconstructed.
+pub(crate) fn terminal_report<'a>(
+    batch: &'a [ContentItem],
+    specs: Option<&[ToolSpec]>,
+) -> Option<&'a ToolResult> {
+    let (ContentItem::ToolResult { result }, output) = batch.split_last()? else {
+        return None;
+    };
+    if result.tool_name.as_str() != REPORT_SUBMIT || result.status != ToolResultStatus::Succeeded {
+        return None;
+    }
+    let mut calls = output.iter().filter_map(|item| match item {
+        ContentItem::ToolCall { call } => Some(call),
+        _ => None,
+    });
+    if calls.next()?.call_id != result.call_id || calls.next().is_some() {
+        return None;
+    }
+    if let Some(specs) = specs
+        && !specs
+            .iter()
+            .any(|s| s.name == result.tool_name && s.version == COMMAND_MAP_VERSION)
+    {
+        return None;
+    }
+    Some(result)
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ConversationHistory {

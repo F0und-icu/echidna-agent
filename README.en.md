@@ -152,8 +152,9 @@ configuration can be shared; each Session keeps its own Agent binding, context
 and history.
 
 Command Map supplies a local coordinator port to its JSONL drivers. A child
-calls `task_claim` once for its current wake and `report_submit` with its checks
-and evidence. After the child finishes its turn, the commander verifies the
+calls `task_claim` without arguments. The driver binds the current wake.
+A successful standalone `report_submit` closes the turn when the receipt and
+result are durable, saving a model request. The commander verifies the
 evidence and calls `report_review` to accept or return the report. Ordinary
 Chats do not load these tools.
 

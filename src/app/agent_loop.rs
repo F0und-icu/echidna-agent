@@ -1156,7 +1156,7 @@ where
         let mut correction_feedback = Vec::new();
         let mut turn_has_committed_sample = false;
         let mut next_request_index = 0;
-        loop {
+        let assistant_text = loop {
             let request_index = next_request_index;
             if let Some(limit) = request_budget.limit()
                 && request_index >= limit
@@ -1587,15 +1587,7 @@ where
             }
 
             if tool_calls.is_empty() {
-                self.history.ensure_all_tool_calls_paired()?;
-                if let Some(stage) = durability.as_deref_mut() {
-                    stage(ChatDurabilityCheckpoint::OperatorTurnCompleted)?;
-                }
-                return Ok(AgentTurnOutcome::Completed {
-                    assistant_text,
-                    model_requests: request_budget.counts().primary,
-                    executions,
-                });
+                break assistant_text;
             }
 
             let scheduled = self
@@ -1658,6 +1650,15 @@ where
                     model_requests: request_budget.counts().primary,
                     executions,
                 });
+            }
+            if !cancellation.is_cancelled()
+                && crate::domain::history::terminal_report(
+                    &self.history.items()[sample_history_start..],
+                    Some(sampling_step.resolved_tool_plan().advertised_specs()),
+                )
+                .is_some()
+            {
+                break assistant_text;
             }
             if !cancellation.is_cancelled()
                 && let Some(stage) = tool_batch.as_deref_mut()
@@ -1746,7 +1747,16 @@ where
                     catalog_refresh_pending = false;
                 }
             }
+        };
+        self.history.ensure_all_tool_calls_paired()?;
+        if let Some(stage) = durability {
+            stage(ChatDurabilityCheckpoint::OperatorTurnCompleted)?;
         }
+        Ok(AgentTurnOutcome::Completed {
+            assistant_text,
+            model_requests: request_budget.counts().primary,
+            executions,
+        })
     }
 
     // Keep the existing immutable audit inputs explicit at this fixed stage.
