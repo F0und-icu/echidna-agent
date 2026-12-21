@@ -1652,9 +1652,13 @@ where
                 });
             }
             if !cancellation.is_cancelled()
+                && durability.is_some()
                 && crate::domain::history::terminal_report(
                     &self.history.items()[sample_history_start..],
-                    Some(sampling_step.resolved_tool_plan().advertised_specs()),
+                )
+                .is_some()
+                && crate::domain::history::report_submission_spec(
+                    sampling_step.resolved_tool_plan().advertised_specs(),
                 )
                 .is_some()
             {

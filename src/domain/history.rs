@@ -14,10 +14,7 @@ use super::tools::{
 /// Only a standalone, confirmed report can finish a child turn. Structural
 /// replay sees the paired history first, then verifies the audited catalog
 /// when the referenced request blobs are reconstructed.
-pub(crate) fn terminal_report<'a>(
-    batch: &'a [ContentItem],
-    specs: Option<&[ToolSpec]>,
-) -> Option<&'a ToolResult> {
+pub(crate) fn terminal_report(batch: &[ContentItem]) -> Option<(&ToolCall, &ToolResult)> {
     let (ContentItem::ToolResult { result }, output) = batch.split_last()? else {
         return None;
     };
@@ -28,17 +25,14 @@ pub(crate) fn terminal_report<'a>(
         ContentItem::ToolCall { call } => Some(call),
         _ => None,
     });
-    if calls.next()?.call_id != result.call_id || calls.next().is_some() {
-        return None;
-    }
-    if let Some(specs) = specs
-        && !specs
-            .iter()
-            .any(|s| s.name == result.tool_name && s.version == COMMAND_MAP_VERSION)
-    {
-        return None;
-    }
-    Some(result)
+    let call = calls.next()?;
+    (call.call_id == result.call_id && calls.next().is_none()).then_some((call, result))
+}
+
+pub(crate) fn report_submission_spec(specs: &[ToolSpec]) -> Option<&ToolSpec> {
+    specs
+        .iter()
+        .find(|s| s.name.as_str() == REPORT_SUBMIT && s.version == COMMAND_MAP_VERSION)
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

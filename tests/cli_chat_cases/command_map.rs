@@ -70,9 +70,16 @@ fn first_primary_step_can_claim_and_host_conflict_has_one_receipt() {
         .iter()
         .find(|tool| tool["name"] == "task_claim")
         .unwrap();
-    assert!(claim["parameters"]["properties"].get("wake").is_none());
-    assert!(claim["parameters"]["properties"].get("actor").is_none());
-    assert!(tools.iter().any(|tool| tool["name"] == "report_submit"));
+    assert_eq!(claim["parameters"]["properties"], json!({}));
+    let submit = tools
+        .iter()
+        .find(|tool| tool["name"] == "report_submit")
+        .unwrap();
+    assert!(
+        submit["parameters"]["properties"]
+            .get("execution")
+            .is_none()
+    );
     assert!(!tools.iter().any(|tool| tool["name"] == "report_review"));
     assert!(
         f2a_request_body(&server.requests, "decision")["input"]
@@ -98,9 +105,31 @@ fn first_primary_step_can_claim_and_host_conflict_has_one_receipt() {
 
 #[test]
 fn a_lost_claim_reply_never_becomes_a_receipt_or_a_retry() {
+    check_unconfirmed(
+        "task_claim",
+        json!({}),
+        spawn_responses_server_with_lengths(vec![(200, "{".to_owned(), 100)]),
+    );
+}
+
+#[test]
+fn a_report_without_an_id_cannot_finish_the_turn() {
+    check_unconfirmed(
+        "report_submit",
+        json!({
+            "attempt":"a1","summary":"Checked","artifacts":[],"limitations":[],
+            "checks":[{"criterion":"Checked","result":"passed","evidence":["session:fixture"]}]
+        }),
+        spawn_responses_server(vec![(
+            200,
+            json!({"id":"","attempt":"a1","decision":"pending"}).to_string(),
+        )]),
+    );
+}
+
+fn check_unconfirmed(name: &str, args: Value, host: LoopbackServer) {
     let root = TemporaryDirectory::new("command-map-lost-reply");
     let agent = agent(root.path(), "editor");
-    let host = spawn_responses_server_with_lengths(vec![(200, "{".to_owned(), 100)]);
     let port = reqwest::Url::parse(&host.base_url)
         .unwrap()
         .port()
@@ -110,7 +139,7 @@ fn a_lost_claim_reply_never_becomes_a_receipt_or_a_retry() {
         InitialSelection,
         Response(
             200,
-            tool_calls_response(&[("claim", "task_claim", json!({}))], "lost"),
+            tool_calls_response(&[("unconfirmed", name, args)], "lost"),
         ),
     ]);
     let config = write_context_window_config(root.path(), &server.base_url, 272_000);
@@ -136,19 +165,23 @@ fn a_lost_claim_reply_never_becomes_a_receipt_or_a_retry() {
         !output.status.success() && diagnostic.contains("Inspect the board before continuing"),
         "{diagnostic}"
     );
-    assert_eq!(f2a_request_body(&host.requests, "claim")["wake"], "wake-2");
+    let request = f2a_request_body(&host.requests, name);
+    assert_eq!(request["action"], name.replace('_', "."));
+    if name == "task_claim" {
+        assert_eq!(request["wake"], "wake-2");
+    }
     host.join();
     server.join();
     let events = session_events(root.path(), &session_id(root.path()));
-    assert!(
-        !events
-            .iter()
-            .any(|event| event["event_type"] == "tool.execution_outcome_recorded")
-    );
+    assert!(!events.iter().any(|event| {
+        event["event_type"] == "tool.execution_outcome_recorded"
+            || event["event_type"] == "session.operator_turn_boundary_recorded"
+                && event["payload"]["kind"] == "completed"
+    }));
 }
 
 #[test]
-fn claim_arguments_cannot_change_the_actor_or_coordinator() {
+fn a_bound_claim_accepts_only_an_empty_object() {
     let root = TemporaryDirectory::new("command-map-identity");
     let agent = agent(root.path(), "editor");
     let server = spawn_scripted_responses_server(vec![
@@ -163,7 +196,12 @@ fn claim_arguments_cannot_change_the_actor_or_coordinator() {
                         json!({"actor":"commander","url":"http://127.0.0.1:1/"}),
                     ),
                     ("copied", "task_claim", json!({"wake":"other"})),
-                    ("outside", "task_claim", json!({})),
+                    ("array", "task_claim", json!([])),
+                    (
+                        "rerun",
+                        "task_claim",
+                        json!({"execution":{"rerun_reason":"again"}}),
+                    ),
                 ],
                 "bad",
             ),
@@ -174,7 +212,7 @@ fn claim_arguments_cannot_change_the_actor_or_coordinator() {
     let output = run_chat(
         root.path(),
         &config,
-        "Claim the reservation.\n/exit\n",
+        "/paste\n[Echidna graph wake; not a new operator instruction]\n{\"wake\":\"bound\"}\n/end\n/exit\n",
         &[
             "--agent",
             agent.to_str().unwrap(),
@@ -191,7 +229,7 @@ fn claim_arguments_cannot_change_the_actor_or_coordinator() {
     );
     server.join();
     let events = session_events(root.path(), &session_id(root.path()));
-    for id in ["forged", "copied", "outside"] {
+    for id in ["forged", "copied", "array", "rerun"] {
         let failure = events
             .iter()
             .find_map(|event| {
@@ -318,6 +356,53 @@ fn a_confirmed_report_finishes_after_the_paired_result_without_another_sample() 
             "accepted changed {field}"
         );
     }
+    let path = root
+        .path()
+        .join(".echidna/sessions")
+        .join(&id)
+        .join("events.jsonl");
+    let original = fs::read(&path).unwrap();
+    let mut injected = events.clone();
+    let mut extra = last.clone();
+    extra["event_id"] = json!("after-delivery");
+    extra["payload"]["item"] = json!({"kind":"text","role":"assistant","text":"Not delivered"});
+    injected.insert(execution, extra);
+    for (offset, event) in injected[execution..].iter_mut().enumerate() {
+        event["sequence"] = json!(events[execution]["sequence"].as_u64().unwrap() + offset as u64);
+    }
+    let mut cached = events.clone();
+    cached[execution]["payload"]["receipt"]["cache_source"] = json!({
+        "cache_key":"key","source_stream_id":"previous","source_receipt_event_id":"prior",
+        "source_execution_id":"execution:first","source_plan_fingerprint":"0".repeat(64)
+    });
+    let mut altered = events.clone();
+    altered[execution]["payload"]["receipt"]["plan_fingerprint"] = json!("0".repeat(64));
+    let mut accepted = Vec::new();
+    for (mutation, changed) in [
+        ("injected history", injected),
+        ("cached submission", cached),
+        ("changed execution plan", altered),
+    ] {
+        let stream = changed.iter().map(|e| format!("{e}\n")).collect::<String>();
+        fs::write(&path, &stream).unwrap();
+        let show = Command::new(env!("CARGO_BIN_EXE_echidna"))
+            .current_dir(root.path())
+            .args(["session", "show", &id])
+            .output()
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), stream);
+        if show.status.success() {
+            accepted.push(mutation);
+        } else {
+            let err = String::from_utf8_lossy(&show.stderr);
+            assert!(err.contains("terminal report"), "{mutation}: {err}");
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted invalid reports: {accepted:?}"
+    );
+    fs::write(path, original).unwrap();
     let resumed = run_chat(root.path(), &config, "/exit\n", &["--resume", &id]);
     assert!(
         resumed.status.success(),
@@ -424,10 +509,20 @@ fn only_explicit_command_map_launch_offers_the_commander_review_tool() {
         f2a_request_body(&server.requests, "selection");
         let wire = f2a_request_body(&server.requests, "primary");
         let tools = wire["tools"].as_array().unwrap();
-        assert_eq!(
-            tools.iter().any(|tool| tool["name"] == "report_review"),
-            bound
-        );
+        let review = tools.iter().find(|tool| tool["name"] == "report_review");
+        assert_eq!(review.is_some(), bound);
+        if let Some(review) = review {
+            assert!(
+                review["parameters"]["properties"]
+                    .get("execution")
+                    .is_none()
+            );
+        }
+        let command = tools
+            .iter()
+            .find(|tool| tool["name"] == "run_command")
+            .unwrap();
+        assert!(command["parameters"]["properties"]["execution"].is_object());
         assert!(
             !tools
                 .iter()

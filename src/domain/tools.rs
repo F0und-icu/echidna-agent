@@ -601,6 +601,22 @@ pub struct ExecutionReceipt {
     pub file_mutations: Vec<FileMutationAudit>,
 }
 
+impl ExecutionReceipt {
+    /// Report submission has no resource keys. Reconstruct its plan from
+    /// the delivered call and audited spec, including older rerun reasons.
+    pub(crate) fn matches_report_plan(
+        &self,
+        call: &ToolCall,
+        spec: &ToolSpec,
+    ) -> Result<bool, ToolContractError> {
+        let plan =
+            ToolExecutionPlan::new(self.execution_id.clone(), call.clone(), spec, Vec::new())?;
+        let mut input = PlanFingerprintInput::from(&plan);
+        input.resolved_tool_plan_fingerprint = self.resolved_tool_plan_fingerprint.as_ref();
+        Ok(self.rerun_reason == plan.rerun_reason && self.plan_fingerprint == fingerprint(&input)?)
+    }
+}
+
 /// The single versioned payload shape for authoritative Session Events that
 /// persist an execution Receipt. The Event type distinguishes an original
 /// completion from a derived-cache hit; the Receipt itself owns the optional

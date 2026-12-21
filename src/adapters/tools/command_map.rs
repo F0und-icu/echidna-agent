@@ -223,6 +223,12 @@ impl Tool {
         registry: &ToolRegistry,
         value: Value,
     ) -> Result<(Value, Vec<ResourceKey>), ToolExecutorError> {
+        if !value.is_object() {
+            return Err(invalid_arguments(
+                self.name(),
+                "Expected an argument object.",
+            ));
+        }
         let normalized = match self {
             Self::Claim => {
                 decode_arguments::<Claim>(self.name(), value)?;
@@ -299,20 +305,21 @@ impl Tool {
         if !status.is_success() {
             return Err(unknown(format!("{status}: {result}")));
         }
+        let nonempty_id = |id: &Value| id.as_str().is_some_and(|s| !s.is_empty());
         let matches = match self {
             Self::Claim => match result["claimed"].as_bool() {
                 Some(true) => {
                     result["session"] == command["native_session"]
                         && result["task"]["worker"] == command["actor"]
-                        && result["attempt"].is_string()
-                        && result["task"]["id"].is_string()
+                        && nonempty_id(&result["attempt"])
+                        && nonempty_id(&result["task"]["id"])
                 }
                 Some(false) => result["reason"].is_string(),
                 None => false,
             },
             Self::Submit => {
                 result["attempt"] == command["attempt"]
-                    && result["id"].is_string()
+                    && nonempty_id(&result["id"])
                     && result["decision"] == "pending"
             }
             Self::Review => result["decision"] == command["decision"],

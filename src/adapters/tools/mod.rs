@@ -405,6 +405,9 @@ impl ToolRegistry {
         };
         let tool = *tool;
         let mut builtin_spec = tool.spec(self);
+        if tool.accepts_execution_control() {
+            builtin_spec.input_schema = with_execution_control(builtin_spec.input_schema);
+        }
         if let Some(template) = &mut builtin_spec.resource_key_template {
             *template = template.replace(
                 Project::DEFAULT_CONTROL_DIRECTORY,
@@ -460,12 +463,12 @@ impl ToolRegistry {
             unreachable!("registered tool is builtin or MCP")
         };
         let arguments = std::mem::take(&mut call.arguments);
-        let (arguments, rerun_reason) = split_execution_control(arguments).map_err(|error| {
-            ToolExecutorError::InvalidArguments {
-                tool_name: call.name.to_string(),
-                message: error.to_string(),
-            }
-        })?;
+        let (arguments, rerun_reason) = if tool.accepts_execution_control() {
+            split_execution_control(arguments)
+                .map_err(|error| invalid_arguments(call.name.as_str(), error.to_string()))?
+        } else {
+            (arguments, None)
+        };
         let (normalized_arguments, resource_keys) = tool.normalize(self, arguments)?;
         call.arguments = normalized_arguments;
         let mut plan = ToolExecutionPlan::new_with_rerun_reason(
@@ -754,6 +757,12 @@ impl BuiltinTool {
             Self::ToolSearch => tool_search::NAME,
         }
     }
+    // A claim, submission or decision is single-use. Its schema and decoder
+    // must agree that a rerun reason is not an input.
+    fn accepts_execution_control(self) -> bool {
+        !matches!(self, Self::CommandMap(_))
+    }
+
     fn spec(self, registry: &ToolRegistry) -> ToolSpec {
         match self {
             Self::Filesystem(tool) => tool.spec(),
@@ -877,7 +886,7 @@ fn spec(
         name: ToolName::new(name),
         version: version.to_owned(),
         description,
-        input_schema: with_execution_control(input_schema),
+        input_schema,
         output_schema,
         exposure,
         parallelism,

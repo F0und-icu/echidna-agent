@@ -354,6 +354,31 @@ fn batch_response(calls: Vec<ToolCall>) -> Vec<ModelEvent> {
 }
 
 #[tokio::test]
+async fn a_report_name_cannot_end_a_turn_without_a_durable_checkpoint() {
+    let mut tools = ProbeExecutor::new(ToolRetryPolicy::NeverAutoRetry);
+    tools.spec.name = ToolName::new("report_submit");
+    tools.spec.version = "native-command-map-v2".to_owned();
+    let mut report = call("probe-report", "output:one");
+    report.name = tools.spec.name.clone();
+    let provider = ScriptedProvider::new([
+        batch_response(vec![report]),
+        vec![ModelEvent::TextDelta {
+            text: "Finished.".to_owned(),
+        }],
+    ]);
+    let mut agent = AgentLoop::new(&provider, &tools);
+    let outcome = agent
+        .run_turn("Submit", AgentCancellation::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        AgentTurnOutcome::Completed { assistant_text, model_requests: 2, .. }
+            if assistant_text == "Finished."
+    ));
+}
+
+#[tokio::test]
 async fn resource_scheduler_parallelizes_distinct_resources_and_serializes_conflicts() {
     for (first, second, parallelism, expected_peak) in [
         ("file:/one", "file:/two", ToolParallelism::ResourceLocked, 2),

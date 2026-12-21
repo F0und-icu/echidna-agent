@@ -21,7 +21,7 @@ pub struct ModelDeliveryCommitted {
     provider_session: ProviderSessionRef,
     full_logical_hash: SemanticHash,
     previous_accepted_audit: Option<EventId>,
-    history_cutoff_event_id: EventId,
+    pub(super) history_cutoff_event_id: EventId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output_blob: Option<BlobId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

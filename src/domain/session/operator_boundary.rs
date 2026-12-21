@@ -1865,6 +1865,12 @@ fn completion_anchors(
     {
         return Ok(None);
     }
+    let Some(map) = audit.full_context_delivery_map() else {
+        return Ok(None);
+    };
+    let Some(chain) = state.model_delivery_chain(audit.audit_event_id())? else {
+        return Ok(None);
+    };
     if !matches!(
         state.history.items().last(),
         Some(ContentItem::Text {
@@ -1875,16 +1881,23 @@ fn completion_anchors(
             ..
         })
     ) {
-        let Some(result) = crate::domain::history::terminal_report(
-            state.current_model_output(),
-            verified.map(|(proof, _)| proof.input().tool_specs.as_slice()),
-        ) else {
+        let Some((call, result)) =
+            crate::domain::history::terminal_report(state.current_model_output())
+        else {
             return Ok(None);
         };
+        // Only the paired result may extend the accepted model output.
+        let delivery = chain.last().expect("chain includes the final delivery");
+        if state.history_event_ids.iter().rev().nth(1) != Some(&delivery.history_cutoff_event_id) {
+            return Err(invalid(
+                "terminal report is not adjacent to its model delivery",
+            ));
+        }
         let record = state
             .receipt_for_call(&result.call_id)
             .ok_or_else(|| invalid("terminal report is missing its execution receipt"))?;
         if record.result.as_ref() != Some(result)
+            || record.receipt.cache_source.is_some()
             || record.receipt.resolved_tool_plan_fingerprint.as_ref()
                 != audit.resolved_tool_plan_fingerprint()
         {
@@ -1892,13 +1905,18 @@ fn completion_anchors(
                 "terminal report differs from its recorded execution or audited tool plan",
             ));
         }
+        if let Some((proof, _)) = verified {
+            let spec = crate::domain::history::report_submission_spec(&proof.input().tool_specs)
+                .ok_or_else(|| invalid("terminal report is not in the audited tool plan"))?;
+            if !record
+                .receipt
+                .matches_report_plan(call, spec)
+                .map_err(|error| invalid(format!("invalid terminal report plan: {error}")))?
+            {
+                return Err(invalid("terminal report differs from its execution plan"));
+            }
+        }
     }
-    let Some(map) = audit.full_context_delivery_map() else {
-        return Ok(None);
-    };
-    let Some(chain) = state.model_delivery_chain(audit.audit_event_id())? else {
-        return Ok(None);
-    };
     if verified.is_some_and(|(proof, deliveries)| {
         proof.audit_event_id() != audit.audit_event_id()
             || proof.delivery_map() != map
