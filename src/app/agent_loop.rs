@@ -21,7 +21,7 @@ mod task_context_sample;
 mod task_delivery_replay;
 pub(crate) use task_context_sample::{
     TaskSelectionSampleOutput, compile_captured_task_context, compile_following_task_context,
-    compile_selection, verify_task_compaction_capture,
+    compile_selection, fit_core_preview, verify_task_compaction_capture,
 };
 pub(crate) use task_delivery_replay::TaskDeliveryReplay;
 

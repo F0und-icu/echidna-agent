@@ -2065,7 +2065,7 @@ fn selection_recovery_retains_prior_completed_tool_and_current_input_across_resu
         .iter()
         .rfind(|event| event["event_type"] == "session.task_context_selected")
         .unwrap();
-    assert_eq!(selection["payload"]["request_proof_version"], 11);
+    assert_eq!(selection["payload"]["request_proof_version"], 13);
     assert!(selection["payload"]["sample_event_id"].is_null());
     assert_eq!(
         selection["payload"]["fallback"]["rejected_sample_event_id"],
@@ -2644,6 +2644,96 @@ fn task_context_reference_correction_preserves_main_request_reservation() {
 }
 
 #[test]
+fn initial_core_selection_counts_all_visible_utf8_bytes_and_keeps_reference_expansion() {
+    for (bytes, unresolved) in [(1026, false), (4096, false), (4097, false), (1639, true)] {
+        let root = TemporaryDirectory::new("initial-core-selection");
+        let (agent, memory) = core_lineage_fixture(root.path());
+        let mut text = format!("# A\n{}末", "界".repeat(339));
+        if bytes > 1026 {
+            text.push_str("\n# B\n");
+        }
+        text.push_str(&"z".repeat(bytes - text.len()));
+        fs::write(&memory, &text).unwrap();
+        let expand = bytes > 4096 || unresolved;
+        let server = super::task_context_paging::paged_server(move |step, wire| {
+            if step == 1 + usize::from(expand) {
+                return (text_response("Ready.", "short-core-main"), true);
+            }
+            if unresolved && step == 0 {
+                let decision = request_reference_expansion(&selector_candidates(wire));
+                return (
+                    text_response(&decision.to_string(), "short-core-ref"),
+                    false,
+                );
+            }
+            (
+                initial_selection_response(wire, &format!("short-core-{step}")),
+                false,
+            )
+        });
+        let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+        let output = run_chat(
+            root.path(),
+            &config,
+            "Read the notes.\n/exit\n",
+            &["--agent", agent.to_str().unwrap()],
+        );
+        let first = selector_candidates(&f2a_request_body(&server.requests, "short Core"));
+        let sections = first["context"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["core_range"].is_object())
+            .collect::<Vec<_>>();
+        assert_eq!(sections.len(), if bytes == 1026 { 1 } else { 2 });
+        for item in sections {
+            let range = &item["core_range"];
+            let start = range["start_byte"].as_u64().unwrap() as usize;
+            let end = range["end_byte"].as_u64().unwrap() as usize;
+            let inspected = if bytes <= 4096 {
+                end - start
+            } else {
+                (end - start).min(1024)
+            };
+            assert_eq!(range["inspected_bytes"], inspected, "Core size {bytes}");
+            assert_eq!(item["excerpt"], &text[start..start + inspected]);
+            assert_eq!(item["truncated"], inspected != end - start);
+        }
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if expand {
+            let second =
+                selector_candidates(&f2a_request_body(&server.requests, "necessary expansion"));
+            assert!(second["previous_selection"].is_object());
+            assert!(
+                second["context"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["core_range"].is_object())
+                    .all(|item| item["truncated"] == false)
+            );
+        }
+        assert!(
+            f2a_request_body(&server.requests, "short Core main")
+                .to_string()
+                .contains("末")
+        );
+        assert!(server.requests.try_recv().is_err());
+        server.join();
+        let resumed = run_chat(root.path(), &config, "/exit\n", &["--resume", "latest"]);
+        assert!(
+            resumed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&resumed.stderr)
+        );
+    }
+}
+
+#[test]
 fn task_context_partial_core_scope_expands_before_adoption_and_resumes() {
     let root = TemporaryDirectory::new("partial-core-scope");
     initialize_project(root.path());
@@ -2660,8 +2750,13 @@ fn task_context_partial_core_scope_expands_before_adoption_and_resumes() {
         .path()
         .join(".echidna/memory/agents/task-context-fixture/core.md");
     fs::create_dir_all(memory.parent().unwrap()).unwrap();
-    let core_text = format!("# Core task notes\n{}TAIL-OF-CORE", "x".repeat(1525));
-    assert_eq!(core_text.len(), 1555);
+    // Two visible sections exceed the initial aggregate. The first can still
+    // be classified after an actual expansion.
+    let core_text = format!(
+        "# Core task notes\n{}TAIL-OF-CORE\n# Extra\n{}",
+        "x".repeat(1524),
+        "y".repeat(2600)
+    );
     fs::write(&memory, &core_text).unwrap();
     let server = super::task_context_paging::paged_server(|step, wire| match step {
         0 | 1 => (initial_selection_response(wire, "scope-initial"), false),
@@ -2683,7 +2778,12 @@ fn task_context_partial_core_scope_expands_before_adoption_and_resumes() {
             if step == 4 {
                 assert!(candidates["previous_selection"]["previous_proposal"].is_object());
                 assert!(candidates["previous_selection"]["validation_error"].is_null());
-                assert!(core["excerpt"].as_str().unwrap().ends_with("TAIL-OF-CORE"));
+                assert!(
+                    core["excerpt"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("TAIL-OF-CORE\n")
+                );
             }
             let decision = json!({"relation":"continue","focus":{"kind":"existing","task_ref":candidates["tasks"][0]["ref"]},
                 "related_task_refs":[],"required_context_refs":[],"unresolved_references":[],

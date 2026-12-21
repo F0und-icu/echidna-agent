@@ -520,6 +520,12 @@ impl TaskContextStage for TaskContextRuntime<'_> {
                     projection
                         .state()
                         .append_current_visual_candidates(input, &mut candidates)?;
+                    crate::app::agent_loop::fit_core_preview(
+                        &mut candidates,
+                        &common,
+                        &compile,
+                        expansion.as_ref(),
+                    )?;
                     timing.checkpoint("task_candidates_ready");
                     let capture = TaskContextCapture {
                         schema_version: 2,

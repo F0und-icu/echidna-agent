@@ -253,7 +253,7 @@ fn multi_objective_results_remain_unattributed_until_exact_source_selection() {
         events
             .iter()
             .filter(|event| event["event_type"] == "session.task_context_selected")
-            .all(|event| event["payload"]["request_proof_version"] == 10)
+            .all(|event| event["payload"]["request_proof_version"] == 12)
     );
     let mut unsupported = events;
     let selection = unsupported

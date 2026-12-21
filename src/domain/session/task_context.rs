@@ -18,9 +18,11 @@ const TASK_SELECTION_INPUT_BYTES: usize = 16 * 1024;
 fn is_zero(value: &u8) -> bool {
     *value == 0
 }
-pub(crate) const TASK_CANDIDATE_POLICY_VERSION: u16 = 6;
-pub(crate) const TASK_REQUEST_PROOF_VERSION: u8 = 10;
-pub(crate) const TASK_FALLBACK_PROOF_VERSION: u8 = 11;
+pub(crate) const TASK_CANDIDATE_POLICY_VERSION: u16 = 7;
+pub(crate) const TASK_REQUEST_PROOF_VERSION: u8 = 12;
+pub(crate) const TASK_FALLBACK_PROOF_VERSION: u8 = 13;
+const CORE_PREVIEW: usize = 1024;
+const CORE_EXPANDED: usize = 4096;
 type PostingReader<'a> =
     dyn Fn(bool, &str, usize, usize) -> Result<(Vec<usize>, bool), SessionError> + 'a;
 type NavigationReader<'a> =
@@ -383,6 +385,32 @@ fn excerpt(value: &str, maximum: usize) -> &str {
         end -= 1;
     }
     &value[..end]
+}
+
+fn core_gap(reference: &str) -> String {
+    format!("Core section {reference} has an uninspected suffix")
+}
+
+impl SelectionCandidates {
+    pub(crate) fn has_extended_core(&self) -> bool {
+        self.context
+            .iter()
+            .any(|unit| unit.core_range.is_some() && unit.excerpt.len() > CORE_PREVIEW)
+    }
+
+    pub(crate) fn limit_core_preview(&mut self) {
+        for unit in &mut self.context {
+            let Some(range) = &mut unit.core_range else {
+                continue;
+            };
+            range.inspected_bytes = excerpt(&unit.excerpt, CORE_PREVIEW).len();
+            unit.excerpt.truncate(range.inspected_bytes);
+            unit.truncated = range.inspected_bytes < range.end_byte - range.start_byte;
+            if unit.truncated {
+                self.gaps.push(core_gap(&unit.reference));
+            }
+        }
+    }
 }
 
 fn source_text(
@@ -2209,8 +2237,12 @@ impl SessionState {
         &self,
         candidates: &mut SelectionCandidates,
         common: &super::CompactionContextCapture,
-        expansion: Option<&TaskSelectionDecision>,
+        expanded: bool,
+        source_refresh: bool,
+        policy: u16,
     ) -> Result<(), SessionError> {
+        let short_core = policy >= 7 && !expanded && !source_refresh;
+        let mut visible_bytes = 0;
         for fragment in common.fragments()? {
             if fragment.source() != crate::domain::context::ContextFragmentSource::ProjectMemoryCore
             {
@@ -2296,7 +2328,20 @@ impl SessionState {
                             .count(),
                     )
                 });
-                let inspected = excerpt(part, if expansion.is_some() { 4096 } else { 1024 });
+                let suppressed = previous.is_some_and(|scope| scope.suppressed);
+                if !suppressed {
+                    visible_bytes += part.len();
+                }
+                let complete =
+                    expanded || (short_core && !suppressed && visible_bytes <= CORE_EXPANDED);
+                let inspected = excerpt(
+                    part,
+                    if complete {
+                        CORE_EXPANDED
+                    } else {
+                        CORE_PREVIEW
+                    },
+                );
                 let range = CoreRange {
                     fragment_id: fragment.id().as_str().to_owned(),
                     start_byte: start,
@@ -2304,15 +2349,13 @@ impl SessionState {
                     content_hash: hash.clone(),
                     inspected_bytes: inspected.len(),
                 };
-                if previous.is_some_and(|scope| scope.suppressed) {
+                if suppressed {
                     candidates.suppressed_core.push(range);
                     continue;
                 }
                 let previous = previous.map(|scope| scope.scope.clone());
-                if inspected.len() != part.len() {
-                    candidates.gaps.push(format!(
-                        "Core section {reference} has an uninspected suffix"
-                    ));
+                if !short_core && inspected.len() != part.len() {
+                    candidates.gaps.push(core_gap(&reference));
                 }
                 let task_ref = match &previous {
                     Some(UnitScope::Task { task_ref }) => Some(task_ref.clone()),
@@ -2335,6 +2378,9 @@ impl SessionState {
                 });
             }
         }
+        if short_core && visible_bytes > CORE_EXPANDED {
+            candidates.limit_core_preview();
+        }
         Ok(())
     }
 
@@ -2342,21 +2388,31 @@ impl SessionState {
     /// preceding Session snapshot rather than trusting captured candidates.
     pub(crate) fn validate_task_core_candidates(
         &self,
-        candidates: &SelectionCandidates,
-        common: &super::CompactionContextCapture,
-        expansion: Option<&TaskSelectionDecision>,
+        capture: &TaskContextCapture,
+        fit: impl FnOnce(&mut SelectionCandidates) -> Result<(), SessionError>,
     ) -> Result<(), SessionError> {
+        let candidates = &capture.candidates;
         let mut expected = candidates.clone();
-        expected.context.clear();
-        expected.gaps.clear();
+        expected.context.retain(|unit| unit.core_range.is_none());
+        expected
+            .gaps
+            .retain(|gap| !gap.starts_with("Core section "));
         expected.suppressed_core.clear();
-        self.append_core_candidates(&mut expected, common, expansion)?;
+        let other = expected.context.len();
+        self.append_core_candidates(
+            &mut expected,
+            &capture.common,
+            capture.expansion.is_some(),
+            capture.source_refresh,
+            capture.candidate_policy_version,
+        )?;
+        fit(&mut expected)?;
         if expected.suppressed_core != candidates.suppressed_core
             || !candidates
                 .context
                 .iter()
                 .filter(|candidate| candidate.core_range.is_some())
-                .eq(expected.context.iter())
+                .eq(expected.context[other..].iter())
         {
             return Err(invalid(
                 "captured Core candidates differ from their frozen source",
@@ -2480,7 +2536,13 @@ impl SessionState {
                 known_scope: Some(constraint.scope),
             });
         }
-        self.append_core_candidates(&mut candidates, common, expansion)?;
+        self.append_core_candidates(
+            &mut candidates,
+            common,
+            expansion.is_some(),
+            source_refresh,
+            candidate_policy_version,
+        )?;
         if research_omitted != 0 {
             candidates.gaps.push(format!(
                 "{research_omitted} Research candidates require expansion"
@@ -4371,6 +4433,10 @@ pub(super) fn apply_selection(
             "task selection source, binding or policy is invalid",
         ));
     }
+    let fallback_proof = matches!(
+        selection.request_proof_version,
+        11 | TASK_FALLBACK_PROOF_VERSION
+    );
     if let Some(fallback) = &selection.fallback {
         let last = state
             .task_selection_samples
@@ -4379,7 +4445,7 @@ pub(super) fn apply_selection(
             .find(|(_, sample)| sample.input_ref == selection.input_ref)
             .ok_or_else(|| invalid("fallback has no rejected sample"))?;
         let prior = state.latest_task_context_selection().map(|(id, _)| id);
-        if selection.request_proof_version != TASK_FALLBACK_PROOF_VERSION
+        if !fallback_proof
             || selection.sample_event_id.is_some()
             || selection.refresh_of.is_some()
             || last.0 != fallback.rejected_sample_event_id
@@ -4391,7 +4457,7 @@ pub(super) fn apply_selection(
             ));
         }
     } else {
-        if selection.request_proof_version == TASK_FALLBACK_PROOF_VERSION {
+        if fallback_proof {
             return Err(invalid("fallback proof requires a fallback marker"));
         }
         match (&selection.sample_event_id, &selection.refresh_of) {

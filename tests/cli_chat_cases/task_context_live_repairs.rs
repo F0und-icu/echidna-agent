@@ -1016,7 +1016,7 @@ fn partial_excerpt_retains_complete_protected_constraint_and_resumes() {
         assert_eq!(selections.len(), if valid { 3 } else { 2 });
         if valid {
             let selected = selections[2];
-            assert_eq!(selected["payload"]["request_proof_version"], 10);
+            assert_eq!(selected["payload"]["request_proof_version"], 12);
             let range = &selected["payload"]["selected_excerpts"][0];
             let constraint = &selected["payload"]["selected_constraints"][0];
             assert_eq!(range["source_event_id"], constraint["source_event_id"]);

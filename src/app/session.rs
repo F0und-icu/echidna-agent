@@ -992,10 +992,18 @@ where
         source_state
             .append_current_visual_candidates(captured.input_ref, &mut expected_candidates)?;
     }
+    crate::app::agent_loop::fit_core_preview(
+        &mut expected_candidates,
+        &capture.common,
+        &capture.compile,
+        capture.expansion.as_ref(),
+    )?;
     if (captured.request_proof_version >= 4 && capture.schema_version != 2)
         || (captured.request_proof_version < 4 && capture.schema_version != 1)
         || capture.candidate_policy_version
-            != if captured.request_proof_version >= 10 {
+            != if captured.request_proof_version >= 12 {
+                7
+            } else if captured.request_proof_version >= 10 {
                 6
             } else if captured.request_proof_version >= 9 {
                 5

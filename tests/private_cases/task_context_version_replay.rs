@@ -10,16 +10,11 @@ use crate::app::session::SessionProjection;
 use crate::domain::events::EventEnvelope;
 use crate::domain::project::ProjectId;
 use crate::domain::research::ResearchReferenceCatalog;
+use crate::domain::session::{SessionSourceIdentity, TaskContextCapture};
 use crate::ports::artifact::ArtifactStore;
 use crate::support::TemporaryDirectory;
 
-#[test]
-fn selector_long_history_presentation_measurement() {
-    use crate::domain::model::ContentItem;
-    use crate::domain::session::{SessionSourceIdentity, TaskContextCapture};
-    use crate::domain::task_context::{SourceRange, TaskCandidate};
-    use std::time::Instant;
-
+fn selector_fixture() -> (TaskContextCapture, SessionSourceIdentity, String) {
     let blobs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/task_context_proof_v5_compaction/blobs");
     let capture_id = "204549b14032d96cc3fb284269ec599760e484197b2d97208c3326c07fe13f99";
@@ -39,6 +34,124 @@ fn selector_long_history_presentation_measurement() {
         .unwrap();
     let source: SessionSourceIdentity =
         serde_json::from_value(event["payload"]["source"].clone()).unwrap();
+    (capture, source, events)
+}
+
+#[test]
+fn core_preview_preserves_legacy_policy_and_uses_rendered_budget() {
+    use crate::app::agent_loop::{compile_selection, fit_core_preview};
+    use crate::domain::context::{
+        ContextFragment, ContextFragmentContent, ContextFragmentId, ContextFragmentPriority,
+        ContextFragmentSource, ContextPlanner, FragmentCachePolicy,
+    };
+    use crate::domain::model::ContentItem;
+    use crate::domain::session::{CompactionContextCapture, SessionReducer};
+
+    let (mut capture, source, events) = selector_fixture();
+    let state = SessionReducer
+        .reduce(
+            events
+                .lines()
+                .take(source.watermark().get() as usize)
+                .map(|line| serde_json::from_str::<EventEnvelope<Value>>(line).unwrap()),
+        )
+        .unwrap();
+    let input = crate::domain::events::EventId::new(&capture.candidates.input.reference);
+    let text = format!("{}界{}", "x".repeat(1023), "\"".repeat(1500));
+    let fragment = ContextFragment::new(
+        ContextFragmentId::new("memory-core:project:fixture").unwrap(),
+        ContextFragmentSource::ProjectMemoryCore,
+        ContextFragmentPriority::High,
+        FragmentCachePolicy::ContentAddressed,
+        ContextFragmentContent::ContentItems {
+            items: vec![ContentItem::user_text(&text)],
+        },
+    )
+    .unwrap();
+    capture.common = CompactionContextCapture::new_task(
+        capture.common.capabilities.clone(),
+        capture.common.policy,
+        1,
+        vec![fragment],
+    );
+    capture.compile.selection_prompt_version = Some(4);
+    let common = &capture.common;
+    let compile = &capture.compile;
+    let prepare = |policy| {
+        state
+            .task_selection_candidates_with_capture(
+                source.project_id().as_str(),
+                &input,
+                common,
+                &[],
+                0,
+                &[],
+                None,
+                false,
+                policy,
+                &crate::app::context_read::history_navigation_excerpt,
+            )
+            .unwrap()
+    };
+    let old = prepare(6);
+    let mut new = prepare(7);
+    let core = |c: &crate::domain::task_context::SelectionCandidates| {
+        c.context
+            .iter()
+            .find(|unit| unit.core_range.is_some())
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(core(&old).excerpt.len(), 1023);
+    fit_core_preview(&mut new, common, compile, None).unwrap();
+    assert_eq!(core(&new).excerpt, text);
+    capture.candidate_policy_version = 7;
+    capture.candidates = new.clone();
+    let validate = |snapshot: &TaskContextCapture| {
+        state.validate_task_core_candidates(snapshot, |view| {
+            fit_core_preview(view, common, compile, None)
+        })
+    };
+    validate(&capture).unwrap();
+    capture.candidates = old.clone();
+    assert!(validate(&capture).is_err());
+    capture.candidate_policy_version = 6;
+    validate(&capture).unwrap();
+
+    // Leave only a few spare tokens in the old selector. JSON escaping is
+    // measured on the actual wire projection, not the source file length.
+    let planner = ContextPlanner::current().with_budget_policy(common.policy);
+    let render = |c: &crate::domain::task_context::SelectionCandidates| {
+        compile_selection(&planner, &common.capabilities, &source, c, Some(4), None)
+    };
+    let plan = render(&old).unwrap();
+    let manifest = plan.context_decision_manifest();
+    let tokens = manifest
+        .candidates()
+        .iter()
+        .map(|e| e.token_estimate())
+        .sum::<u32>();
+    let padding = "z".repeat((manifest.budget().input_token_limit() - tokens - 10) as usize * 4);
+    let mut limited = old;
+    limited.input.text.push_str(&padding);
+    new.input.text.push_str(&padding);
+    assert!(render(&limited).is_ok());
+    assert!(matches!(
+        render(&new),
+        Err(crate::app::agent_loop::AgentLoopError::ContextPlanner(
+            crate::domain::context::ContextPlannerError::RequiredFragmentsExceedBudget { .. }
+        ))
+    ));
+    fit_core_preview(&mut new, common, compile, None).unwrap();
+    assert_eq!(new, limited);
+}
+
+#[test]
+fn selector_long_history_presentation_measurement() {
+    use crate::domain::model::ContentItem;
+    use crate::domain::task_context::{SourceRange, TaskCandidate};
+    use std::time::Instant;
+    let (capture, source, _) = selector_fixture();
     let mut candidates = capture.candidates.clone();
     let template = candidates
         .context
