@@ -64,6 +64,9 @@ enum CliCommand {
         /// Select terminal text or versioned JSON Lines on stdout.
         #[arg(long, value_enum, default_value_t = ChatOutputFormat::Text)]
         output_format: ChatOutputFormat,
+        /// Bind this JSONL driver to the local Command Map coordinator.
+        #[arg(long, value_name = "PORT")]
+        command_map_port: Option<std::num::NonZeroU16>,
         /// Save diagnostic snapshots of failed Provider requests to this directory.
         #[arg(long, value_name = "DIR")]
         debug_failures: Option<PathBuf>,
@@ -435,17 +438,14 @@ fn discover_current_project() -> Result<Project, CliError> {
 
 fn run_chat(
     config: Option<&Path>,
-    agent: Option<PathBuf>,
-    session: Option<String>,
-    domain: Option<CliDomainProfile>,
-    phase: Option<CliResearchPhase>,
+    mut launch: cli_chat::Launch,
     debug_failures: Option<PathBuf>,
     debug: bool,
 ) -> Result<(), CliError> {
     let config = config.ok_or(CliError::ChatConfigurationRequired)?;
     let config = ProviderComposition::load_config(config)?;
     let project = discover_current_project()?;
-    let session = cli_session::resolve_resume_target(&project, session.as_deref())?;
+    launch.session = cli_session::resolve_resume_target(&project, launch.session.as_deref())?;
     let composition = ProviderComposition::compose_for_project(
         config,
         Arc::new(adapters::credentials::ProcessEnvironmentCredentialSource),
@@ -455,15 +455,7 @@ fn run_chat(
     )?;
     let runtime = chat_runtime()?;
     runtime
-        .block_on(cli_chat::run(
-            project,
-            composition,
-            debug_failures,
-            agent,
-            session,
-            domain.map(DomainProfile::from),
-            phase.map(ResearchPhase::from),
-        ))
+        .block_on(cli_chat::run(project, composition, debug_failures, launch))
         .map_err(|error| CliError::Chat {
             message: error.to_string(),
         })
@@ -495,15 +487,24 @@ where
             phase,
             debug_failures,
             output_format,
+            command_map_port,
             debug,
         }) => {
+            if command_map_port.is_some() && matches!(output_format, ChatOutputFormat::Text) {
+                return Err(CliError::Chat {
+                    message: "--command-map-port requires --output-format jsonl".to_owned(),
+                });
+            }
             let chat = || {
                 run_chat(
                     cli.config.as_deref(),
-                    agent,
-                    session,
-                    domain,
-                    phase,
+                    cli_chat::Launch {
+                        agent,
+                        session,
+                        domain: domain.map(DomainProfile::from),
+                        phase: phase.map(ResearchPhase::from),
+                        command_map_port,
+                    },
                     debug_failures,
                     debug,
                 )

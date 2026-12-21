@@ -80,6 +80,14 @@ use crate::provider_composition::ProviderComposition;
 
 static NEXT_CHAT_SESSION: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) struct Launch {
+    pub(crate) agent: Option<PathBuf>,
+    pub(crate) session: Option<String>,
+    pub(crate) domain: Option<DomainProfile>,
+    pub(crate) phase: Option<ResearchPhase>,
+    pub(crate) command_map_port: Option<std::num::NonZeroU16>,
+}
+
 /// Runs the fixed line-oriented CLI path. The caller has already loaded the
 /// one configuration-driven ProviderComposition; this path never constructs a
 /// Provider, URL, model, credential source, or protocol Adapter itself.
@@ -87,11 +95,15 @@ pub(crate) async fn run(
     project: Project,
     mut active_composition: ProviderComposition,
     debug_failures: Option<PathBuf>,
-    mut requested_agent: Option<PathBuf>,
-    requested_session: Option<String>,
-    mut requested_domain: Option<DomainProfile>,
-    mut requested_phase: Option<ResearchPhase>,
+    launch: Launch,
 ) -> Result<(), ChatError> {
+    let Launch {
+        agent: mut requested_agent,
+        session: requested_session,
+        domain: mut requested_domain,
+        phase: mut requested_phase,
+        command_map_port,
+    } = launch;
     let debug = active_composition.diagnostic_output_enabled();
     let startup_timing = timing::TurnTiming::new(active_composition.diagnostic_output_enabled());
     let display = JsonLines::current();
@@ -147,7 +159,12 @@ pub(crate) async fn run(
                 "--domain/--phase require a research-enabled Agent definition",
             ));
         }
-        let mut session = DurableChatSession::new(project.clone(), session_id.clone(), binding)?;
+        let mut session = DurableChatSession::new(
+            project.clone(),
+            session_id.clone(),
+            binding,
+            command_map_port,
+        )?;
         session.driver = shared.then(std::sync::OnceLock::new);
         session.new_generic_sampling = !explicit_resume && !research_enabled;
         session.projection = Arc::new(std::sync::Mutex::new(projection));
@@ -886,6 +903,7 @@ pub(crate) async fn run(
                         session.project.clone(),
                         next_id.clone(),
                         candidate.clone(),
+                        command_map_port,
                     )?;
                     if let Err(error) = preview.preflight_binding(
                         &SessionState::default(),
@@ -944,6 +962,7 @@ pub(crate) async fn run(
                     session.project.clone(),
                     session_id.clone(),
                     candidate,
+                    command_map_port,
                 )?;
                 let state = candidate_session.durable_state()?;
                 if let Err(error) =
@@ -1769,6 +1788,7 @@ struct DurableChatSession {
     /// Only the outer JSONL driver owns this lease. Reload previews run
     /// under that driver and /resume keeps its original descriptor.
     driver: Option<std::sync::OnceLock<std::fs::File>>,
+    command_map_port: Option<std::num::NonZeroU16>,
     session_id: StreamId,
     artifacts: LocalArtifactStore,
     binding: AgentDefinitionBinding,
@@ -1872,11 +1892,13 @@ impl DurableChatSession {
         project: Project,
         session_id: StreamId,
         binding: AgentDefinitionBinding,
+        command_map_port: Option<std::num::NonZeroU16>,
     ) -> Result<Self, ChatError> {
         let artifacts = LocalArtifactStore::for_project(&project);
         Ok(Self {
             project,
             driver: None,
+            command_map_port,
             session_id,
             artifacts,
             current_binding: Arc::new(std::sync::RwLock::new(binding.clone())),

@@ -127,6 +127,10 @@ v0.0.3 二进制不包含本次更改。
 独立 CLI 从一个 Session 开始。需要时，Web 可在进程外用共享任务图协调多个子 Session；
 Provider 配置可复用，而每个 Session 单独绑定 Agent 定义、上下文和历史。
 
+Web 启动 Command Map 时会为 JSONL 进程指定本机协调端口。子会话用 `task_claim`
+一次认领本轮唤醒保留的节点，用 `report_submit` 提交检查和证据。子会话结束本轮后，
+主控核对证据并用 `report_review` 通过或退回。普通 Chat 不加载这些工具。
+
 [![Echidna 架构：可选 Web 协调器连接独立 Native Sessions，每个 Session 各有一个 AgentLoop。](assets/architecture-overview.svg)](assets/architecture-overview.svg)
 
 ## 任务上下文

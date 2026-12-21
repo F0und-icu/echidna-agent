@@ -215,6 +215,7 @@ impl ContextReadRuntime {
             session.project.clone(),
             session.session_id.clone(),
             session.binding.clone(),
+            session.command_map_port,
         )?;
         reader_session.projection = std::sync::Arc::clone(&session.projection);
         reader_session.current_binding = std::sync::Arc::clone(&session.current_binding);

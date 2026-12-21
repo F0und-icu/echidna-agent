@@ -151,6 +151,12 @@ Harness to manage a shared task graph and separate child Sessions. Provider
 configuration can be shared; each Session keeps its own Agent binding, context
 and history.
 
+Command Map supplies a local coordinator port to its JSONL drivers. A child
+calls `task_claim` once for its current wake and `report_submit` with its checks
+and evidence. After the child finishes its turn, the commander verifies the
+evidence and calls `report_review` to accept or return the report. Ordinary
+Chats do not load these tools.
+
 [![Echidna architecture: optional Web coordination connects separate Native Sessions, each with one AgentLoop.](assets/architecture-overview.svg)](assets/architecture-overview.svg)
 
 ## Task context

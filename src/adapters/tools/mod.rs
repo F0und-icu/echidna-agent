@@ -3,6 +3,7 @@
 mod active;
 mod artifact;
 mod command;
+mod command_map;
 mod context_read;
 mod environment;
 mod file_write;
@@ -60,6 +61,7 @@ enum BuiltinTool {
     Filesystem(filesystem::Tool),
     FileWrite(file_write::Tool),
     Command(command::Tool),
+    CommandMap(command_map::Tool),
     Job(job::Tool),
     Pty(pty::Tool),
     Memory(memory::Tool),
@@ -91,6 +93,7 @@ pub struct ToolRegistry {
     control_directory_name: &'static str,
     tools: std::sync::RwLock<BTreeMap<ToolName, RegisteredTool>>,
     mcp_management: std::sync::RwLock<Option<Arc<mcp_management::Binding>>>,
+    command_map: Option<command_map::Binding>,
     jobs: job::BackgroundJobs,
     ptys: pty::PtySessions,
     active_leases: ActiveProcessLeases,
@@ -200,6 +203,7 @@ impl ToolRegistry {
             control_directory_name: Project::DEFAULT_CONTROL_DIRECTORY,
             tools: std::sync::RwLock::new(tools),
             mcp_management: std::sync::RwLock::new(None),
+            command_map: None,
             jobs: job::BackgroundJobs::new(),
             ptys: pty::PtySessions::new(),
             active_leases: ActiveProcessLeases::new(),
@@ -685,8 +689,10 @@ impl ToolRegistry {
                 () = cancellation.wait(), if matches!(tool, BuiltinTool::Command(_)) => execution.await,
                 outcome = &mut execution => outcome,
                 () = tokio::time::sleep(Duration::from_millis(timeout_plan.timeout_ms)) => {
-                    if matches!(tool, BuiltinTool::Media(_)) {
-                        Err(crate::ports::tool::ToolExecutionError::OutcomeUnknown { safe_reason: "media Tool deadline elapsed without a terminal response".to_owned() })
+                    if matches!(tool, BuiltinTool::Media(_) | BuiltinTool::CommandMap(_)) {
+                        Err(crate::ports::tool::ToolExecutionError::OutcomeUnknown {
+                            safe_reason: format!("{} deadline elapsed without a terminal response", tool.name()),
+                        })
                     } else {
                         Ok(ToolExecutionOutcome::cancelled(timeout_plan, "tool_timeout"))
                     }
@@ -730,6 +736,7 @@ impl BuiltinTool {
             Self::Filesystem(tool) => tool.name(),
             Self::FileWrite(tool) => tool.name(),
             Self::Command(tool) => tool.name(),
+            Self::CommandMap(tool) => tool.name(),
             Self::Job(tool) => tool.name(),
             Self::Pty(tool) => tool.name(),
             Self::Memory(tool) => tool.name(),
@@ -752,6 +759,7 @@ impl BuiltinTool {
             Self::Filesystem(tool) => tool.spec(),
             Self::FileWrite(tool) => tool.spec(),
             Self::Command(tool) => tool.spec(registry),
+            Self::CommandMap(tool) => tool.spec(),
             Self::Job(tool) => tool.spec(),
             Self::Pty(tool) => tool.spec(),
             Self::Memory(tool) => tool.spec(registry),
@@ -782,6 +790,7 @@ impl BuiltinTool {
             Self::Filesystem(tool) => tool.normalize(registry, arguments),
             Self::FileWrite(tool) => tool.normalize(registry, arguments),
             Self::Command(tool) => tool.normalize(registry, arguments),
+            Self::CommandMap(tool) => tool.normalize(arguments),
             Self::Job(tool) => tool.normalize(registry, arguments),
             Self::Pty(tool) => tool.normalize(registry, arguments),
             Self::Memory(tool) => tool.normalize(registry, arguments),
@@ -822,6 +831,7 @@ impl BuiltinTool {
             Self::Command(tool) => {
                 return tool.execute(registry, plan, observer, cancellation).await;
             }
+            Self::CommandMap(tool) => return tool.execute(registry, plan).await,
             Self::Job(tool) => tool.execute(registry, plan).await,
             Self::Pty(tool) => tool.execute(registry, plan).await,
             Self::Memory(tool) => tool.execute(registry, plan).await,

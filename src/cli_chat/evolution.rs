@@ -164,6 +164,7 @@ pub(super) fn apply_completed<Provider: crate::ports::model::ModelProvider + ?Si
         session.project.clone(),
         session.session_id.clone(),
         candidate,
+        session.command_map_port,
     )?;
     let discovered_mcp = composition.mcp_runtime().current_tools();
     if let Err(error) = preview.preflight_binding(&state, composition, &discovered_mcp) {

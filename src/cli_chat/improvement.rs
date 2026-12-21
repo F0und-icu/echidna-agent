@@ -372,6 +372,7 @@ pub(super) async fn assess<Provider: ModelProvider + ?Sized>(
         session.project.clone(),
         session.session_id.clone(),
         trial.clone(),
+        session.command_map_port,
     )?;
     if let Err(error) = trial_session.preflight_binding(
         &state,

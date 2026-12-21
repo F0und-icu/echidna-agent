@@ -8,6 +8,8 @@ mod argument_regeneration;
 mod automatic_compaction;
 #[path = "cli_chat_cases/command_diagnostics.rs"]
 mod command_diagnostics;
+#[path = "cli_chat_cases/command_map.rs"]
+mod command_map;
 #[path = "cli_chat_cases/context2_clerk.rs"]
 mod context2_clerk;
 #[path = "cli_chat_cases/context2_recovery_audit.rs"]
