@@ -1,4 +1,4 @@
-//! Read-only Session administration and the one explicit lifecycle close.
+//! Session inspection and explicit lifecycle operations.
 
 #[cfg(unix)]
 mod delete;
@@ -6,7 +6,14 @@ mod delete;
 mod delete_fs;
 
 #[cfg(unix)]
-pub(crate) use delete::delete;
+pub(crate) use delete::{delete, reset};
+
+#[cfg(not(unix))]
+pub(crate) fn reset(_root: &Path) -> Result<(), CliError> {
+    Err(session_error(
+        "Project reset requires Unix directory-descriptor support".to_owned(),
+    ))
+}
 
 #[cfg(not(unix))]
 pub(crate) fn delete(_requested: &str, _check: bool) -> Result<(), CliError> {

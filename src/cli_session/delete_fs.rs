@@ -12,16 +12,21 @@ fn name(value: &str) -> io::Result<CString> {
 }
 
 pub(super) fn open_child(parent: &File, value: &str, directory: bool) -> io::Result<Option<File>> {
-    open_child_os(parent, OsStr::new(value), directory)
+    open_child_os(
+        parent,
+        OsStr::new(value),
+        if directory {
+            libc::O_DIRECTORY
+        } else {
+            libc::O_RDONLY
+        },
+    )
 }
 
-fn open_child_os(parent: &File, value: &OsStr, directory: bool) -> io::Result<Option<File>> {
+fn open_child_os(parent: &File, value: &OsStr, mode: libc::c_int) -> io::Result<Option<File>> {
     let value = CString::new(value.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
-    let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    if directory {
-        flags |= libc::O_DIRECTORY;
-    }
+    let flags = mode | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
     // The name is a validated single component and the parent descriptor stays open.
     let fd = unsafe { libc::openat(parent.as_raw_fd(), value.as_ptr(), flags) };
     if fd < 0 {
@@ -126,8 +131,8 @@ fn same_file(left: &File, right: &File) -> io::Result<bool> {
     Ok(a.dev() == b.dev() && a.ino() == b.ino())
 }
 
-fn unlink(parent: &File, value: &str, directory: bool) -> io::Result<()> {
-    let value = name(value)?;
+fn unlink(parent: &File, value: impl AsRef<OsStr>, directory: bool) -> io::Result<()> {
+    let value = CString::new(value.as_ref().as_bytes())?;
     // The component is unlinked relative to the retained directory descriptor.
     let result = unsafe {
         libc::unlinkat(
@@ -141,6 +146,70 @@ fn unlink(parent: &File, value: &str, directory: bool) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+// Descend only through pinned directories. A link inside owned history
+// is an entry to unlink, never a path to follow outside the Project.
+fn clear_contents(directory: &File) -> io::Result<()> {
+    for entry in names(directory)? {
+        match open_child_os(directory, &entry, libc::O_DIRECTORY) {
+            Ok(Some(child)) => {
+                clear_contents(&child)?;
+                unlink(directory, entry, true)?;
+            }
+            Ok(None) => return Err(io::Error::other("Project history changed during reset")),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
+                unlink(directory, entry, false)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    directory.sync_all()
+}
+
+pub(super) fn reset_history(control: &File) -> io::Result<()> {
+    let research = open_child_os(control, OsStr::new("research.jsonl"), libc::O_WRONLY)?
+        .ok_or_else(|| io::Error::other("Missing Project research stream"))?;
+    let metadata = research.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(io::Error::other(
+            "Project research must be a single regular file",
+        ));
+    }
+    let mut roots = Vec::new();
+    for entry in names(control)? {
+        let Some(key) = entry.to_str() else { continue };
+        let pending = key
+            .strip_prefix(".web-session-delete-")
+            .is_some_and(|digest| {
+                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+        if pending
+            || matches!(
+                key,
+                "sessions" | "artifacts" | "memory" | "evolution" | "cache"
+            )
+        {
+            let dir = open_child(control, key, true)?
+                .ok_or_else(|| io::Error::other("Project history changed during reset"))?;
+            roots.push((entry, dir, pending));
+        }
+    }
+    for (entry, directory, pending) in roots {
+        clear_contents(&directory)?;
+        if pending {
+            unlink(control, entry, true)?;
+        } else if entry == "artifacts" {
+            // Project initialization reserves this directory for recovery records.
+            if unsafe { libc::mkdirat(directory.as_raw_fd(), c"recovery".as_ptr(), 0o700) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            directory.sync_all()?;
+        }
+    }
+    research.set_len(0)?;
+    research.sync_all()?;
+    control.sync_all()
 }
 
 #[cfg(target_vendor = "apple")]

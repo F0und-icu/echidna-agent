@@ -197,7 +197,7 @@ fn pinned_project_rejects_replaced_root_and_keeps_lease_on_original_control() {
         .verify_pinned_directories(&original_root, &original_control)
         .unwrap();
     let runtime = project
-        .acquire_chat_runtime_lease_in(&original_control)
+        .acquire_chat_runtime_lease_in(&original_control, true)
         .unwrap();
     let writer = project.open_writer_in(&original_control).unwrap();
     assert!(!root.path().join(".echidna/chat.runtime.lock").exists());
@@ -346,7 +346,9 @@ fn pinned_dependency_scan_keeps_original_receipt_after_root_replacement() {
     drop(store);
     drop(writer);
     let (_root_fd, control) = project.pin_deletion_control().unwrap();
-    let _runtime = project.acquire_chat_runtime_lease_in(&control).unwrap();
+    let _runtime = project
+        .acquire_chat_runtime_lease_in(&control, true)
+        .unwrap();
     let _writer = project.open_writer_in(&control).unwrap();
     let sessions = project.open_sessions_in(&control).unwrap();
     let moved = root.path().with_extension("moved");

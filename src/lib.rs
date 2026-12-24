@@ -114,7 +114,7 @@ enum CliCommand {
         #[command(subcommand)]
         inspection: InspectCommand,
     },
-    /// Inspect or end durable local Sessions without starting a model runtime.
+    /// Manage durable local Sessions without starting a model runtime.
     Session {
         #[command(subcommand)]
         command: SessionCommand,
@@ -142,6 +142,12 @@ enum SessionCommand {
         /// Check references without removing data.
         #[arg(long)]
         check: bool,
+    },
+    /// Permanently clear all native Sessions, research, artifacts and memory in this Project.
+    Reset {
+        /// Exact canonical root of the Project being reset. No backup is made.
+        #[arg(long, value_name = "ABSOLUTE_PATH")]
+        confirm_project: PathBuf,
     },
     /// Export one Session transcript and its durable references.
     Export {
@@ -571,6 +577,7 @@ where
             SessionCommand::Show { session } => cli_session::print_show(&session),
             SessionCommand::End { session } => cli_session::end(&session),
             SessionCommand::Delete { session, check } => cli_session::delete(&session, check),
+            SessionCommand::Reset { confirm_project } => cli_session::reset(&confirm_project),
             SessionCommand::Media {
                 session,
                 artifact,

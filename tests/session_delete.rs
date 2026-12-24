@@ -551,7 +551,7 @@ fn historical_peer_summary_receipt_blocks_even_without_research_evidence_link() 
 }
 
 #[test]
-fn leases_exclude_concurrent_writer_and_active_chat() {
+fn deletion_excludes_writers_and_the_target_driver_but_allows_a_peer_chat() {
     let root = TemporaryDirectory::new("delete-leases");
     let project = Project::initialize(root.path()).unwrap();
     session(&project, "target", false);
@@ -559,11 +559,20 @@ fn leases_exclude_concurrent_writer_and_active_chat() {
     let original = fs::read(&source).unwrap();
     let writer = project.open_writer().unwrap();
     for check in [true, false] {
-        let (out, _) = run(root.path(), "target", check);
+        let (out, report) = run(root.path(), "target", check);
         assert!(!out.status.success());
+        assert_eq!(report.unwrap()["blockers"][0]["kind"], "project_busy");
         assert_eq!(fs::read(&source).unwrap(), original);
     }
     drop(writer);
+
+    let runtime = fs::File::create(root.path().join(".echidna/chat.runtime.lock")).unwrap();
+    runtime.try_lock().unwrap();
+    let (out, report) = run(root.path(), "target", false);
+    assert!(!out.status.success());
+    assert_eq!(report.unwrap()["blockers"][0]["kind"], "project_busy");
+    assert_eq!(fs::read(&source).unwrap(), original);
+    drop(runtime);
 
     let config = root.path().join("provider.toml");
     fs::write(&config, provider_config::fixture()).unwrap();
@@ -584,6 +593,7 @@ fn leases_exclude_concurrent_writer_and_active_chat() {
         .spawn()
         .unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut active = String::new();
     loop {
         let mut line = String::new();
         assert_ne!(
@@ -592,18 +602,118 @@ fn leases_exclude_concurrent_writer_and_active_chat() {
             "Chat exited before ready"
         );
         let value: Value = serde_json::from_str(&line).unwrap();
+        if value["type"] == "session" {
+            active = value["session_id"].as_str().unwrap().to_owned();
+        }
         if value["type"] == "input" && value["mode"] == "task" {
             break;
         }
     }
+    let live = root
+        .path()
+        .join(".echidna/sessions")
+        .join(&active)
+        .join("events.jsonl");
+    let before = fs::read(&live).unwrap();
     for check in [true, false] {
-        let (out, _) = run(root.path(), "target", check);
+        let (out, report) = run(root.path(), &active, check);
         assert!(!out.status.success());
-        assert_eq!(fs::read(&source).unwrap(), original);
+        let report = report.unwrap();
+        assert_eq!(report["status"], "blocked");
+        assert_eq!(report["pending"], false);
+        assert_eq!(report["blockers"][0]["kind"], "active_session");
+        assert!(!stage(root.path(), &active).exists());
     }
+    assert_eq!(
+        run(root.path(), "target", true).1.unwrap()["status"],
+        "eligible"
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert!(run(root.path(), "target", false).0.status.success());
+    assert!(!source.exists());
+    assert_eq!(fs::read(&live).unwrap(), before);
     child.stdin.as_mut().unwrap().write_all(b"/exit\n").unwrap();
     assert!(child.wait().unwrap().success());
-    assert!(run(root.path(), "target", false).0.status.success());
+    assert!(run(root.path(), &active, false).0.status.success());
+}
+
+#[test]
+fn project_reset_requires_the_exact_project_and_exclusive_access_and_keeps_settings() {
+    let root = TemporaryDirectory::new("project-reset");
+    let project = Project::initialize(root.path()).unwrap();
+    let control = root.path().join(".echidna");
+    let run_reset = |confirm: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_echidna"))
+            .current_dir(root.path())
+            .args(["session", "reset", "--confirm-project"])
+            .arg(confirm)
+            .output()
+            .unwrap()
+    };
+    session(&project, "target", true);
+    session(&project, "peer", false);
+    research(&project, true);
+    let history = control.join("sessions/target/events.jsonl");
+    let data = fs::read(&history).unwrap();
+    for directory in [
+        "memory/agents/one",
+        "cache",
+        "artifacts/blobs",
+        "evolution/one",
+    ] {
+        fs::create_dir_all(control.join(directory)).unwrap();
+        fs::write(control.join(directory).join("private"), "old").unwrap();
+    }
+    let pending = stage(root.path(), "interrupted");
+    fs::create_dir_all(pending.join("session")).unwrap();
+    fs::write(control.join("mcp.json"), "shared").unwrap();
+    fs::write(control.join("other"), "unrelated").unwrap();
+    fs::write(root.path().join("notes"), "keep").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.path(), control.join("memory/external")).unwrap();
+
+    assert!(!run_reset(&control).status.success());
+    let lease = fs::File::create(control.join("chat.runtime.lock")).unwrap();
+    lease.try_lock_shared().unwrap();
+    assert!(!run_reset(project.root()).status.success());
+    drop(lease);
+    let writer = project.open_writer().unwrap();
+    assert!(!run_reset(project.root()).status.success());
+    drop(writer);
+    let linked = root.path().join("shared-record");
+    fs::hard_link(control.join("research.jsonl"), &linked).unwrap();
+    let original = fs::read(&linked).unwrap();
+    assert!(!run_reset(project.root()).status.success());
+    assert_eq!(fs::read(&linked).unwrap(), original);
+    fs::remove_file(linked).unwrap();
+    assert_eq!(fs::read(&history).unwrap(), data);
+    let result = run_reset(project.root());
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(receipt["status"], "reset");
+    assert_eq!(receipt["project_root"], project.root().to_str().unwrap());
+    assert_eq!(fs::read_dir(control.join("sessions")).unwrap().count(), 0);
+    assert!(fs::read(control.join("research.jsonl")).unwrap().is_empty());
+    assert!(control.join("artifacts/recovery").is_dir());
+    for name in [
+        "memory/agents",
+        "artifacts/blobs",
+        "evolution/one",
+        "cache/private",
+    ] {
+        assert!(!control.join(name).exists());
+    }
+    assert!(!pending.exists());
+    assert_eq!(fs::read(control.join("mcp.json")).unwrap(), b"shared");
+    assert_eq!(fs::read(control.join("other")).unwrap(), b"unrelated");
+    assert_eq!(fs::read(root.path().join("notes")).unwrap(), b"keep");
+    let reopened = Project::discover(root.path()).unwrap();
+    session(&reopened, "new", false);
+    assert!(run(root.path(), "new", true).0.status.success());
 }
 
 #[test]

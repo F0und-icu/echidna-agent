@@ -448,6 +448,7 @@ impl Project {
     pub(crate) fn acquire_chat_runtime_lease_in(
         &self,
         control: &File,
+        shared: bool,
     ) -> Result<ProjectChatRuntimeLease, ProjectEventStoreError> {
         let path = self.control_directory().join(CHAT_RUNTIME_LEASE_FILE);
         let file = open_lock_at(control, CHAT_RUNTIME_LEASE_FILE).map_err(|source| {
@@ -457,7 +458,7 @@ impl Project {
                 source,
             }
         })?;
-        self.lock_chat_runtime_file(file, path, false)
+        self.lock_chat_runtime_file(file, path, shared)
     }
 
     pub(crate) fn control_directory(&self) -> PathBuf {

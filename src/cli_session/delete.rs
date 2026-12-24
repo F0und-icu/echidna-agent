@@ -8,7 +8,9 @@ use std::path::Path;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::adapters::project_event_store::{Project, ProjectEventStream, read_session_events_file};
+use crate::adapters::project_event_store::{
+    Project, ProjectEventStoreError, ProjectEventStream, read_session_events_file,
+};
 use crate::domain::events::{EventEnvelope, StreamId};
 use crate::domain::project_stream::ProjectStreamReducer;
 use crate::domain::research::{ExecutionReceiptId, ResearchEvent, ResearchReferenceCatalog};
@@ -40,6 +42,25 @@ fn error(message: impl std::fmt::Display) -> CliError {
     }
 }
 
+pub(crate) fn reset(confirmed: &Path) -> Result<(), CliError> {
+    let project = discover_current_project()?;
+    if confirmed != project.root() {
+        return Err(error(
+            "Confirm reset with the exact canonical Project root.",
+        ));
+    }
+    let (_root, control) = project.pin_deletion_control()?;
+    let _runtime = project.acquire_chat_runtime_lease_in(&control, false)?;
+    let _writer = project.open_writer_in(&control)?;
+    super::delete_fs::reset_history(&control).map_err(error)?;
+    print_json(&serde_json::json!({
+        "command": "session reset",
+        "schema_version": 1,
+        "project_root": project.root(),
+        "status": "reset"
+    }))
+}
+
 pub(crate) fn delete(requested: &str, check: bool) -> Result<(), CliError> {
     if !cfg!(any(
         target_vendor = "apple",
@@ -58,8 +79,33 @@ pub(crate) fn delete(requested: &str, check: bool) -> Result<(), CliError> {
         Sha256::digest(requested.as_bytes())
     );
     let (_root, control) = project.pin_deletion_control()?;
-    let _runtime = project.acquire_chat_runtime_lease_in(&control)?;
-    let _writer = project.open_writer_in(&control)?;
+    let leases = project
+        .acquire_chat_runtime_lease_in(&control, true)
+        .and_then(|runtime| {
+            project
+                .open_writer_in(&control)
+                .map(|writer| (runtime, writer))
+        });
+    let (_runtime, _writer) = match leases {
+        Ok(leases) => leases,
+        Err(
+            cause @ (ProjectEventStoreError::ChatRuntimeLocked { .. }
+            | ProjectEventStoreError::WriterLocked { .. }),
+        ) => {
+            let pending = child(&control, &stage_name, true)?.is_some();
+            return report(
+                requested,
+                "blocked",
+                pending,
+                vec![Blocker {
+                    kind: "project_busy",
+                    source: "Project".into(),
+                    reference: cause.to_string(),
+                }],
+            );
+        }
+        Err(cause) => return Err(cause.into()),
+    };
     let sessions = project.open_sessions_in(&control)?;
 
     let paths = super::delete_fs::PinnedDeletion::open(control, sessions, requested, &stage_name)
@@ -69,6 +115,25 @@ pub(crate) fn delete(requested: &str, check: bool) -> Result<(), CliError> {
     let event_file = paths.event_file().map_err(error)?;
     let mut event_revision = None;
     let events = if let Some(file) = &event_file {
+        // JSONL drivers lock this same stream before their first append.
+        // Keep the pinned descriptor locked through validation and removal.
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return report(
+                    requested,
+                    "blocked",
+                    pending,
+                    vec![Blocker {
+                        kind: "active_session",
+                        source: format!("session:{requested}"),
+                        reference: "Close the active Chat driver before deleting this Session."
+                            .into(),
+                    }],
+                );
+            }
+            Err(fs::TryLockError::Error(cause)) => return Err(error(cause)),
+        }
         let before =
             crate::adapters::file_revision::FileRevision::of(&file.metadata().map_err(error)?)
                 .map_err(error)?;
@@ -115,6 +180,15 @@ pub(crate) fn delete(requested: &str, check: bool) -> Result<(), CliError> {
             .remove(event_file.as_ref(), event_revision.as_ref())
             .map_err(error)?;
     }
+    report(requested, status, pending, blockers)
+}
+
+fn report(
+    requested: &str,
+    status: &'static str,
+    pending: bool,
+    blockers: Vec<Blocker>,
+) -> Result<(), CliError> {
     print_json(&Report {
         command: "session delete",
         schema_version: 1,
@@ -124,7 +198,9 @@ pub(crate) fn delete(requested: &str, check: bool) -> Result<(), CliError> {
         blockers,
     })?;
     if status == "blocked" {
-        Err(error("Session deletion is blocked by retained references"))
+        Err(error(
+            "Session deletion is blocked. See the reported blockers.",
+        ))
     } else {
         Ok(())
     }
