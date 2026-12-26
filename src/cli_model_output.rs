@@ -19,6 +19,7 @@ use crate::terminal_content::escaped_text;
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct RequestOutput {
+    attempt: Option<crate::cli_capabilities::Attempt>,
     stream: Option<JsonLines>,
     role: &'static str,
     request_id: u64,
@@ -38,6 +39,7 @@ pub(crate) struct RequestOutput {
 impl RequestOutput {
     fn new(role: &'static str, full: bool, selection: bool, stream: Option<JsonLines>) -> Self {
         Self {
+            attempt: crate::cli_capabilities::Attempt::begin(),
             stream,
             role,
             request_id: NEXT_REQUEST.fetch_add(1, Ordering::Relaxed),
@@ -177,6 +179,9 @@ impl RequestOutput {
     }
 
     pub(crate) fn model_event(&mut self, event: &ModelEvent, reasoning_item_matches_deltas: bool) {
+        if let (Some(attempt), ModelEvent::Usage { usage }) = (&mut self.attempt, event) {
+            attempt.usage = Some(*usage);
+        }
         let response = match event {
             ModelEvent::HostedImage { item } => Some(ModelResponse::HostedImage {
                 item_id: &item.output_item_id,
@@ -405,6 +410,14 @@ impl RequestOutput {
 
 impl Drop for RequestOutput {
     fn drop(&mut self) {
+        if let Some(attempt) = &self.attempt
+            && let Err(error) = attempt.finish(self.completed, self.rejected)
+        {
+            let _ = writeln!(
+                self.log(),
+                "[Capability observation was not indexed: {error}]"
+            );
+        }
         if self.completed || self.rejected {
             return;
         }
@@ -504,7 +517,11 @@ impl RequestObserver for RequestOutput {
         match event {
             ResponsePresentation::Request { value, omitted } => self.request(value, omitted),
 
-            ResponsePresentation::Status(status) => {
+            ResponsePresentation::Status(status, until) => {
+                if let Some(attempt) = &mut self.attempt {
+                    attempt.status = Some(status);
+                    attempt.until = until;
+                }
                 self.response(ModelResponse::ResponseStatus { status });
                 if self.full && status >= 400 {
                     self.emit("HTTP error", json!(status));

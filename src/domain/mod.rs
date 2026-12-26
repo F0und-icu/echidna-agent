@@ -8,6 +8,7 @@ pub mod agent_definition;
 pub(crate) mod agent_evolution;
 pub mod artifacts;
 pub(crate) mod canonical_json;
+pub(crate) mod capabilities;
 pub mod context;
 pub mod domain_profile;
 pub mod events;

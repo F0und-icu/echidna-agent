@@ -1,6 +1,7 @@
 //! The single configuration-driven Provider composition boundary used by CLI
 //! diagnostics, interactive runtime entrypoints, and generic Live Smokes.
 
+mod capabilities;
 mod config;
 mod selection;
 mod validation;
@@ -135,7 +136,7 @@ impl ProviderComposition {
         path: impl AsRef<Path>,
         provider_id: &str,
         credential_source: Arc<dyn CredentialSource>,
-    ) -> Result<ConfiguredModelCatalog, ProviderCompositionError> {
+    ) -> Result<(ConfiguredModelCatalog, String), ProviderCompositionError> {
         let config = Self::load_config(path)?.0;
         let definition = config.providers.get(provider_id).ok_or_else(|| {
             ProviderCompositionError::InvalidSubscription {
@@ -143,7 +144,7 @@ impl ProviderComposition {
                 message: "unknown Provider profile".to_owned(),
             }
         })?;
-        match definition.credential() {
+        let source = match definition.credential() {
             ProviderCredential::Reference(_) | ProviderCredential::Inline(_) => {
                 let (adapter, _) = compose_provider(
                     definition,
@@ -163,7 +164,8 @@ impl ProviderComposition {
                 codex_subscription_service(subscription)
                     .map(|auth| ConfiguredModelCatalog::Subscription(auth.catalog()))
             }
-        }
+        }?;
+        Ok((source, config.channel(provider_id).id))
     }
 
     /// Binds one validated configuration to an already-discovered Project.

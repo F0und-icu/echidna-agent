@@ -82,6 +82,9 @@ impl SubscriptionCatalog {
             .json()
             .await
             .map_err(|_| (SubscriptionAuthError::InvalidResponse, None))?;
+        if models.has_more {
+            return Err((SubscriptionAuthError::InvalidResponse, None));
+        }
         siwc_subscription_models(
             models
                 .models
@@ -132,6 +135,9 @@ impl SubscriptionCatalog {
             .json()
             .await
             .map_err(|_| (SubscriptionAuthError::InvalidResponse, None))?;
+        if models.has_more {
+            return Err((SubscriptionAuthError::InvalidResponse, None));
+        }
         codex_subscription_models(models.models).map_err(|error| (error, None))
     }
 }
@@ -139,6 +145,8 @@ impl SubscriptionCatalog {
 #[derive(Debug, Deserialize)]
 struct SiwcModelsResponse {
     models: Vec<SiwcModelResponse>,
+    #[serde(default)]
+    has_more: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,6 +159,8 @@ struct SiwcModelResponse {
 #[derive(Debug, Deserialize)]
 struct CodexModelsResponse {
     models: Vec<ModelResponse>,
+    #[serde(default)]
+    has_more: bool,
 }
 
 #[derive(Debug, Deserialize)]

@@ -33,6 +33,12 @@ Project files, tool execution and Session records stay local. If configured with
 a remote model, selected request content is sent to that Provider. Tools run with
 your user permissions; the Harness has no built-in sandbox or execution approval layer.
 
+**Branch preview · [Project capability profiles](guides/capabilities.md)**
+
+Build this checkout to try `echidna --config provider.toml capabilities` or
+`/capabilities` in Chat. Inspect the local catalog, service observations, checked
+fields, sample coverage and changes offline. The default installer follows main.
+
 ## Quick start
 
 ### Full workbench (CLI + Web)

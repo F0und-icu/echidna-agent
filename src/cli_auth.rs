@@ -87,12 +87,14 @@ pub(crate) fn run(config: Option<&Path>, command: AuthCommand) -> Result<(), Cli
         &command,
         AuthCommand::Models { .. } | AuthCommand::SelectModel { .. }
     ) {
-        let source = ProviderComposition::model_catalog(
+        let (source, channel) = ProviderComposition::model_catalog(
             &config,
             &provider,
             Arc::new(ProcessEnvironmentCredentialSource),
         )?;
-        return runtime.block_on(run_model_command(&config, provider, command, source));
+        return runtime.block_on(run_model_command(
+            &config, provider, command, source, &channel,
+        ));
     }
     let service = ProviderComposition::subscription_auth(&config, &provider)?;
     runtime.block_on(async {
@@ -138,13 +140,15 @@ async fn run_model_command(
     provider: String,
     command: AuthCommand,
     source: ConfiguredModelCatalog,
+    channel: &str,
 ) -> Result<(), CliError> {
     let api_key = matches!(&source, ConfiguredModelCatalog::ApiKey(_));
+    let started = crate::domain::capabilities::Moment(time::OffsetDateTime::now_utc());
     let catalog = match source {
         ConfiguredModelCatalog::ApiKey(adapter) => adapter
             .models()
             .await
-            .map_err(|error| selection_error(&error.to_string()))?,
+            .map_err(|error| selection_error(&error.to_string())),
         ConfiguredModelCatalog::Subscription(service) => {
             if matches!(&command, AuthCommand::SelectModel { .. })
                 && service.protocol() != SubscriptionAuthProtocol::Codex
@@ -159,9 +163,15 @@ async fn run_model_command(
                 .map_err(|(error, detail)| match detail {
                     Some(detail) => auth_error(format!("{error}: {detail}")),
                     None => auth_error(error),
-                })?
+                })
         }
     };
+    if let Err(error) =
+        crate::adapters::capabilities::observe_catalog(channel, catalog.as_deref().ok(), started)
+    {
+        eprintln!("Capability catalog was not indexed: {error}");
+    }
+    let catalog = catalog?;
     let AuthCommand::SelectModel {
         model,
         reasoning_effort,

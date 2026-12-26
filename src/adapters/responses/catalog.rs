@@ -33,6 +33,8 @@ pub(crate) enum CatalogError {
     Malformed,
     #[error("model catalog is empty")]
     Empty,
+    #[error("model catalog is incomplete: additional pages remain")]
+    Incomplete,
     #[error("model catalog contains duplicate model IDs")]
     Duplicate,
 }
@@ -100,6 +102,10 @@ fn transport_error(phase: &'static str, error: &reqwest::Error) -> CatalogError 
 #[derive(Deserialize)]
 struct CatalogResponse {
     data: Vec<Model>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(alias = "next_page_token")]
+    next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +133,13 @@ struct Effort {
 fn decode_catalog(body: &[u8]) -> Result<Vec<CatalogModel>, CatalogError> {
     let response: CatalogResponse =
         serde_json::from_slice(body).map_err(|_| CatalogError::Malformed)?;
+    if response.has_more
+        || response
+            .next_cursor
+            .is_some_and(|cursor| !cursor.is_empty())
+    {
+        return Err(CatalogError::Incomplete);
+    }
     if response.data.is_empty() {
         return Err(CatalogError::Empty);
     }

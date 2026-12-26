@@ -41,7 +41,7 @@ pub(crate) enum ResponsePresentation {
         omitted: Vec<&'static str>,
     },
 
-    Status(u16),
+    Status(u16, Option<crate::domain::capabilities::Moment>),
 
     ErrorBody(Value),
 
@@ -145,11 +145,21 @@ impl RequestOutput {
         }
     }
 
-    pub(super) fn status(&mut self, status: u16) {
-        if !self.full_debug {
-            return;
-        }
-        self.observer.observe(ResponsePresentation::Status(status));
+    pub(super) fn status(&mut self, status: u16, headers: &reqwest::header::HeaderMap) {
+        let until = (status == 429)
+            .then(|| {
+                let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+                let stamp = if let Ok(seconds) = raw.parse::<u32>() {
+                    time::OffsetDateTime::now_utc() + time::Duration::seconds(i64::from(seconds))
+                } else {
+                    time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc2822)
+                        .ok()?
+                };
+                Some(crate::domain::capabilities::Moment(stamp))
+            })
+            .flatten();
+        self.observer
+            .observe(ResponsePresentation::Status(status, until));
     }
 
     pub(super) fn http_error_body(&mut self, data: &str) {

@@ -180,6 +180,9 @@ pub(crate) fn delete(requested: &str, check: bool) -> Result<(), CliError> {
             .remove(event_file.as_ref(), event_revision.as_ref())
             .map_err(error)?;
     }
+    if !check && matches!(status, "deleted" | "already_absent") {
+        crate::adapters::capabilities::forget_session(&project, requested).map_err(error)?;
+    }
     report(requested, status, pending, blockers)
 }
 

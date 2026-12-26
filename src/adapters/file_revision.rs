@@ -4,7 +4,7 @@
 use std::fs::Metadata;
 use std::time::SystemTime;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub(crate) struct FileRevision {
     length: u64,
     modified: SystemTime,

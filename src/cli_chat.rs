@@ -408,6 +408,14 @@ pub(crate) async fn run(
                 console_println!("Empty input ignored.");
                 continue;
             }
+            if line == "/capabilities" || line.starts_with("/capabilities ") {
+                match crate::cli_capabilities::local(&project, line["/capabilities".len()..].trim())
+                {
+                    Ok(view) => console_println!("{}", view),
+                    Err(error) => console_eprintln!("Capability inspection failed: {}", error),
+                }
+                continue;
+            }
             if line == "/exit" {
                 console_println!(
                     "Session `{}` remains active for explicit resume.",
@@ -566,17 +574,18 @@ pub(crate) async fn run(
                             if !composition.model_reload_compatible(&config) {
                                 return Err("Model reload cannot change context budget or prompt/Agent paths.".to_owned());
                             }
+                            let channels=config.channels();
                             ProviderComposition::compose_for_project(
                                 config,
                                 Arc::new(crate::adapters::credentials::ProcessEnvironmentCredentialSource),
                                 project.clone(),
                                 debug_failures.clone(),
                                 debug,
-                            ).map_err(|error| error.to_string())
+                            ).map(|candidate|(candidate,channels)).map_err(|error| error.to_string())
                         })
                 };
                 let candidate = match candidate {
-                    Ok(candidate) => {
+                    Ok((candidate, channels)) => {
                         let preparation = async {
                             let discovered = if composition.mcp_changed(&candidate) {
                                 candidate
@@ -606,14 +615,16 @@ pub(crate) async fn run(
                         match preparation {
                             Ok(candidate_tools) => session
                                 .replace_provider_session(&agent, &candidate, &candidate_tools)?
-                                .map(|replacement| (candidate, candidate_tools, replacement)),
+                                .map(|replacement| {
+                                    (candidate, candidate_tools, replacement, channels)
+                                }),
                             Err(error) => Err(error),
                         }
                     }
                     Err(error) => Err(error),
                 };
                 let (status, message) = match candidate {
-                    Ok((candidate, candidate_tools, replacement)) => {
+                    Ok((candidate, candidate_tools, replacement, channels)) => {
                         tools.set_window_policy(candidate_tools.window_policy());
                         agent.replace_primary_provider(
                             candidate.primary_provider_shared(),
@@ -631,6 +642,7 @@ pub(crate) async fn run(
                         tools.replace_media_from(&candidate_tools);
                         agent.queue_prompt_composition(replacement.prompt);
                         active_composition.install_model_composition(candidate);
+                        crate::cli_capabilities::reconfigure(channels);
                         tools.bind_mcp(
                             &project,
                             active_composition.mcp_runtime(),
@@ -2136,9 +2148,11 @@ impl DurableChatSession {
                 &self.artifacts,
                 RequestAuditBinding::new(self.project.project_id().clone(), stream_id)?,
             );
-            service
+            let manifest = service
                 .record(attempt, event_id, occurred_at, projection, store)
-                .map_err(|error| ChatError::Agent(error.into_agent_loop_error()))
+                .map_err(|error| ChatError::Agent(error.into_agent_loop_error()))?;
+            crate::cli_capabilities::admitted(&self.project, self.session_id.as_str(), &manifest);
+            Ok(manifest)
         })
     }
 
