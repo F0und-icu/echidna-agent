@@ -1,6 +1,7 @@
 //! A private, rebuildable read model. No chat or request body is persisted here.
 mod audit;
 mod catalog;
+pub(crate) mod commands;
 mod feed;
 mod history;
 mod snapshot;
@@ -18,6 +19,7 @@ use super::project_event_store::{Project, ProjectEventStoreError};
 use crate::domain::capabilities::{self, Channel, Claim, Gap, Moment, Receipt, Subject};
 use crate::model_catalog::CatalogModel;
 
+pub(crate) use audit::timestamp;
 pub(crate) use catalog::observe_catalog;
 pub(crate) use snapshot::query;
 
@@ -99,6 +101,11 @@ fn open(project: &Project, busy_timeout: Option<std::time::Duration>) -> Result<
     db.execute_batch(include_str!("schema.sql"))?;
     let scope = project.project_id().as_str();
     db.execute("INSERT OR IGNORE INTO scope VALUES(1,?1,1)", [scope])?;
+    check_scope(&db, scope)?;
+    Ok(db)
+}
+
+fn check_scope(db: &Connection, scope: &str) -> Result<()> {
     if !db.query_row(
         "SELECT scope_id=?1 AND schema_version=1 FROM scope",
         [scope],
@@ -106,7 +113,7 @@ fn open(project: &Project, busy_timeout: Option<std::time::Duration>) -> Result<
     )? {
         return Err(Error::Access);
     }
-    Ok(db)
+    Ok(())
 }
 
 fn now() -> Moment {
@@ -226,6 +233,10 @@ fn forget_subject(db: &Connection, id: &str) -> Result<()> {
 }
 
 fn purge_session(db: &Connection, session: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM command_observation WHERE session_id=?1",
+        [session],
+    )?;
     db.execute("DELETE FROM read_state", [])?;
     db.execute("DELETE FROM pending_attempt WHERE session_id=?1", [session])?;
     let models = db

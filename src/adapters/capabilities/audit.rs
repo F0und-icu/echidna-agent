@@ -8,7 +8,7 @@ use crate::adapters::project_event_store::{
 use crate::domain::events::EventEnvelope;
 use crate::domain::session::SessionEvent;
 
-fn timestamp(raw: &str) -> Result<String> {
+pub(crate) fn timestamp(raw: &str) -> Result<String> {
     // The durable CLI format stores whole nanoseconds, without zero padding.
     if let Some((s, n)) = raw.strip_prefix("unix:").and_then(|v| v.split_once('.')) {
         let invalid = || Error::Invalid("Malformed audit time".into());
@@ -87,7 +87,7 @@ pub(super) fn sync(
     db.execute("DELETE FROM pending_attempt", [])?;
     let sessions = project.existing_session_ids()?;
     let names: BTreeSet<_> = sessions.iter().map(|id| id.as_str()).collect();
-    let indexed=db.prepare("SELECT session_id FROM audit_cursor UNION SELECT session_id FROM evidence WHERE session_id IS NOT NULL")?
+    let indexed=db.prepare("SELECT session_id FROM audit_cursor UNION SELECT session_id FROM evidence WHERE session_id IS NOT NULL UNION SELECT session_id FROM command_observation")?
         .query_map([], |row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for id in indexed {
         if !names.contains(id.as_str()) {

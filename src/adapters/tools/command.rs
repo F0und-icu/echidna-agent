@@ -15,12 +15,12 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
+use crate::domain::tools::{CommandFact, MAX_COMMANDS, OutputCapture, SubcommandCheckpoint};
 use crate::domain::tools::{
     MAX_CAPTURE_STREAM_BYTES, OutputStream, PendingOutputCapture, ResourceKey, ToolEffect,
     ToolExecutionOutcome, ToolExecutionPlan, ToolParallelism, batch_capture_stream_limit,
     scheduling_conflicts,
 };
-use crate::domain::tools::{OutputCapture, SubcommandCheckpoint};
 use crate::ports::tool::ToolObservationSender;
 use crate::ports::tool::{ToolCancellation, ToolExecutionError, ToolExecutorError};
 
@@ -34,7 +34,6 @@ fn verified_inputs_schema() -> Value {
     json!({"type":"array","maxItems":8,"items":{"type":"object","properties":{"path":{"type":"string","minLength":1},"blake3":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["path","blake3"],"additionalProperties":false}})
 }
 
-const MAX_COMMANDS: usize = 32;
 const MAX_ATTESTED_INPUT_BYTES: usize = 1024 * 1024;
 
 /// Reads the local regular-file inputs used by command attestation and RSI copies.
@@ -235,7 +234,7 @@ async fn execute_one(
         cancellation,
     )
     .await?;
-    let mut outcome = if output.cancelled {
+    let mut outcome = if matches!(output.fact, Some(CommandFact::Interrupted(_))) {
         ToolExecutionOutcome::cancelled_with_output(
             plan,
             "agent_cancelled",
@@ -248,6 +247,9 @@ async fn execute_one(
         }
     };
     outcome.pending_captures = output.captures;
+    if let Some(fact) = output.fact {
+        outcome.command_facts.push((None, fact));
+    }
     Ok(outcome)
 }
 
@@ -298,11 +300,15 @@ async fn execute_batch_observed(
         }
     }?;
     let partial_failure = results.iter().any(|(_, output)| output.result.is_err());
+    // Both schedulers join every launched member before returning. Only at
+    // this boundary can we distinguish unlaunched work from a lost record.
+    let mut facts = vec![Some(CommandFact::NotStarted); arguments.commands.len()];
     let mut captures = Vec::new();
     let mut published = Vec::new();
     let commands = results
         .into_iter()
         .map(|(index, mut output)| {
+            facts[index] = output.fact;
             for capture in &mut output.captures {
                 capture.child_index = Some(index as u8);
             }
@@ -321,6 +327,11 @@ async fn execute_batch_observed(
         ToolExecutionOutcome::succeeded(plan, output)
     };
     outcome.pending_captures = captures;
+    outcome.command_facts = facts
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, fact)| Some((Some(i as u8), fact?)))
+        .collect();
     if observer.is_some() {
         outcome.result.output["output_captures"] =
             serde_json::to_value(&published).expect("capture serialization");
@@ -342,8 +353,13 @@ impl BatchObservation<'_> {
             for capture in &mut output.captures {
                 capture.child_index = Some(index as u8);
             }
-            let checkpoint =
-                SubcommandCheckpoint::observed(self.plan, self.count, index, output.result.clone());
+            let checkpoint = SubcommandCheckpoint::observed(
+                self.plan,
+                self.count,
+                index,
+                output.result.clone(),
+                output.fact.take(),
+            );
             output.published = observer
                 .checkpoint(checkpoint, std::mem::take(&mut output.captures))
                 .await;
@@ -592,7 +608,7 @@ async fn run(
             ),
             captures: Vec::new(),
             published: Vec::new(),
-            cancelled: false,
+            fact: Some(CommandFact::NotStarted),
         });
     }
     let argv = arguments
@@ -622,7 +638,7 @@ async fn run(
         result,
         captures: output.captures,
         published: Vec::new(),
-        cancelled: output.cancelled,
+        fact: output.fact,
     })
 }
 
@@ -637,7 +653,7 @@ fn verification_failure(
         ),
         captures: Vec::new(),
         published: Vec::new(),
-        cancelled: false,
+        fact: Some(CommandFact::NotStarted),
     }
 }
 
@@ -657,14 +673,14 @@ fn verify_inputs(project_root: &Path, inputs: &[ScriptFile]) -> Result<(), Strin
 }
 
 struct CapturedCommand {
-    cancelled: bool,
+    fact: Option<CommandFact>,
     result: Result<Value, Value>,
     captures: Vec<PendingOutputCapture>,
     published: Vec<OutputCapture>,
 }
 
 pub(super) struct FixedProbeOutput {
-    cancelled: bool,
+    fact: Option<CommandFact>,
     pub(super) cwd: std::path::PathBuf,
     pub(super) exit_code: Option<i32>,
     pub(super) stdout: BoundedText,
@@ -723,7 +739,7 @@ async fn run_probe_at(
 ) -> Result<FixedProbeOutput, ToolExecutionError> {
     let Some(program) = argv.first() else {
         return Ok(FixedProbeOutput {
-            cancelled: false,
+            fact: Some(CommandFact::NotStarted),
             cwd,
             exit_code: None,
             stdout: bounded_text(&[], max_bytes / 2),
@@ -745,7 +761,7 @@ async fn run_probe_at(
         Err(error) => {
             let message = ProcessFailureStage::Spawn.describe(program, &cwd, &error);
             return Ok(FixedProbeOutput {
-                cancelled: false,
+                fact: Some(CommandFact::NotStarted),
                 cwd,
                 exit_code: None,
                 stdout: bounded_text(&[], max_bytes / 2),
@@ -834,8 +850,19 @@ async fn run_probe_at(
                     .map(|error| stage.describe(program, &cwd, error))
             })
     });
+    #[cfg(unix)]
+    let signal = status
+        .as_ref()
+        .ok()
+        .and_then(std::os::unix::process::ExitStatusExt::signal);
+    #[cfg(not(unix))]
+    let signal = None;
     Ok(FixedProbeOutput {
-        cancelled,
+        fact: if cancelled {
+            Some(CommandFact::Interrupted(signal))
+        } else {
+            signal.map(CommandFact::Terminated)
+        },
         cwd,
         exit_code: status.ok().and_then(|status| status.code()),
         stdout: stdout_capture.preview(max_each),
@@ -948,7 +975,7 @@ impl Tool {
                         "commands": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 32,
+                            "maxItems": MAX_COMMANDS,
                             "items": {
                                 "type": "object",
                                 "properties": {
@@ -1039,7 +1066,7 @@ impl Tool {
             Self::RunCommand => command_output_schema(),
             Self::RunCommands => json!({
                 "type": "object", "properties": {
-                    "commands": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "object", "properties": {
+                    "commands": {"type": "array", "minItems": 1, "maxItems": MAX_COMMANDS, "items": {"type": "object", "properties": {
                         "index": {"type": "integer", "minimum": 0}, "status": {"type": "string", "enum": ["succeeded", "failed"]}, "result": command_output_schema()
                     }, "required": ["index", "status", "result"], "additionalProperties": false}},
                     "partial_failure": json!({"type": "boolean"})

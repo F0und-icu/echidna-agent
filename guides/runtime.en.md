@@ -48,6 +48,36 @@ Chat then returns to input or handles queued instructions. This does not undo ef
 or imply that remote, background or descendant processes have stopped. Unknown outcomes
 and persistence failures remain explicit errors; commands are not automatically replayed.
 
+### Inspect command receipts
+
+Run in the project directory, using IDs from the original Session.
+
+```sh
+"$ECHIDNA_BIN" session commands SESSION_ID
+"$ECHIDNA_BIN" session commands SESSION_ID --call CALL_ID --json
+```
+
+Each batch member has its own row in request order. A direct process can exit with
+code 0 and still have truncated output. Signal termination has a null exit code.
+A wait deadline alone leaves the process outcome unconfirmed. Only recorded facts
+can establish an interruption or a member that never started. A prompt, silence,
+or a line of output cannot establish success or a need for input.
+
+The read-only JSON projection uses `schema_revision: 2`. `call_end` describes the
+invocation. `receipt_state` distinguishes saved, save failed, and missing records.
+For a recorded cancellation or rejection before execution it is `not_applicable`.
+The pre-execution result and its timestamp establish that the process never started.
+`direct_process`, `exit_code`, and `signal` describe the immediate process.
+`capture` covers retained output. `preview_truncated` describes the tool preview.
+Use `scope_ref`, `call_id`, zero-based `child_index`, `receipt_ref`, and `evidence_ref`
+to locate the source. `observed_at` is the original observation time.
+
+Older logs are read without rewriting. A separate local audit table in the
+capability index supplements facts absent from the original schema. Removing that
+table loses those observations. Turning off this view requires no log migration.
+Tool arguments and model-visible results are unchanged. Workbench user terminals
+are independent. Neither history, a checkpoint, nor `/resume` grants input rights.
+
 ## Compaction and request budgets
 
 Automatic compaction remains opt-in with `[runtime] auto_compact = true`. After

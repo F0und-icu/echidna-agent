@@ -48,11 +48,14 @@ pub(super) fn report_budget(budget: &ModelRequestBudget) {
     );
 }
 
+pub(super) const STOP_SCOPE: &str = "Turn only. Direct command processes may be interrupted. User terminals are separate. Background processes and file changes may remain. Resume does not replay commands.";
+
 pub(super) fn report_stop(error: &AgentLoopError, budget: &ModelRequestBudget) -> RecoveryState {
     if let Some(display) = crate::chat_display::JsonLines::current() {
         let _ = display.send(crate::chat_display::Event::Turn { state: "stopped" });
     }
     console_eprintln!("[turn stopped] {error}");
+    console_eprintln!("{}", STOP_SCOPE);
     report_budget(budget);
     if matches!(
         error,

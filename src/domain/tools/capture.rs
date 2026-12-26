@@ -74,7 +74,9 @@ pub(crate) fn validate_captures(captures: &[OutputCapture]) -> Result<(), ToolCo
             .ok_or_else(invalid_capture)?;
         if capture.retained_bytes > MAX_CAPTURE_STREAM_BYTES as u64
             || capture.retained_bytes > capture.observed_bytes
-            || capture.child_index.is_some_and(|index| index >= 32)
+            || capture
+                .child_index
+                .is_some_and(|index| usize::from(index) >= super::MAX_COMMANDS)
             || capture.complete
                 != (capture.eof
                     && capture.read_error.is_none()

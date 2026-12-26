@@ -7,6 +7,133 @@ use std::{fs, path::Path};
 
 use support::TemporaryDirectory;
 
+#[cfg(unix)]
+#[test]
+fn workspace_terminal_only_reports_the_owned_shell_and_writes_no_session() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let root = TemporaryDirectory::new("local-user-terminal");
+    let cli = || {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_echidna"));
+        cli.current_dir(root.path());
+        cli
+    };
+    assert!(cli().arg("init").output().unwrap().status.success());
+    let spawn = || {
+        cli()
+            .arg("workspace-terminal")
+            .env("ECHIDNA_TEST_PARENT", "PRIVATE_FIXTURE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut terminal = spawn();
+    let input = terminal.stdin.as_mut().unwrap();
+    writeln!(
+        input,
+        "{}",
+        serde_json::json!({"action":"resize","cols":81,"rows":37})
+    )
+    .unwrap();
+    writeln!(input, "{}", serde_json::json!({"action":"write","text":"stty size; printf '<%s>' \"$ECHIDNA_TEST_PARENT\"; exit 7\r"})).unwrap();
+    let start = Instant::now();
+    while terminal.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let report = terminal.wait_with_output().unwrap();
+    assert!(report.status.success());
+    let events: Vec<serde_json::Value> = std::str::from_utf8(&report.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[0]["event"], "opened");
+    let bytes = events
+        .iter()
+        .filter_map(|e| e["data"].as_str())
+        .flat_map(|s| STANDARD.decode(s).unwrap())
+        .collect::<Vec<_>>();
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(
+        text.contains("37 81") && text.contains("<>") && !text.contains("PRIVATE_FIXTURE"),
+        "{text}"
+    );
+    let end = events.last().unwrap();
+    assert_eq!(end["event"], "exited");
+    assert_eq!(end["exit_code"], 7);
+    assert!(end["signal"].is_null());
+    let closed = spawn().wait_with_output().unwrap();
+    let last: serde_json::Value = serde_json::from_str(
+        std::str::from_utf8(&closed.stdout)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(last["event"], "exited");
+    if !last["signal"].is_null() {
+        assert!(last["exit_code"].is_null());
+    }
+    // A foreground application in raw mode can stop consuming input. A
+    // paste must not block explicit shutdown of the owned direct process.
+    let mut busy = spawn();
+    let mut input = busy.stdin.take().unwrap();
+    writeln!(input,"{}",serde_json::json!({"action":"write","text":"stty raw -echo; printf ready > busy; exec sleep 12\r"})).unwrap();
+    let start = Instant::now();
+    while !root.path().join("busy").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    writeln!(
+        input,
+        "{}",
+        serde_json::json!({"action":"write","text":"x".repeat(32768)})
+    )
+    .unwrap();
+    for _ in 0..48 {
+        writeln!(
+            input,
+            "{}",
+            serde_json::json!({"action":"write","text":"y"})
+        )
+        .unwrap();
+    }
+    drop(input);
+    let closing = Instant::now();
+    let observed = busy.wait_with_output().unwrap();
+    assert!(observed.status.success());
+    assert!(closing.elapsed() < Duration::from_secs(5));
+    assert!(
+        std::str::from_utf8(&observed.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| {
+                let frame: serde_json::Value = serde_json::from_str(line).unwrap();
+                frame["event"] == "input" && frame["accepted"] == false
+            })
+    );
+    let last: serde_json::Value = serde_json::from_str(
+        std::str::from_utf8(&observed.stdout)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(last["event"], "exited");
+    assert!(last["exit_code"].is_null());
+    let sessions = cli().args(["session", "list"]).output().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&sessions.stdout).unwrap()["sessions"],
+        serde_json::json!([])
+    );
+}
+
 #[test]
 fn echidna_version_separates_release_version_and_source_base() {
     let short = Command::new(env!("CARGO_BIN_EXE_echidna"))

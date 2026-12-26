@@ -1423,10 +1423,10 @@ pub(crate) async fn run(
                         message: error.to_string(),
                     }),
                 ChatDurabilityCheckpoint::Subcommand(checkpoint) => {
-                    session
+                    let at = session
                         .record_subcommand(checkpoint)
                         .map_err(ChatError::into_execution_receipt_agent_loop_error)?;
-                    tool_output.borrow_mut().checkpointed(checkpoint);
+                    tool_output.borrow_mut().checkpointed(checkpoint, &at);
                     Ok(())
                 }
                 ChatDurabilityCheckpoint::History(items) => session
@@ -1510,11 +1510,19 @@ pub(crate) async fn run(
                 ChatDurabilityCheckpoint::ExecutionReceipt(outcome) => {
                     let disposition = session
                         .record_execution(outcome)
+                        .inspect_err(|_| {
+                            if crate::cli_session::commands::is_command(outcome.result.tool_name.as_str()) {
+                                console_eprintln!("Command receipt save failed. Direct process result unconfirmed in history. No automatic replay.");
+                                if let Err(error) = crate::adapters::capabilities::commands::record(
+                                    &session.project, session.session_id.as_str(), outcome.receipt.execution_id.as_str(),
+                                    &outcome.result.call_id, &occurred_at(), &outcome.receipt.plan_fingerprint, None,
+                                ) {
+                                    console_eprintln!("Receipt failure observation was not saved: {error}");
+                                }
+                            }
+                        })
                         .map_err(ChatError::into_execution_receipt_agent_loop_error)?;
-                    tool_output.borrow_mut().recorded(
-                        outcome,
-                        matches!(disposition, ReceiptRecordDisposition::Existing),
-                    );
+                    tool_output.borrow_mut().recorded(outcome, disposition);
                     session
                         .present_tool_media(display.as_ref(), outcome)
                         .map_err(ChatError::into_execution_receipt_agent_loop_error)?;
@@ -1750,6 +1758,7 @@ pub(crate) async fn run(
                         display.send(DisplayEvent::Turn { state: "cancelled" })?;
                     }
                     console_println!("\n[request cancelled]");
+                    console_println!("{}", recovery::STOP_SCOPE);
                     let protected = session.with_projection(|projection, _, _| {
                         Ok(projection.state().current_protected_operator_context()?)
                     })?;
@@ -2168,7 +2177,7 @@ impl DurableChatSession {
     fn record_subcommand(
         &self,
         checkpoint: &crate::domain::tools::SubcommandCheckpoint,
-    ) -> Result<(), ChatError> {
+    ) -> Result<OccurredAt, ChatError> {
         self.with_projection(|projection, store, stream_id| {
             let sequence = store.next_sequence()?;
             let event = SessionEvent::SubcommandCheckpointed {
@@ -2185,10 +2194,25 @@ impl DurableChatSession {
                 sequence,
                 occurred_at(),
             )?;
+            let source = event.event_id.clone();
+            let at = event.occurred_at.clone();
             projection
                 .append(store, event)
                 .map_err(ChatError::from_session_append)?;
-            Ok(())
+            if let Some(fact) = checkpoint.command_fact
+                && let Err(error) = crate::adapters::capabilities::commands::record(
+                    &self.project,
+                    self.session_id.as_str(),
+                    source.as_str(),
+                    &checkpoint.call_id,
+                    &at,
+                    &checkpoint.plan_fingerprint,
+                    Some(&[(Some(checkpoint.index), fact)]),
+                )
+            {
+                console_eprintln!("Supplemental command observation was not saved: {error}");
+            }
+            Ok(at)
         })
     }
 
@@ -2228,10 +2252,11 @@ impl DurableChatSession {
                 sequence,
                 occurred_at(),
             )?;
+            let at = event.occurred_at.clone();
             projection
                 .append(store, event)
                 .map_err(ChatError::from_session_append)?;
-            Ok(ReceiptRecordDisposition::Recorded)
+            Ok(ReceiptRecordDisposition::Recorded(at))
         })
     }
 
@@ -2279,14 +2304,33 @@ impl DurableChatSession {
                 result: outcome.result.clone(),
             }
         }
-        .into_envelope(receipt_event_id, stream_id.clone(), sequence, occurred_at())?;
+        .into_envelope(
+            receipt_event_id.clone(),
+            stream_id.clone(),
+            sequence,
+            occurred_at(),
+        )?;
+        let at = event.occurred_at.clone();
         projection
             .append(store, event)
             .map_err(ChatError::from_session_append)?;
+        if !outcome.command_facts.is_empty()
+            && let Err(error) = crate::adapters::capabilities::commands::record(
+                &self.project,
+                self.session_id.as_str(),
+                receipt_event_id.as_str(),
+                &outcome.result.call_id,
+                &at,
+                &outcome.receipt.plan_fingerprint,
+                Some(&outcome.command_facts),
+            )
+        {
+            console_eprintln!("Supplemental command observation was not saved: {error}");
+        }
         Ok(if reused {
             ReceiptRecordDisposition::Existing
         } else {
-            ReceiptRecordDisposition::Recorded
+            ReceiptRecordDisposition::Recorded(at)
         })
     }
 
@@ -2883,7 +2927,7 @@ fn report_model_reload(
 }
 
 enum ReceiptRecordDisposition {
-    Recorded,
+    Recorded(OccurredAt),
     Existing,
 }
 

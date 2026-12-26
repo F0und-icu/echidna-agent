@@ -5,6 +5,16 @@ CREATE TABLE IF NOT EXISTS scope (
   scope_id TEXT NOT NULL UNIQUE,
   schema_version INTEGER NOT NULL
 );
+-- Sparse operator audit. No command text, output, terminal input or authority.
+CREATE TABLE IF NOT EXISTS command_observation (
+  session_id TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  plan_fingerprint TEXT NOT NULL,
+  facts TEXT,
+  PRIMARY KEY(session_id,source_id,call_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS evidence (
   scope_id TEXT NOT NULL REFERENCES scope(scope_id),
   event_id TEXT PRIMARY KEY,

@@ -53,6 +53,7 @@ fn ctf_r3b1_real_executor_deadline_preserves_acknowledged_children() {
                     "run_commands",
                     json!({"mode":"serial","commands":[
                         {"argv":["sh","-c","printf x >> first; printf RETAINED_BEFORE_TIMEOUT"]},
+                        {"argv":["sh","-c","printf SUCCESS; kill -TERM $$"]},
                         {"argv":["sh","-c","printf x > second; exec sleep 125"]},
                         {"argv":["sh","-c","printf x > third"]}
                     ]}),
@@ -94,6 +95,25 @@ fn ctf_r3b1_real_executor_deadline_preserves_acknowledged_children() {
     let request = f2a_request_body(&server.requests, "timeout followup");
     f2a_join_server(server, "timeout");
     assert!(request.to_string().contains("RETAINED_BEFORE_TIMEOUT"));
+    let rows = super::command_diagnostics::receipts(root.path());
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["exit_code"], 0);
+    assert_eq!(rows[1]["call_end"], "wait_expired");
+    assert_eq!(rows[1]["direct_process"], "terminated");
+    assert_eq!(rows[1]["signal"], libc::SIGTERM);
+    assert!(rows[1]["exit_code"].is_null());
+    assert_ne!(rows[1]["evidence_ref"], rows[1]["receipt_ref"]);
+    assert!(
+        stderr.contains(&format!(
+            "#2 {} · Recorded {}",
+            rows[1]["summary"].as_str().unwrap(),
+            rows[1]["observed_at"].as_str().unwrap()
+        )),
+        "{stderr}"
+    );
+    assert_eq!(rows[2]["call_end"], "wait_expired");
+    assert_eq!(rows[2]["direct_process"], "unconfirmed");
+    assert_eq!(rows[3]["direct_process"], "unconfirmed");
     assert!(request.to_string().contains("unknown"));
     assert_eq!(fs::read(root.path().join("first")).unwrap(), b"x");
     assert!(root.path().join("second").exists());
@@ -104,7 +124,7 @@ fn ctf_r3b1_real_executor_deadline_preserves_acknowledged_children() {
             .iter()
             .filter(|event| event["event_type"] == "tool.subcommand_checkpointed")
             .count(),
-        1
+        2
     );
     let receipt = events
         .iter()
@@ -116,7 +136,7 @@ fn ctf_r3b1_real_executor_deadline_preserves_acknowledged_children() {
             .as_array()
             .unwrap()
             .len(),
-        2
+        4
     );
 }
 
@@ -276,6 +296,12 @@ fn ctf_r3b1_completed_child_survives_killed_batch_and_resume_without_rerun() {
             interrupt
         );
         assert!(checkpoints[0].to_string().contains("CHILD_OUTPUT"));
+        let original = super::command_diagnostics::receipts(root.path());
+        assert_eq!(original[0]["exit_code"], 0);
+        if !interrupt {
+            assert_eq!(original[0]["receipt_state"], "missing");
+            assert_eq!(original[1]["direct_process"], "unconfirmed");
+        }
         let blob = checkpoints[0]["payload"]["output_captures"][0]["blob_id"]
             .as_str()
             .unwrap();
@@ -315,6 +341,7 @@ fn ctf_r3b1_completed_child_survives_killed_batch_and_resume_without_rerun() {
         ));
         let request = f2a_request_body(&resumed.requests, "R3b1 resumed request");
         f2a_join_server(resumed, "R3b1 resumed request");
+        assert_eq!(super::command_diagnostics::receipts(root.path()), original);
         assert!(request.to_string().contains("CHILD_OUTPUT"));
         assert!(request.to_string().contains("unknown"));
         assert_eq!(fs::read(root.path().join("first-count")).unwrap(), b"x");

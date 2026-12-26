@@ -28,6 +28,8 @@ pub use resolution::{DeferredActivationSet, ResolvedToolPlan};
 pub use resource::ResourceKey;
 pub(crate) use resource::scheduling_conflicts;
 
+pub(crate) const MAX_COMMANDS: usize = 32;
+
 macro_rules! string_id {
     ($name:ident) => {
         #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -740,12 +742,24 @@ pub struct PtySessionCompletion {
     pub exit_reason: String,
 }
 
+/// Direct observations the existing Tool result cannot represent. Never part
+/// of History, the wire response, the Receipt, or a resumed execution.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CommandFact {
+    NotStarted,
+    Terminated(i32),
+    Interrupted(Option<i32>),
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ToolExecutionOutcome {
     pub receipt: ExecutionReceipt,
     pub result: ToolResult,
     #[serde(skip)]
     pub(crate) pending_captures: Vec<PendingOutputCapture>,
+    #[serde(skip)]
+    pub(crate) command_facts: Vec<(Option<u8>, CommandFact)>,
 }
 
 impl ToolExecutionOutcome {
@@ -830,6 +844,7 @@ impl ToolExecutionOutcome {
         Self {
             receipt: source.receipt.clone(),
             pending_captures: Vec::new(),
+            command_facts: Vec::new(),
             result: source.result.for_deduplicated_call(&plan.call),
         }
     }
@@ -869,6 +884,7 @@ impl ToolExecutionOutcome {
             receipt,
             result,
             pending_captures: Vec::new(),
+            command_facts: Vec::new(),
         }
     }
 }

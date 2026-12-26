@@ -22,6 +22,9 @@ pub struct SubcommandCheckpoint {
     pub(crate) status: ToolResultStatus,
     pub(crate) result: Value,
     pub(crate) output_captures: Vec<OutputCapture>,
+    // Only the local audit writer needs this, at the child append boundary.
+    #[serde(skip)]
+    pub(crate) command_fact: Option<super::CommandFact>,
 }
 
 pub(crate) fn reconcile_subcommands(
@@ -69,6 +72,7 @@ impl SubcommandCheckpoint {
         child_count: usize,
         index: usize,
         result: Result<Value, Value>,
+        command_fact: Option<super::CommandFact>,
     ) -> Self {
         let (status, result) = match result {
             Ok(value) => (ToolResultStatus::Succeeded, value),
@@ -85,6 +89,7 @@ impl SubcommandCheckpoint {
             status,
             result,
             output_captures: Vec::new(),
+            command_fact,
         }
     }
 
@@ -93,7 +98,7 @@ impl SubcommandCheckpoint {
         if self.schema_version != 1
             || self.tool_name.as_str() != "run_commands"
             || self.child_count == 0
-            || self.child_count > 32
+            || usize::from(self.child_count) > super::MAX_COMMANDS
             || self.index >= self.child_count
             || self.execution_id != ExecutionId::for_model_call(&self.call_id)
             || self.plan_fingerprint.len() != 64

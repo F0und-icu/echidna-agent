@@ -29,6 +29,8 @@ mod cli_inspection;
 mod cli_mcp_output;
 mod cli_model_output;
 mod cli_session;
+#[cfg(unix)]
+mod cli_terminal;
 mod diagnostic_text;
 mod model_catalog;
 mod terminal_console;
@@ -51,6 +53,10 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
+    /// Private stdio child of the local workbench. No Session or Tool binding.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    WorkspaceTerminal,
     /// Initialize the current directory as an Echidna project.
     Init,
     /// Start an interactive research session.
@@ -139,6 +145,15 @@ enum SessionCommand {
     Show {
         #[arg(value_name = "SESSION_ID")]
         session: String,
+    },
+    /// Inspect read-only command receipts, without replay or terminal access.
+    Commands {
+        #[arg(value_name = "SESSION_ID")]
+        session: String,
+        #[arg(long, value_name = "CALL_ID")]
+        call: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Durably end one Active Session.
     End {
@@ -305,6 +320,9 @@ enum PromptCommand {
 
 #[derive(Debug, Error)]
 pub enum CliError {
+    #[cfg(unix)]
+    #[error("User terminal: {0}")]
+    Terminal(#[source] io::Error),
     #[error("Capability inspection failed: {message}")]
     Capabilities { message: String },
     #[error("Agent definition: {message}")]
@@ -501,6 +519,10 @@ where
     let cli = Cli::parse_from(args);
 
     match cli.command {
+        #[cfg(unix)]
+        Some(CliCommand::WorkspaceTerminal) => {
+            cli_terminal::run(&discover_current_project()?).map_err(CliError::Terminal)
+        }
         Some(CliCommand::Init) => initialize_current_project(),
         Some(CliCommand::Capabilities { subject, since }) => {
             cli_capabilities::inspect(cli.config.as_deref(), subject.as_deref(), since)
@@ -594,6 +616,11 @@ where
         Some(CliCommand::Session { command }) => match command {
             SessionCommand::List => cli_session::print_list(),
             SessionCommand::Show { session } => cli_session::print_show(&session),
+            SessionCommand::Commands {
+                session,
+                call,
+                json,
+            } => cli_session::commands::print(&session, call.as_deref(), json),
             SessionCommand::End { session } => cli_session::end(&session),
             SessionCommand::Delete { session, check } => cli_session::delete(&session, check),
             SessionCommand::Reset { confirm_project } => cli_session::reset(&confirm_project),
