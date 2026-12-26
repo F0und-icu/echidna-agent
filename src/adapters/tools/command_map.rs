@@ -1,5 +1,6 @@
 //! Direct operations for one JSONL Chat attached to its local Command Map.
 //! The host still owns reservations, execution attempts and report decisions.
+mod models;
 use std::num::NonZeroU16;
 use std::sync::Mutex;
 
@@ -33,6 +34,9 @@ pub(super) enum Tool {
     Claim,
     Submit,
     Review,
+    Preflight,
+    Recommend,
+    Apply,
 }
 
 impl ToolRegistry {
@@ -47,7 +51,7 @@ impl ToolRegistry {
         };
         let actor = agent_id.as_str();
         let controls: &[Tool] = if actor == "commander" {
-            &[Tool::Review]
+            &[Tool::Review, Tool::Preflight, Tool::Recommend, Tool::Apply]
         } else {
             &[Tool::Claim, Tool::Submit]
         };
@@ -144,6 +148,9 @@ impl Tool {
             Self::Claim => "task_claim",
             Self::Submit => REPORT_SUBMIT,
             Self::Review => "report_review",
+            Self::Preflight => "model_preflight",
+            Self::Recommend => "model_recommend",
+            Self::Apply => "model_apply",
         }
     }
 
@@ -152,6 +159,7 @@ impl Tool {
         let strings = json!({"type":"array","items":text});
         let decision = json!({"type":"string","enum":["accepted","returned"]});
         let (guide, input, output) = match self {
+            Self::Preflight | Self::Recommend | Self::Apply => models::schemas(self),
             Self::Claim => (
                 description(
                     "a Command Map graph wake arrives. Call this FIRST with no arguments. The driver binds the current wake",
@@ -211,7 +219,10 @@ impl Tool {
             output,
             ToolParallelism::Serial,
             None,
-            ToolEffect::ExternalMutation,
+            match self {
+                Self::Preflight | Self::Recommend => ToolEffect::ReadOnly,
+                _ => ToolEffect::ExternalMutation,
+            },
             ToolRetryPolicy::NeverAutoRetry,
             ToolDeterminism::Nondeterministic,
             60_000,
@@ -247,6 +258,9 @@ impl Tool {
             }
             Self::Submit => serde_json::to_value(decode_arguments::<Submit>(self.name(), value)?),
             Self::Review => serde_json::to_value(decode_arguments::<Review>(self.name(), value)?),
+            Self::Preflight | Self::Recommend | Self::Apply => {
+                return Ok((models::arguments(self, value)?, Vec::new()));
+            }
         };
         Ok((
             normalized.expect("Command arguments serialize as JSON"),
@@ -268,6 +282,9 @@ impl Tool {
             Self::Claim => "task.claim",
             Self::Submit => "report.submit",
             Self::Review => "report.review",
+            Self::Preflight => "model.preflight",
+            Self::Recommend => "model.recommend",
+            Self::Apply => "model.apply",
         });
         command["actor"] = json!(binding.actor);
         command["native_session"] = json!(binding.session.as_str());
@@ -323,6 +340,9 @@ impl Tool {
                     && result["decision"] == "pending"
             }
             Self::Review => result["decision"] == command["decision"],
+            Self::Preflight | Self::Recommend | Self::Apply => {
+                models::confirmed(self, &command, &result)
+            }
         };
         if !matches {
             return Err(unknown(format!("unexpected result {result}")));

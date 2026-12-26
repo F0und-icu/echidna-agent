@@ -81,6 +81,9 @@ fn first_primary_step_can_claim_and_host_conflict_has_one_receipt() {
             .is_none()
     );
     assert!(!tools.iter().any(|tool| tool["name"] == "report_review"));
+    for name in ["model_preflight", "model_recommend", "model_apply"] {
+        assert!(!tools.iter().any(|tool| tool["name"] == name));
+    }
     assert!(
         f2a_request_body(&server.requests, "decision")["input"]
             .to_string()
@@ -106,6 +109,7 @@ fn first_primary_step_can_claim_and_host_conflict_has_one_receipt() {
 #[test]
 fn a_lost_claim_reply_never_becomes_a_receipt_or_a_retry() {
     check_unconfirmed(
+        "editor",
         "task_claim",
         json!({}),
         spawn_responses_server_with_lengths(vec![(200, "{".to_owned(), 100)]),
@@ -115,6 +119,7 @@ fn a_lost_claim_reply_never_becomes_a_receipt_or_a_retry() {
 #[test]
 fn a_report_without_an_id_cannot_finish_the_turn() {
     check_unconfirmed(
+        "editor",
         "report_submit",
         json!({
             "attempt":"a1","summary":"Checked","artifacts":[],"limitations":[],
@@ -127,9 +132,23 @@ fn a_report_without_an_id_cannot_finish_the_turn() {
     );
 }
 
-fn check_unconfirmed(name: &str, args: Value, host: LoopbackServer) {
+#[test]
+fn an_applied_reply_without_a_working_image_route_is_not_a_receipt() {
+    check_unconfirmed(
+        "commander",
+        "model_apply",
+        json!({"worker":"reader","input":"image"}),
+        spawn_responses_server(vec![(200, json!({
+            "worker":"reader","input":"image","revision":"rev","resourcesRevision":"shared","status":"applied",
+            "current":{"provider":"fixture","model":"a","effort":null,"route":"disabled","applied":true,"context_window":272000},
+            "candidates":[{"provider":"fixture","model":"a","effort":null,"route":"disabled","blockers":[]}]
+        }).to_string())]),
+    );
+}
+
+fn check_unconfirmed(actor: &str, name: &str, args: Value, host: LoopbackServer) {
     let root = TemporaryDirectory::new("command-map-lost-reply");
-    let agent = agent(root.path(), "editor");
+    let agent = agent(root.path(), actor);
     let port = reqwest::Url::parse(&host.base_url)
         .unwrap()
         .port()
@@ -511,6 +530,9 @@ fn only_explicit_command_map_launch_offers_the_commander_review_tool() {
         let tools = wire["tools"].as_array().unwrap();
         let review = tools.iter().find(|tool| tool["name"] == "report_review");
         assert_eq!(review.is_some(), bound);
+        for name in ["model_preflight", "model_recommend", "model_apply"] {
+            assert_eq!(tools.iter().any(|tool| tool["name"] == name), bound);
+        }
         if let Some(review) = review {
             assert!(
                 review["parameters"]["properties"]
@@ -529,5 +551,115 @@ fn only_explicit_command_map_launch_offers_the_commander_review_tool() {
                 .any(|tool| tool["name"] == "task_claim" || tool["name"] == "report_submit")
         );
         server.join();
+    }
+}
+
+#[test]
+fn commander_model_choices_bind_the_session_and_reject_spoofed_arguments() {
+    let root = TemporaryDirectory::new("command-map-models");
+    let agent = agent(root.path(), "commander");
+    let result = |status: &str| {
+        json!({"worker":"reader","input":"image","revision":"rev","resourcesRevision":"shared","status":status,
+        "current":{"provider":"fixture","model":"image-model","effort":"high","route":"primary_direct","applied":true,"context_window":272000},
+        "candidates":[{"provider":"fixture","model":"image-model","effort":"high","route":"primary_direct","blockers":[],
+                       "notes":[],"service":"unconfirmed","authorization":null,"quality":null}]}).to_string()
+    };
+    let host = spawn_responses_server(vec![
+        (200, result("ready")),
+        (200, result("ready")),
+        (200, result("applied")),
+    ]);
+    let port = reqwest::Url::parse(&host.base_url)
+        .unwrap()
+        .port()
+        .unwrap()
+        .to_string();
+    let inspect = json!({"worker":"reader","input":"image"});
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(
+            200,
+            tool_calls_response(
+                &[
+                    (
+                        "spoof",
+                        "model_apply",
+                        json!({"actor":"commander","worker":"reader","input":"image"}),
+                    ),
+                    (
+                        "partial",
+                        "model_apply",
+                        json!({"revision":"rev","worker":"reader","input":"image"}),
+                    ),
+                ],
+                "invalid",
+            ),
+        ),
+        Response(
+            200,
+            tool_calls_response(&[("check", "model_preflight", inspect.clone())], "check"),
+        ),
+        Response(
+            200,
+            tool_calls_response(&[("rank", "model_recommend", inspect)], "rank"),
+        ),
+        Response(
+            200,
+            tool_calls_response(
+                &[(
+                    "choose",
+                    "model_apply",
+                    json!({"worker":"reader","input":"image","min_context":272000,
+            "revision":"rev","resourcesRevision":"shared","provider":"fixture","model":"image-model","effort":"high"}),
+                )],
+                "apply",
+            ),
+        ),
+        Response(200, text_response("Applied.", "end")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Prepare the reader.\n/exit\n",
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+            "--command-map-port",
+            &port,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let session = session_id(root.path());
+    for action in ["model.preflight", "model.recommend", "model.apply"] {
+        let body = f2a_request_body(&host.requests, action);
+        assert_eq!(body["action"], action);
+        assert_eq!(body["actor"], "commander");
+        assert_eq!(body["native_session"], session);
+        assert_eq!(body["worker"], "reader");
+        assert_eq!(body["input"], "image");
+    }
+    host.join();
+    server.join();
+    let events = session_events(root.path(), &session);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event_type"] == "tool.execution_outcome_recorded")
+            .count(),
+        3
+    );
+    for id in ["spoof", "partial"] {
+        assert!(events.iter().any(|e| {
+            let r = &e["payload"]["item"]["result"];
+            r["call_id"] == id && r["output"]["failure"]["stage"] == "pre_execution"
+        }));
     }
 }
