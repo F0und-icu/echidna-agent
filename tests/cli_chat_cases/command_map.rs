@@ -574,7 +574,8 @@ fn commander_model_choices_bind_the_session_and_reject_spoofed_arguments() {
         .port()
         .unwrap()
         .to_string();
-    let inspect = json!({"worker":"reader","input":"image"});
+    let inspect = json!({"worker":"reader","input":"image","provider":null,"model":null,
+        "effort":null,"vision_provider":null,"activity":null,"min_context":null});
     let server = spawn_scripted_responses_server(vec![
         InitialSelection,
         Response(
@@ -610,7 +611,8 @@ fn commander_model_choices_bind_the_session_and_reject_spoofed_arguments() {
                     "choose",
                     "model_apply",
                     json!({"worker":"reader","input":"image","min_context":272000,
-            "revision":"rev","resourcesRevision":"shared","provider":"fixture","model":"image-model","effort":"high"}),
+                        "vision_provider":"","activity":"","revision":"rev","resourcesRevision":"shared",
+                        "provider":"fixture","model":"image-model","effort":"high"}),
                 )],
                 "apply",
             ),
@@ -645,6 +647,12 @@ fn commander_model_choices_bind_the_session_and_reject_spoofed_arguments() {
         assert_eq!(body["native_session"], session);
         assert_eq!(body["worker"], "reader");
         assert_eq!(body["input"], "image");
+        assert!(body.get("vision_provider").is_none());
+        assert!(body.get("activity").is_none());
+        if action == "model.apply" {
+            assert_eq!(body["revision"], "rev");
+            assert_eq!(body["resourcesRevision"], "shared");
+        }
     }
     host.join();
     server.join();

@@ -36,7 +36,11 @@ struct Request {
 }
 
 pub(super) fn arguments(tool: Tool, value: Value) -> Result<Value, ToolExecutorError> {
-    let request: Request = decode_arguments(tool.name(), value)?;
+    let mut request: Request = decode_arguments(tool.name(), value)?;
+    // Some providers fill every property. Empty strings carry no selection
+    // for these two optional hints. Never drop a model or a revision guard.
+    request.vision_provider = request.vision_provider.filter(|id| !id.is_empty());
+    request.activity = request.activity.filter(|id| !id.is_empty());
     if request.revision.is_some() != request.resources_revision.is_some()
         || (tool != Tool::Apply && request.revision.is_some())
     {
@@ -77,14 +81,15 @@ pub(super) fn schemas(tool: Tool) -> (String, Value, Value) {
         ),
         _ => unreachable!(),
     };
+    let optional = json!({"type":["string","null"],"minLength":1});
     let mut input = json!({"type":"object","additionalProperties":false,"required":["worker","input"],
-        "properties":{"worker":text,"input":modality,"provider":text,"model":text,"effort":text,
-            "min_context":{"type":"integer","minimum":1,"maximum":u32::MAX},
-            "activity":{"type":"string","description":"Exact local activity ID for matching verified measurements."},
-            "vision_provider":{"type":"string","description":"Optional distinct configured vision provider for image tasks."}}});
+        "properties":{"worker":text,"input":modality,"provider":optional,"model":optional,"effort":optional,
+            "min_context":{"type":["integer","null"],"minimum":1,"maximum":u32::MAX},
+            "activity":{"type":["string","null"],"description":"Exact activity ID for verified measurements. Use null when unknown."},
+            "vision_provider":{"type":["string","null"],"description":"Distinct vision provider for a separate image route. Use null for text or direct image input."}}});
     if tool == Tool::Apply {
-        input["properties"]["revision"] = text.clone();
-        input["properties"]["resourcesRevision"] = text.clone();
+        input["properties"]["revision"] = optional.clone();
+        input["properties"]["resourcesRevision"] = optional;
     }
     let count = json!({"type":"integer","minimum":0});
     let route = json!({"type":"string","enum":["disabled","unavailable","primary_direct","secondary_tool"]});

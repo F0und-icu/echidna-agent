@@ -38,6 +38,8 @@ echidna --config provider.toml capabilities --subject activity:amount --since 2
 
 例如，主控可以用 `model_apply({"worker":"reader","input":"image"})` 为截图任务准备当前模型。文本任务用 `input:"text"`。按需提供 `provider`、`model`、`effort`、`min_context` 或独立的 `vision_provider`。采用比较结果时，带上选择以及同一次返回的 `revision` 和 `resourcesRevision`，防止期间的配置变化被覆盖。
 
+可以省略不用的可选参数。如果供应商要求填全字段，将未使用的项设为 `null`。两个版本号须成对提供或同时省略。
+
 工具读取项目和目标子会话的本地证据。订阅状态来自 Echidna 自己的登录记录。支持目录的连接可能发起模型列表请求，不做试推理。明确拒绝、有效限流、凭据受限或不支持所需输入时停止选择。未知授权与未确认服务保留为未知。`applied` 只确认运行中的配置，实际请求和任务验收仍需单独核对。
 
 有可比较的业务时，传 `activity` 指定精确 ID。只有任务模态、来源模型与版本、配置、核验条件和规则相符的记录才参与比较。结果仅带核验正确数、已核验数和总交付数，不返回原件内容。
