@@ -1153,7 +1153,7 @@ where
             capture_blob: &selection.capture_blob,
             input_ref: &selection.input_ref,
             request_proof_version: selection.request_proof_version,
-            source_refresh: selection.refresh_of.is_some() || selection.fallback.is_some(),
+            source_refresh: selection.refresh_of.is_some() || selection.continues_locally(),
         },
         events,
         project_events,
@@ -1271,17 +1271,21 @@ where
             }
             (None, None) => return Err(invalid("fallback rejection has no output".to_owned())),
         }
+        expected.fallback = Some(fallback.clone());
+    }
+    if selection.continues_locally() {
         let (prior, decision) =
             source_state.deterministic_task_fallback(&selection.input_ref, &capture.candidates)?;
-        if prior != fallback.prior_selection_event_id || decision != selection.decision {
+        if selection
+            .fallback
+            .as_ref()
+            .is_some_and(|fallback| prior != fallback.prior_selection_event_id)
+            || decision != selection.decision
+        {
             return Err(invalid(
-                "fallback differs from independently derived prior conversation".to_owned(),
+                "local selection differs from independently derived prior conversation".to_owned(),
             ));
         }
-        if prior.is_none() {
-            expected.selected_summary = source_state.fallback_legacy_summary();
-        }
-        expected.fallback = Some(fallback.clone());
     }
     if let Some(refresh_of) = &selection.refresh_of {
         let (id, decision) = source_state.deterministic_task_refresh(

@@ -1441,3 +1441,129 @@ fn context_read_accepts_flat_advertised_fields_for_each_operation() {
         String::from_utf8_lossy(&resumed.stderr)
     );
 }
+
+#[test]
+fn hot_task_selection_preserves_local_history_and_verifiable_resume_without_extra_samples() {
+    use super::task_context::{
+        ScriptedResponse::{ContinueSelection, Response},
+        spawn_scripted_responses_server,
+    };
+    use echidna::domain::{events::EventEnvelope, session::SessionReducer};
+    let root = TemporaryDirectory::new("local-selection");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let server = spawn_scripted_responses_server(vec![
+        Response(200, text_response("LOCAL-SEED-42", "first")),
+        Response(200, text_response("LOCAL-SECOND", "second")),
+        ContinueSelection { usage: None },
+        Response(200, text_response("SELECTED-THIRD", "third")),
+        Response(200, text_response("Done.", "fourth")),
+    ]);
+    let enabled = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let disabled = root.path().join("local.toml");
+    fs::write(
+        &disabled,
+        format!(
+            "{}\n[runtime]\ntask_selection = false\nmodel_request_limit_per_turn = 1\n",
+            fs::read_to_string(&enabled).unwrap()
+        ),
+    )
+    .unwrap();
+    let result = run_chat(
+        root.path(),
+        &disabled,
+        &format!(
+            "Keep the fixture token.\nRepeat that token.\n/model reload {}\nSelect our previous task.\n/model reload {}\nFinish that task.\n/exit\n",
+            enabled.display(),
+            disabled.display()
+        ),
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stderr),
+        String::from_utf8_lossy(&result.stdout)
+    );
+    let display = String::from_utf8(result.stdout).unwrap();
+    let reloads = display
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["type"] == "model_reload")
+        .map(|row| {
+            assert_eq!(row["status"], "applied");
+            row["task_selection"].clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reloads, vec![json!(true), json!(false)]);
+    let wires = (0..5)
+        .map(|_| f2a_request_body(&server.requests, "local/selected"))
+        .collect::<Vec<_>>();
+    server.join();
+    assert_eq!(wires[1]["previous_response_id"], "first");
+    let last = wires[4]["input"].to_string();
+    for text in [
+        "LOCAL-SEED-42",
+        "LOCAL-SECOND",
+        "SELECTED-THIRD",
+        "Finish that task.",
+    ] {
+        assert!(last.contains(text), "{text}");
+    }
+    let events = session_events(root.path(), &session_id(root.path()));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event_type"] == "session.task_selection_sample_recorded")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event_type"] == "session.request_audit_recorded")
+            .count(),
+        5
+    );
+    let selections = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e["event_type"] == "session.task_context_selected")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        selections
+            .iter()
+            .map(|(_, e)| e["payload"]["request_proof_version"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [14, 14, 12, 14]
+    );
+    for (index, field, value) in [
+        (0, "sample_event_id", json!("not-a-sample")),
+        (2, "request_proof_version", json!(14)),
+        (3, "request_proof_version", json!(12)),
+    ] {
+        let (position, _) = selections[index];
+        let mut changed = events[..=position].to_vec();
+        changed[position]["payload"][field] = value;
+        assert!(
+            SessionReducer
+                .reduce(
+                    changed
+                        .into_iter()
+                        .map(|e| serde_json::from_value::<EventEnvelope<Value>>(e).unwrap())
+                )
+                .is_err()
+        );
+    }
+    let resumed = run_chat(root.path(), &enabled, "/exit\n", &["--resume", "latest"]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+}

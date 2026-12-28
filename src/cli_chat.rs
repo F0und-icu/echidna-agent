@@ -193,7 +193,7 @@ pub(crate) async fn run(
                 .unwrap_or(DomainProfile::Source)
         });
 
-        let tools = session.bound_tools(&discovered_mcp, composition)?;
+        let tools = Arc::new(session.bound_tools(&discovered_mcp, composition)?);
         drop(discovered_mcp);
         tools.bind_mcp(
             &project,
@@ -204,7 +204,7 @@ pub(crate) async fn run(
         let initial_primary = composition.primary_provider_shared();
         let mut agent = AgentLoop::with_primary_context(
             initial_primary.as_ref(),
-            &tools,
+            tools.as_ref(),
             composition.agent_profile().primary().model().clone(),
             composition.agent_profile().primary().profile().clone(),
             provider_session.clone(),
@@ -244,6 +244,9 @@ pub(crate) async fn run(
         );
 
         let theme = theme::Theme::detect();
+        // Drop with this Session. Never let a child reader own the display
+        // sender, which would keep the JSONL writer alive after Chat exits.
+        let mut pty_display = tokio::task::JoinSet::new();
         if let Some(display) = &display {
             display.send(DisplayEvent::Session {
                 session_id: session_id.as_str(),
@@ -269,6 +272,29 @@ pub(crate) async fn run(
                     count: items.len(),
                 })?;
             }
+            let tools = Arc::clone(&tools);
+            let mut monitor = tools.pty_monitor();
+            let display = display.clone();
+            let id = session_id.clone();
+            pty_display.spawn(async move {
+                while let Some(views) = monitor.updates().await {
+                    for view in views {
+                        if display
+                            .send(DisplayEvent::Pty {
+                                session_id: id.as_str(),
+                                active_processes: tools.has_active_processes(),
+                                view: &view,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    // Coalesce bursts without blocking the PTY reader or
+                    // waking idle terminals to check for output.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            });
         } else {
             theme.welcome();
             if research_enabled {
@@ -356,11 +382,17 @@ pub(crate) async fn run(
             };
             let mut input_time = received.time;
             let line = received.text;
-            if line == "/paste" && recovery_state != recovery::RecoveryState::Ready {
+            // The coordinator frames one instruction. Its choice never changes
+            // Session settings or a later input, including after cancellation.
+            let select_for_instruction = command_map_port.is_some()
+                && display.is_some()
+                && line == "/paste --task-selection";
+            let paste = line == "/paste" || select_for_instruction;
+            if paste && recovery_state != recovery::RecoveryState::Ready {
                 console_println!("Task input not accepted or saved while recovery is required.");
                 continue;
             }
-            let line = if line == "/paste" {
+            let line = if paste {
                 console_println!("Paste mode; finish with /end on its own line.");
                 let mut pasted = Vec::new();
                 let pasted = loop {
@@ -656,7 +688,7 @@ pub(crate) async fn run(
                     Err(error) => {
                         report_model_reload(
                             display.as_ref(),
-                            &session_id,
+                            &session,
                             composition,
                             &tools,
                             "rejected",
@@ -667,7 +699,7 @@ pub(crate) async fn run(
                 };
                 report_model_reload(
                     display.as_ref(),
-                    &session_id,
+                    &session,
                     &active_composition,
                     &tools,
                     status,
@@ -794,6 +826,7 @@ pub(crate) async fn run(
                         "session_id": session_id.as_str(),
                         "session_release": true,
                         "host_context": true,
+                        "map_task_selection": command_map_port.is_some(),
                     })
                 );
                 continue;
@@ -936,6 +969,7 @@ pub(crate) async fn run(
                     next_binding = Some(candidate);
                     requested_domain = None;
                     requested_phase = None;
+                    pty_display.shutdown().await;
                     continue 'sessions;
                 }
                 let discovered_mcp = composition.mcp_runtime().current_tools();
@@ -1586,8 +1620,11 @@ pub(crate) async fn run(
             let outcome = {
                 tools.bind_command_map_input(&line);
                 let mut task_context = task_context::TaskContextRuntime::new(&session)
-                    .with_diagnostics(composition.diagnostic_output_enabled())
-                    .with_selection_provider(composition.task_selection_provider());
+                    .with_diagnostics(composition.diagnostic_output_enabled());
+                if select_for_instruction || session.task_selection_enabled(composition) {
+                    task_context =
+                        task_context.with_selection_provider(composition.task_selection_provider());
+                }
                 let turn = agent.run_turn_audited_with_context_refresh_and_vision_stages(
                     line,
                     initial_images,
@@ -1830,6 +1867,10 @@ struct ModelReplacement {
 }
 
 impl DurableChatSession {
+    fn task_selection_enabled(&self, composition: &ProviderComposition) -> bool {
+        self.command_map_port.is_none() && composition.runtime().task_selection.unwrap_or(true)
+    }
+
     fn replace_provider_session<Provider, Tools>(
         &self,
         agent: &AgentLoop<'_, '_, Provider, Tools>,
@@ -2867,7 +2908,7 @@ impl DurableChatSession {
 
 fn report_model_reload(
     display: Option<&JsonLines>,
-    session_id: &StreamId,
+    session: &DurableChatSession,
     composition: &ProviderComposition,
     tools: &crate::adapters::tools::ToolRegistry,
     status: &str,
@@ -2888,7 +2929,7 @@ fn report_model_reload(
     let runtime = composition.runtime();
     if let Some(display) = display {
         display.send(DisplayEvent::ModelReload {
-            session_id: session_id.as_str(),
+            session_id: session.session_id.as_str(),
             status,
             message,
             model: &model,
@@ -2899,6 +2940,7 @@ fn report_model_reload(
             media: composition.media_selection(),
             model_request_limit_per_turn: runtime.model_request_limit_per_turn,
             auto_compact: runtime.auto_compact,
+            task_selection: session.task_selection_enabled(composition),
             compaction_reasoning_effort: runtime
                 .compaction_reasoning_effort
                 .as_ref()

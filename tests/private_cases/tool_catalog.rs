@@ -1,5 +1,5 @@
 //! Complete serialized ToolSpecs; the pre-refactor catalog remains historical.
-//! EC-TASK-CONTEXT adds exactly one context_read tool to each prior catalog.
+//! The two additions since the frozen baseline are context_read and list_ptys.
 
 use crate::adapters::tools::ToolRegistry;
 use crate::domain::agent_definition::AgentId;
@@ -44,8 +44,10 @@ fn complete_catalogs_preserve_tool_membership_and_current_policy_contracts() {
     }
     let historical: BTreeMap<String, Value> =
         serde_json::from_str(include_str!("../fixtures/tools/catalog-baseline.json")).unwrap();
-    let expected: BTreeMap<String, Value> =
-        serde_json::from_str(include_str!("../fixtures/tools/catalog-task-context.json")).unwrap();
+    let expected: BTreeMap<String, Value> = serde_json::from_str(include_str!(
+        "../fixtures/tools/catalog-agent-terminals.json"
+    ))
+    .unwrap();
     let actual: BTreeMap<String, Value> = cases
         .into_iter()
         .map(|(label, registry)| {
@@ -64,7 +66,7 @@ fn complete_catalogs_preserve_tool_membership_and_current_policy_contracts() {
     for (name, entry) in &actual {
         assert_eq!(
             entry["count"],
-            json!(historical[name]["count"].as_u64().unwrap() + 1),
+            json!(historical[name]["count"].as_u64().unwrap() + 2),
             "tool membership {name}"
         );
     }

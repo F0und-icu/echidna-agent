@@ -107,7 +107,9 @@ pub(crate) use task_context::TaskProgressSource;
 pub(crate) use task_context::TaskResumeHistoryItem;
 pub(crate) use task_context::TaskSelectionRejection;
 pub(crate) use task_context::{TASK_CANDIDATE_POLICY_VERSION, TASK_REQUEST_PROOF_VERSION};
-pub(crate) use task_context::{TASK_FALLBACK_PROOF_VERSION, TaskSelectionFallback};
+pub(crate) use task_context::{
+    TASK_FALLBACK_PROOF_VERSION, TASK_LOCAL_PROOF_VERSION, TaskSelectionFallback,
+};
 pub(crate) use task_context::{TaskCardSource, TaskNavigationChange, TaskNavigationCursor};
 pub(crate) use task_context::{TaskCompileCapture, TaskContextCapture, TaskMemoryDocument};
 pub use task_context::{TaskContextSelected, TaskSelectionSample};
@@ -594,7 +596,7 @@ impl SessionEvent {
             "session.task_context_selected" => {
                 let selection: TaskContextSelected = decode_strict_payload(event_type, payload)?;
                 require_current_payload_schema(event_type, selection.schema_version)?;
-                if selection.request_proof_version > task_context::TASK_FALLBACK_PROOF_VERSION {
+                if selection.request_proof_version > task_context::TASK_LOCAL_PROOF_VERSION {
                     return Err(SessionError::TaskContext {
                         message: "unknown task request proof version".to_owned(),
                     });

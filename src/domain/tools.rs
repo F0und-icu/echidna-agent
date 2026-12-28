@@ -64,7 +64,22 @@ string_id!(JobId);
 string_id!(PtySessionId);
 
 pub(crate) const COMMAND_MAP_VERSION: &str = "native-command-map-v2";
+
+pub(crate) fn is_pty_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "start_pty" | "list_ptys" | "poll_pty" | "input_pty" | "resize_pty" | "stop_pty"
+    )
+}
 pub(crate) const REPORT_SUBMIT: &str = "report_submit";
+pub(crate) const MISSION_FINISH: &str = "mission_finish";
+
+pub(crate) fn confirmed_mission_finish(command: &Value, result: &Value) -> bool {
+    result["ok"] == true
+        && result["state"] == "completed"
+        && result["mission"].as_str().is_some_and(|id| !id.is_empty())
+        && result["mission"] == command["mission"]
+}
 
 impl ExecutionId {
     /// The one stable execution identity for a model-originated Tool Call.
@@ -604,7 +619,7 @@ pub struct ExecutionReceipt {
 }
 
 impl ExecutionReceipt {
-    /// Report submission has no resource keys. Reconstruct its plan from
+    /// Native report submission and mission finish have no resource keys. Reconstruct the plan from
     /// the delivered call and audited spec, including older rerun reasons.
     pub(crate) fn matches_report_plan(
         &self,

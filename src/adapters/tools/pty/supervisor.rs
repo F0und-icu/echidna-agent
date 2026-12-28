@@ -20,7 +20,8 @@ pub(super) struct PtySupervisor {
     pub(super) output: Arc<Mutex<CapturedOutput>>,
     pub(super) reader_done: Receiver<()>,
     pub(super) sessions: Arc<Mutex<PtySessionTable>>,
-    pub(super) active_lease: ActiveProcessLeaseGuard,
+    pub(super) changed: tokio::sync::watch::Sender<()>,
+    pub(super) active_lease: Arc<ActiveProcessLeaseGuard>,
 }
 
 impl PtySupervisor {
@@ -32,6 +33,7 @@ impl PtySupervisor {
             output,
             reader_done,
             sessions,
+            changed,
             active_lease,
         } = self;
         // `portable-pty::Child::wait` blocks. This supervisor is run on its
@@ -62,6 +64,7 @@ impl PtySupervisor {
             session.publish_completion(completion);
         }
         drop(table);
+        changed.send_replace(());
         // The direct child has been reaped and the terminal state published;
         // only now can an overlapping Job/PTy resource be launched.
         drop(active_lease);

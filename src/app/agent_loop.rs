@@ -71,7 +71,9 @@ pub(crate) trait TaskContextStage {
         scope: &crate::domain::context::ProviderSessionRef,
         usage: crate::domain::model::ModelUsage,
     ) -> Result<(), AgentLoopError>;
-    fn selection_provider(&self) -> (std::sync::Arc<dyn ModelProvider>, Option<AgentModelProfile>);
+    fn selection_provider(
+        &self,
+    ) -> Option<(std::sync::Arc<dyn ModelProvider>, Option<AgentModelProfile>)>;
     fn record_sample(
         &mut self,
         prepared: &TaskContextPrepared,
@@ -1653,12 +1655,12 @@ where
             }
             if !cancellation.is_cancelled()
                 && durability.is_some()
-                && crate::domain::history::terminal_report(
+                && let Some((_, result)) = crate::domain::history::terminal_report(
                     &self.history.items()[sample_history_start..],
                 )
-                .is_some()
                 && crate::domain::history::report_submission_spec(
                     sampling_step.resolved_tool_plan().advertised_specs(),
+                    result,
                 )
                 .is_some()
             {

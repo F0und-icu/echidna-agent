@@ -54,6 +54,7 @@ pub(crate) enum Event<'a> {
         media: &'a crate::provider_composition::MediaSelections,
         model_request_limit_per_turn: usize,
         auto_compact: bool,
+        task_selection: bool,
         compaction_reasoning_effort: Option<&'a str>,
         task_selection_reasoning_effort: Option<&'a str>,
         configured_mcp_servers: Vec<&'a str>,
@@ -130,6 +131,12 @@ pub(crate) enum Event<'a> {
     ToolResult {
         session_id: &'a str,
         result: &'a crate::domain::tools::ToolResult,
+    },
+    Pty {
+        session_id: &'a str,
+        active_processes: bool,
+        #[serde(flatten)]
+        view: &'a crate::adapters::tools::PtyView,
     },
     PreviewsSkipped {
         count: u64,

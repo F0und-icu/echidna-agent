@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::{BuiltinTool, command_map::Tool as MapTool};
 use crate::domain::tools::{
     JobId, PtySessionId, ResourceKey, ToolEffect, ToolExecutionPlan, ToolParallelism,
     scheduling_conflicts,
@@ -72,9 +73,31 @@ impl ActiveProcessLeases {
         })
     }
 
-    pub(super) fn conflicting(&self, plan: &ToolExecutionPlan) -> Option<ActiveProcessId> {
+    pub(super) fn conflicting(
+        &self,
+        tool: BuiltinTool,
+        plan: &ToolExecutionPlan,
+    ) -> Option<ActiveProcessId> {
         let entries = lock_entries(&self.entries);
         entries.iter().find_map(|(active_id, active)| {
+            // These serial calls coordinate a graph turn with the host. A
+            // debugger can outlive the attempt which claimed and reported it.
+            if matches!(active_id, ActiveProcessId::Pty(_))
+                && matches!(
+                    tool,
+                    BuiltinTool::CommandMap(
+                        MapTool::Claim
+                            | MapTool::Submit
+                            | MapTool::Review
+                            | MapTool::Advance
+                            | MapTool::Finish
+                            | MapTool::Launch
+                            | MapTool::Create
+                    )
+                )
+            {
+                return None;
+            }
             scheduling_conflicts(
                 plan.parallelism,
                 plan.effect,

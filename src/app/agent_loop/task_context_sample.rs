@@ -291,7 +291,7 @@ pub(crate) fn compile_captured_task_context<'a>(
             capture.expansion.as_ref(),
         )
     })?;
-    if capture.source_refresh != (selection.refresh_of.is_some() || selection.fallback.is_some())
+    if capture.source_refresh != (selection.refresh_of.is_some() || selection.continues_locally())
         || (capture.source_refresh && capture.expansion.is_some())
     {
         return Err(AgentLoopError::ContextStateMismatch);
@@ -313,12 +313,14 @@ pub(crate) fn compile_captured_task_context<'a>(
             return Err(AgentLoopError::ContextStateMismatch);
         }
     }
-    if let Some(fallback) = &selection.fallback {
+    if selection.continues_locally() {
         let (prior, decision) =
             state.deterministic_task_fallback(&selection.input_ref, &capture.candidates)?;
-        if prior != fallback.prior_selection_event_id
+        if selection
+            .fallback
+            .as_ref()
+            .is_some_and(|fallback| prior != fallback.prior_selection_event_id)
             || decision != selection.decision
-            || (prior.is_none() && selection.selected_summary != state.fallback_legacy_summary())
         {
             return Err(AgentLoopError::ContextStateMismatch);
         }
@@ -1012,9 +1014,13 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
             .retained_provenance;
         let mut expansion = None;
         let mut fallback_rejection = None;
-        let (prepared, decision, sample_event_id, refreshed, fallback) = loop {
+        let (prepared, decision, sample_event_id, refreshed, continuation) = loop {
             let capture = self.capture_compaction_context(&*self.provider, 1)?;
-            let scoped = (!boundary.source_refresh).then(|| boundary.stage.selection_provider());
+            let scoped = if boundary.source_refresh || fallback_rejection.is_some() {
+                None
+            } else {
+                boundary.stage.selection_provider()
+            };
             let actual_selection_capabilities =
                 scoped.as_ref().map(|(provider, _)| provider.capabilities());
             let protected = self
@@ -1076,31 +1082,13 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
             {
                 return Err(AgentLoopError::ContextStateMismatch);
             }
-            let preparing_fallback = fallback_rejection.is_some();
             let prepared = boundary.stage.prepare(
                 capture,
                 compile,
                 boundary.input_ref,
                 expansion.clone(),
-                boundary.source_refresh || preparing_fallback,
+                scoped.is_none(),
             )?;
-            if let Some(rejected_sample_event_id) = fallback_rejection.take() {
-                if boundary.cancellation.is_cancelled() {
-                    return Err(AgentLoopError::TaskSelectionCancelled);
-                }
-                let (prior_selection_event_id, decision) =
-                    boundary.stage.fallback_decision(&prepared)?;
-                break (
-                    prepared,
-                    decision,
-                    None,
-                    None,
-                    Some(crate::domain::session::TaskSelectionFallback {
-                        rejected_sample_event_id,
-                        prior_selection_event_id,
-                    }),
-                );
-            }
             if boundary.source_refresh {
                 let refresh = boundary.stage.refresh_decision(&prepared)?;
                 break (
@@ -1111,6 +1099,19 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
                     None,
                 );
             }
+            let Some((provider, profile)) = scoped else {
+                if boundary.cancellation.is_cancelled() {
+                    return Err(AgentLoopError::TaskSelectionCancelled);
+                }
+                let (prior, decision) = boundary.stage.fallback_decision(&prepared)?;
+                break (
+                    prepared,
+                    decision,
+                    None,
+                    None,
+                    Some((fallback_rejection, prior)),
+                );
+            };
             if prepared.samples_used >= 3 {
                 return Err(AgentLoopError::TaskSelectionRejected {
                     reason: "the three-sample Turn selection limit was reached".to_owned(),
@@ -1124,7 +1125,6 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
                 role: ProviderSessionRole::Primary,
                 generation: 0,
             };
-            let (provider, profile) = scoped.expect("semantic selection has a scoped provider");
             let mut record = |attempt| boundary.stage.record_attempt(attempt);
             let input = TaskSelectionSampleInput {
                 prompt_version: selection_prompt_version,
@@ -1244,16 +1244,17 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
             selection.refresh_of = Some(id);
             selection.task_revisions = previous.task_revisions;
         }
-        if let Some(fallback) = fallback {
-            selection.request_proof_version = crate::domain::session::TASK_FALLBACK_PROOF_VERSION;
-            if fallback.prior_selection_event_id.is_none() {
-                selection.selected_summary = self
-                    .session_summary
-                    .as_ref()
-                    .filter(|summary| summary.selected_task_id().is_none())
-                    .map(|summary| format!("legacy-summary:{}", summary.fingerprint()));
+        if let Some((rejection, prior_selection_event_id)) = continuation {
+            if let Some(rejected_sample_event_id) = rejection {
+                selection.request_proof_version =
+                    crate::domain::session::TASK_FALLBACK_PROOF_VERSION;
+                selection.fallback = Some(crate::domain::session::TaskSelectionFallback {
+                    rejected_sample_event_id,
+                    prior_selection_event_id,
+                });
+            } else {
+                selection.request_proof_version = crate::domain::session::TASK_LOCAL_PROOF_VERSION;
             }
-            selection.fallback = Some(fallback);
         }
         let selected = context_state::SelectedHistory::from_resume(
             &history,

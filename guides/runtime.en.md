@@ -75,10 +75,56 @@ to locate the source. `observed_at` is the original observation time.
 Older logs are read without rewriting. A separate local audit table in the
 capability index supplements facts absent from the original schema. Removing that
 table loses those observations. Turning off this view requires no log migration.
-Tool arguments and model-visible results are unchanged. Workbench user terminals
-are independent. Neither history, a checkpoint, nor `/resume` grants input rights.
+One-shot command arguments and model-visible results are unchanged.
+
+## Continue an interactive program in the same Session
+
+Use `tool_search` with `pty` for a debugger, REPL or shell that needs state across steps.
+Discover deferred tools again on a later Turn. The live Session keeps the same process.
+
+1. Call `list_ptys({})` first. Use the exact `pty_session_id`. The program, launch directory
+   and PID help identify the process but cannot substitute for its handle.
+2. Use `start_pty` only for a fresh process. Declare the actual `resources` for concurrent
+   work. Omitting them holds a global execution lease until the process exits.
+3. Read with `poll_pty`. Pass the previous `next_offset` as `offset` and optionally set
+   `wait_ms` from 0 to 5000 to wait for output or completion. Send input to that ID with
+   `input_pty`, including a newline to submit a line. Use `resize_pty` if needed.
+4. Exit the program and poll for completion, or use `stop_pty`. Stopping a Turn can
+   leave a terminal running.
+
+Stopping a Turn during `poll_pty` ends the wait and records a final observation.
+In Command Map, a Session can keep a debugger open while claiming tasks, submitting
+reports or reviewing them. Commands and file operations still respect resource leases.
+
+The immutable capture retains the first 1 MiB. Beyond that ceiling, a volatile window
+holds about 32 KiB of recent output. A returned `offset` greater than requested marks
+a gap. Web only observes the selected Session. Changing tabs leaves the process alone.
+After the runtime ends, history, checkpoints and `/resume` cannot revive an old handle.
+
+On Unix, start a local script with
+`start_pty({"argv":["sh","debug.sh"],"script_terminal":true})`.
+Inside that script, `"$ECHIDNA_BIN" terminal -- python3 -m pdb example.py`
+opens one additional Agent PTY in the original launch directory. Its process
+uses the launch's declared resources. Both processes have separate handles,
+input and byte offsets. The lease lasts through the last exit. The reserved
+`companion_id` alone does not prove the script opened the terminal. Check
+`list_ptys` or poll the exact handle. The launch grant expires on use or when
+the script exits. It cannot attach to an existing desktop terminal.
 
 ## Compaction and request budgets
+
+`[runtime].task_selection` controls Chat's extra model request to select history.
+It defaults to true. Set it to false for local continuation with the
+current input, applicable history, constraints and ordinary budget checks.
+The context window and compaction policy are independent. Apply a change
+with the workbench Context switch or `/model reload` at a normal input
+boundary. Running PTYs retain their handles.
+
+Command Map ignores the Chat switch. The commander may set
+`task_selection: true` on an individual task in `task_launch` or
+`task_advance`, or on a single ordinary `worker.send` to a child. Each new
+instruction defaults to local context. The choice preserves the Session and
+its running processes.
 
 Automatic compaction remains opt-in with `[runtime] auto_compact = true`. After
 a complete durable tool batch or completed Turn, fresh current context and

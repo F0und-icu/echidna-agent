@@ -16,6 +16,67 @@ fn agent(root: &std::path::Path, id: &str) -> std::path::PathBuf {
     agent
 }
 
+fn selection_config(root: &std::path::Path, url: &str) -> std::path::PathBuf {
+    let config = write_context_window_config(root, url, 272_000);
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{text}\n[runtime]\ntask_selection = true\n"),
+    )
+    .unwrap();
+    config
+}
+
+#[test]
+fn map_selection_is_bound_to_one_instruction_even_with_chat_selection_on() {
+    let root = TemporaryDirectory::new("map-instruction-selection");
+    let agent = agent(root.path(), "editor");
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(200, text_response("Located the file.", "first")),
+        Response(200, text_response("Verified.", "second")),
+    ]);
+    let config = selection_config(root.path(), &server.base_url);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "/agent\n/paste --task-selection\nFind the previous file.\n/end\n/paste\nCheck that file.\n/end\n/exit\n",
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+            "--command-map-port",
+            "1",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("map_task_selection"));
+    for label in ["selector", "first", "second"] {
+        let wire = f2a_request_body(&server.requests, label);
+        assert!(!wire.to_string().contains("/paste --task-selection"));
+    }
+    server.join();
+    let id = session_id(root.path());
+    let events = session_events(root.path(), &id);
+    let choices = events
+        .iter()
+        .filter(|e| e["event_type"] == "session.task_context_selected")
+        .map(|e| e["payload"]["sample_event_id"].is_string())
+        .collect::<Vec<_>>();
+    assert_eq!(choices, [true, false]);
+    let resumed = run_chat(root.path(), &config, "/exit\n", &["--resume", &id]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+}
+
 #[test]
 fn first_primary_step_can_claim_and_host_conflict_has_one_receipt() {
     let root = TemporaryDirectory::new("command-map-claim");
@@ -27,7 +88,6 @@ fn first_primary_step_can_claim_and_host_conflict_has_one_receipt() {
         .unwrap()
         .to_string();
     let server = spawn_scripted_responses_server(vec![
-        InitialSelection,
         Response(
             200,
             tool_calls_response(&[("claim-1", "task_claim", json!({}))], "claim"),
@@ -63,7 +123,6 @@ fn first_primary_step_can_claim_and_host_conflict_has_one_receipt() {
     assert_eq!(command["action"], "task.claim");
     assert!(command["operation_id"].as_str().unwrap().contains(&id));
     host.join();
-    f2a_request_body(&server.requests, "selection");
     let primary = f2a_request_body(&server.requests, "first primary");
     let tools = primary["tools"].as_array().unwrap();
     let claim = tools
@@ -161,11 +220,11 @@ fn check_unconfirmed(actor: &str, name: &str, args: Value, host: LoopbackServer)
             tool_calls_response(&[("unconfirmed", name, args)], "lost"),
         ),
     ]);
-    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let config = selection_config(root.path(), &server.base_url);
     let output = run_chat(
         root.path(),
         &config,
-        "/paste\n[Echidna graph wake; not a new operator instruction]\n{\"wake\":\"wake-2\"}\n/end\n/exit\n",
+        "/paste --task-selection\n[Echidna graph wake; not a new operator instruction]\n{\"wake\":\"wake-2\"}\n/end\n/exit\n",
         &[
             "--agent",
             agent.to_str().unwrap(),
@@ -227,11 +286,11 @@ fn a_bound_claim_accepts_only_an_empty_object() {
         ),
         Response(200, text_response("Invalid arguments.", "end")),
     ]);
-    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let config = selection_config(root.path(), &server.base_url);
     let output = run_chat(
         root.path(),
         &config,
-        "/paste\n[Echidna graph wake; not a new operator instruction]\n{\"wake\":\"bound\"}\n/end\n/exit\n",
+        "/paste --task-selection\n[Echidna graph wake; not a new operator instruction]\n{\"wake\":\"bound\"}\n/end\n/exit\n",
         &[
             "--agent",
             agent.to_str().unwrap(),
@@ -300,11 +359,11 @@ fn a_confirmed_report_finishes_after_the_paired_result_without_another_sample() 
         Response(200, submit("first", "Old criterion")),
         Response(200, submit("corrected", "Checked")),
     ]);
-    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let config = selection_config(root.path(), &server.base_url);
     let output = run_chat(
         root.path(),
         &config,
-        "Submit the assigned work.\n/exit\n",
+        "/paste --task-selection\nSubmit the assigned work.\n/end\n/exit\n",
         &[
             "--agent",
             agent.to_str().unwrap(),
@@ -466,11 +525,11 @@ fn a_follow_up_cannot_reuse_the_wake_or_hide_another_result_behind_a_report() {
         ),
         Response(200, text_response("The other call failed.", "end")),
     ]);
-    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let config = selection_config(root.path(), &server.base_url);
     let output = run_chat(
         root.path(),
         &config,
-        "/paste\n[Echidna graph wake; not a new operator instruction]\n{\"wake\":\"wake-1\"}\n/end\nSubmit the report.\n/exit\n",
+        "/paste --task-selection\n[Echidna graph wake; not a new operator instruction]\n{\"wake\":\"wake-1\"}\n/end\n/paste --task-selection\nSubmit the report.\n/end\n/exit\n",
         &[
             "--agent",
             agent.to_str().unwrap(),
@@ -501,6 +560,80 @@ fn a_follow_up_cannot_reuse_the_wake_or_hide_another_result_behind_a_report() {
 }
 
 #[test]
+fn map_sessions_discover_terminals_without_replacing_explicit_tool_selections() {
+    for (id, hidden) in [("commander", false), ("analyst", false), ("reader", true)] {
+        let root = TemporaryDirectory::new("map-pty-exposure");
+        let agent = agent(root.path(), id);
+        let manifest = agent.join("agent.toml");
+        let mut text = fs::read_to_string(&manifest).unwrap();
+        text.push_str("tool_search = \"direct\"\n");
+        if hidden {
+            text.push_str("start_pty = \"hidden\"\n");
+        }
+        fs::write(&manifest, text).unwrap();
+        let server = spawn_scripted_responses_server(vec![
+            InitialSelection,
+            Response(
+                200,
+                tool_calls_response(
+                    &[("discover", "tool_search", json!({"query":"pty"}))],
+                    "discover",
+                ),
+            ),
+            Response(200, text_response("Checked.", "end")),
+        ]);
+        let config = selection_config(root.path(), &server.base_url);
+        let output = run_chat(
+            root.path(),
+            &config,
+            "/paste --task-selection\nIdentify interactive tools.\n/end\n/exit\n",
+            &[
+                "--agent",
+                agent.to_str().unwrap(),
+                "--output-format",
+                "jsonl",
+                "--command-map-port",
+                "1",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        f2a_request_body(&server.requests, "selection");
+        let first = f2a_request_body(&server.requests, "first");
+        let second = f2a_request_body(&server.requests, "after discovery");
+        for name in [
+            "list_ptys",
+            "start_pty",
+            "input_pty",
+            "poll_pty",
+            "resize_pty",
+            "stop_pty",
+        ] {
+            assert!(
+                first["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row["name"] != name)
+            );
+            assert_eq!(
+                second["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["name"] == name),
+                !hidden,
+                "{id} {name}"
+            );
+        }
+        server.join();
+    }
+}
+
+#[test]
 fn only_explicit_command_map_launch_offers_the_commander_review_tool() {
     for bound in [false, true] {
         let root = TemporaryDirectory::new("command-map-review");
@@ -509,7 +642,7 @@ fn only_explicit_command_map_launch_offers_the_commander_review_tool() {
             InitialSelection,
             Response(200, text_response("Ready.", "end")),
         ]);
-        let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+        let config = selection_config(root.path(), &server.base_url);
         let mut args = vec![
             "--agent",
             agent.to_str().unwrap(),
@@ -519,7 +652,12 @@ fn only_explicit_command_map_launch_offers_the_commander_review_tool() {
         if bound {
             args.extend(["--command-map-port", "1"]);
         }
-        let output = run_chat(root.path(), &config, "Check status.\n/exit\n", &args);
+        let input = if bound {
+            "/paste --task-selection\nCheck status.\n/end\n/exit\n"
+        } else {
+            "Check status.\n/exit\n"
+        };
+        let output = run_chat(root.path(), &config, input, &args);
         assert!(
             output.status.success(),
             "{}",
@@ -530,6 +668,14 @@ fn only_explicit_command_map_launch_offers_the_commander_review_tool() {
         let tools = wire["tools"].as_array().unwrap();
         let review = tools.iter().find(|tool| tool["name"] == "report_review");
         assert_eq!(review.is_some(), bound);
+        for name in ["task_launch", "task_advance"] {
+            let tool = tools.iter().find(|tool| tool["name"] == name);
+            assert_eq!(tool.is_some(), bound);
+            if let Some(tool) = tool {
+                let task = &tool["parameters"]["properties"]["tasks"]["items"];
+                assert_eq!(task["properties"]["task_selection"]["type"], "boolean");
+            }
+        }
         for name in ["model_preflight", "model_recommend", "model_apply"] {
             assert_eq!(tools.iter().any(|tool| tool["name"] == name), bound);
         }
@@ -619,11 +765,11 @@ fn commander_model_choices_bind_the_session_and_reject_spoofed_arguments() {
         ),
         Response(200, text_response("Applied.", "end")),
     ]);
-    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let config = selection_config(root.path(), &server.base_url);
     let output = run_chat(
         root.path(),
         &config,
-        "Prepare the reader.\n/exit\n",
+        "/paste --task-selection\nPrepare the reader.\n/end\n/exit\n",
         &[
             "--agent",
             agent.to_str().unwrap(),
@@ -670,4 +816,119 @@ fn commander_model_choices_bind_the_session_and_reject_spoofed_arguments() {
             r["call_id"] == id && r["output"]["failure"]["stage"] == "pre_execution"
         }));
     }
+}
+
+#[test]
+fn only_a_confirmed_standalone_mission_finish_closes_the_commander_turn() {
+    let args = json!({"mission":"m","report":"Checked result","verification":[{"criterion":"Verified","reports":["r"]}]});
+    check_unconfirmed(
+        "commander",
+        "mission_finish",
+        args.clone(),
+        spawn_responses_server(vec![(
+            200,
+            json!({"mission":"another","ok":true,"state":"completed"}).to_string(),
+        )]),
+    );
+    let root = TemporaryDirectory::new("mission-finish");
+    let agent = agent(root.path(), "commander");
+    let host = spawn_responses_server(vec![
+        (409, json!({"error":"Pending review"}).to_string()),
+        (
+            200,
+            json!({"mission":"m","ok":true,"state":"completed"}).to_string(),
+        ),
+    ]);
+    let port = reqwest::Url::parse(&host.base_url)
+        .unwrap()
+        .port()
+        .unwrap()
+        .to_string();
+    let server = spawn_scripted_responses_server(vec![
+        Response(
+            200,
+            tool_calls_response(&[("early", "mission_finish", args.clone())], "early"),
+        ),
+        Response(
+            200,
+            tool_calls_response(&[("accepted", "mission_finish", args)], "finish"),
+        ),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Finish the mission.\n/exit\n",
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+            "--command-map-port",
+            &port,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let id = session_id(root.path());
+    for _ in 0..2 {
+        let command = f2a_request_body(&host.requests, "finish");
+        assert_eq!(command["native_session"], id);
+        assert_eq!(command["action"], "mission.finish");
+        assert_eq!(command["actor"], "commander");
+    }
+    server.join();
+    host.join();
+    let events = session_events(root.path(), &id);
+    let completed = events
+        .iter()
+        .position(|e| {
+            e["event_type"] == "session.operator_turn_boundary_recorded"
+                && e["payload"]["kind"] == "completed"
+        })
+        .unwrap();
+    assert_eq!(
+        events[completed - 1]["payload"]["item"]["result"]["call_id"],
+        "accepted"
+    );
+    let execution = events
+        .iter()
+        .position(|e| {
+            e["event_type"] == "tool.execution_outcome_recorded"
+                && e["payload"]["result"]["call_id"] == "accepted"
+        })
+        .unwrap();
+    for (field, value) in [
+        ("mission", json!("other")),
+        ("state", json!("active")),
+        ("ok", json!(false)),
+    ] {
+        let mut changed = events[..=completed].to_vec();
+        changed[completed - 1]["payload"]["item"]["result"]["output"][field] = value.clone();
+        changed[execution]["payload"]["result"]["output"][field] = value;
+        let parsed = changed
+            .into_iter()
+            .map(|e| serde_json::from_value::<EventEnvelope<Value>>(e).unwrap());
+        assert!(
+            SessionReducer.reduce(parsed).is_err(),
+            "accepted mismatched {field} in both receipts"
+        );
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event_type"] == "session.request_audit_recorded")
+            .count(),
+        2
+    );
+    let resumed = run_chat(root.path(), &config, "/exit\n", &["--resume", &id]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
 }

@@ -656,15 +656,13 @@ impl TaskContextStage for TaskContextRuntime<'_> {
 
     fn selection_provider(
         &self,
-    ) -> (
+    ) -> Option<(
         std::sync::Arc<dyn crate::ports::model::ModelProvider>,
         Option<crate::domain::profile::AgentModelProfile>,
-    ) {
-        let (provider, profile) = self
-            .selection_provider
+    )> {
+        self.selection_provider
             .as_ref()
-            .expect("task selection provider is installed for a turn");
-        (provider.clone(), Some(profile.clone()))
+            .map(|(provider, profile)| (provider.clone(), Some(profile.clone())))
     }
 
     fn record_sample(

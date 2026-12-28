@@ -205,6 +205,7 @@ impl ProviderComposition {
         allowed_runtime.model_request_limit_per_turn =
             candidate.runtime.model_request_limit_per_turn;
         allowed_runtime.auto_compact = candidate.runtime.auto_compact;
+        allowed_runtime.task_selection = candidate.runtime.task_selection;
         allowed_runtime.compaction_reasoning_effort =
             candidate.runtime.compaction_reasoning_effort.clone();
         allowed_runtime.task_selection_reasoning_effort =

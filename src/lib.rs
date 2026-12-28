@@ -29,8 +29,6 @@ mod cli_inspection;
 mod cli_mcp_output;
 mod cli_model_output;
 mod cli_session;
-#[cfg(unix)]
-mod cli_terminal;
 mod diagnostic_text;
 mod model_catalog;
 mod terminal_console;
@@ -53,12 +51,14 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
-    /// Private stdio child of the local workbench. No Session or Tool binding.
-    #[cfg(unix)]
-    #[command(hide = true)]
-    WorkspaceTerminal,
     /// Initialize the current directory as an Echidna project.
     Init,
+    /// Open a companion PTY from a script started with script_terminal enabled.
+    #[cfg(unix)]
+    Terminal {
+        #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM_AND_ARGS")]
+        argv: Vec<String>,
+    },
     /// Start an interactive research session.
     Chat {
         /// Select a local Agent definition directory or agent.toml for a new Session.
@@ -321,8 +321,8 @@ enum PromptCommand {
 #[derive(Debug, Error)]
 pub enum CliError {
     #[cfg(unix)]
-    #[error("User terminal: {0}")]
-    Terminal(#[source] io::Error),
+    #[error("Script terminal: {0}")]
+    ScriptTerminal(String),
     #[error("Capability inspection failed: {message}")]
     Capabilities { message: String },
     #[error("Agent definition: {message}")]
@@ -519,11 +519,14 @@ where
     let cli = Cli::parse_from(args);
 
     match cli.command {
-        #[cfg(unix)]
-        Some(CliCommand::WorkspaceTerminal) => {
-            cli_terminal::run(&discover_current_project()?).map_err(CliError::Terminal)
-        }
         Some(CliCommand::Init) => initialize_current_project(),
+        #[cfg(unix)]
+        Some(CliCommand::Terminal { argv }) => {
+            let result = crate::adapters::tools::open_script_terminal(argv)
+                .map_err(|error| CliError::ScriptTerminal(error.to_string()))?;
+            println!("{result}");
+            Ok(())
+        }
         Some(CliCommand::Capabilities { subject, since }) => {
             cli_capabilities::inspect(cli.config.as_deref(), subject.as_deref(), since)
         }

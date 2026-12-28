@@ -164,11 +164,11 @@ impl TaskContextStage for FixtureStage {
     }
     fn selection_provider(
         &self,
-    ) -> (
+    ) -> Option<(
         Arc<dyn ModelProvider>,
         Option<crate::domain::profile::AgentModelProfile>,
-    ) {
-        (Arc::clone(&self.1), None)
+    )> {
+        Some((Arc::clone(&self.1), None))
     }
     fn record_completed_usage(
         &mut self,
@@ -504,10 +504,10 @@ impl TaskContextStage for CancelOnRefresh {
     }
     fn selection_provider(
         &self,
-    ) -> (
+    ) -> Option<(
         Arc<dyn ModelProvider>,
         Option<crate::domain::profile::AgentModelProfile>,
-    ) {
+    )> {
         self.inner.selection_provider()
     }
     fn record_completed_usage(

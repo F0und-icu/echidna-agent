@@ -7,18 +7,20 @@ use thiserror::Error;
 use super::events::EventId;
 use super::model::{ContentItem, MessageRole};
 use super::tools::{
-    COMMAND_MAP_VERSION, REPORT_SUBMIT, ToolCall, ToolCallId, ToolName, ToolResult,
+    COMMAND_MAP_VERSION, MISSION_FINISH, REPORT_SUBMIT, ToolCall, ToolCallId, ToolName, ToolResult,
     ToolResultStatus, ToolSpec,
 };
 
-/// Only a standalone, confirmed report can finish a child turn. Structural
+/// Only a standalone, confirmed report can finish a child or commander turn. Structural
 /// replay sees the paired history first, then verifies the audited catalog
 /// when the referenced request blobs are reconstructed.
 pub(crate) fn terminal_report(batch: &[ContentItem]) -> Option<(&ToolCall, &ToolResult)> {
     let (ContentItem::ToolResult { result }, output) = batch.split_last()? else {
         return None;
     };
-    if result.tool_name.as_str() != REPORT_SUBMIT || result.status != ToolResultStatus::Succeeded {
+    if !matches!(result.tool_name.as_str(), REPORT_SUBMIT | MISSION_FINISH)
+        || result.status != ToolResultStatus::Succeeded
+    {
         return None;
     }
     let mut calls = output.iter().filter_map(|item| match item {
@@ -26,13 +28,24 @@ pub(crate) fn terminal_report(batch: &[ContentItem]) -> Option<(&ToolCall, &Tool
         _ => None,
     });
     let call = calls.next()?;
-    (call.call_id == result.call_id && calls.next().is_none()).then_some((call, result))
+    if call.name != result.tool_name || call.call_id != result.call_id || calls.next().is_some() {
+        return None;
+    }
+    if call.name.as_str() == MISSION_FINISH
+        && !super::tools::confirmed_mission_finish(&call.arguments, &result.output)
+    {
+        return None;
+    }
+    Some((call, result))
 }
 
-pub(crate) fn report_submission_spec(specs: &[ToolSpec]) -> Option<&ToolSpec> {
+pub(crate) fn report_submission_spec<'a>(
+    specs: &'a [ToolSpec],
+    result: &ToolResult,
+) -> Option<&'a ToolSpec> {
     specs
         .iter()
-        .find(|s| s.name.as_str() == REPORT_SUBMIT && s.version == COMMAND_MAP_VERSION)
+        .find(|s| s.name == result.tool_name && s.version == COMMAND_MAP_VERSION)
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

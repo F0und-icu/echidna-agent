@@ -146,6 +146,208 @@ async fn poll_until_terminal(
 }
 
 #[tokio::test]
+async fn one_session_reuses_a_live_process_and_reads_only_new_output() {
+    let project = TestProject::new("pty-reuse");
+    let tools = ToolRegistry::for_project(&project.root);
+    let start = tools.execute(plan(&tools, "open", "start_pty", json!({
+        "argv":["sh","-c","stty -echo; printf 'ready-%s' $$; read a; printf 'first-%s' \"$a\"; read b; printf 'end-%s-%s-%s' $$ \"$a\" \"$b\""]
+    }))).await.unwrap();
+    let id = start.result.output["pty_session_id"].as_str().unwrap();
+    let pid = start.result.output["pid"].as_u64().unwrap();
+    let current = tools
+        .execute(plan(&tools, "find", "list_ptys", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        current.result.output["terminals"],
+        json!([{
+            "pty_session_id":id, "status":"running", "program":"sh",
+            "cwd":start.result.output["cwd"], "pid":pid
+        }])
+    );
+    let other = ToolRegistry::for_project(&project.root);
+    assert_eq!(
+        other
+            .execute(plan(&other, "other", "list_ptys", json!({})))
+            .await
+            .unwrap()
+            .result
+            .output["terminals"],
+        json!([])
+    );
+    let mut cursor = 0;
+    for (step, expected, input) in [
+        ("ready", format!("ready-{pid}"), "blue\n"),
+        ("first", "first-blue".to_owned(), "green\n"),
+    ] {
+        let reply = tools
+            .execute(plan(
+                &tools,
+                step,
+                "poll_pty",
+                json!({"pty_session_id":id,"offset":cursor,"wait_ms":3000}),
+            ))
+            .await
+            .unwrap();
+        let output = &reply.result.output["output"];
+        assert_eq!(output["data"], expected);
+        cursor = output["next_offset"].as_u64().unwrap();
+        let write = tools
+            .execute(plan(
+                &tools,
+                &format!("input-{step}"),
+                "input_pty",
+                json!({"pty_session_id":id,"input":input}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(write.result.status, ToolResultStatus::Succeeded);
+    }
+    let done = poll_until_terminal(&tools, id, cursor).await;
+    assert_eq!(
+        done.result.output["output"]["data"],
+        format!("end-{pid}-blue-green")
+    );
+    assert_eq!(done.result.output["completion"]["exit_code"], 0);
+    assert_eq!(
+        tools
+            .execute(plan(&tools, "after", "list_ptys", json!({})))
+            .await
+            .unwrap()
+            .result
+            .output["terminals"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn ongoing_pty_keeps_a_bounded_live_window_beyond_the_capture_prefix() {
+    let project = TestProject::new("pty-overflow");
+    let tools = ToolRegistry::for_project(&project.root);
+    let start=tools.execute(plan(&tools,"open","start_pty",json!({
+        "argv":["sh","-c","head -c 1120000 /dev/zero | tr '\\000' 'x'; printf MARK; read line; printf 'answer-%s' \"$line\""]
+    }))).await.unwrap();
+    let id = start.result.output["pty_session_id"].as_str().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut offset = 0;
+    loop {
+        assert!(tokio::time::Instant::now() < deadline);
+        let page = tools
+            .execute(plan(
+                &tools,
+                "read",
+                "poll_pty",
+                json!({"pty_session_id":id,"offset":offset,"wait_ms":500}),
+            ))
+            .await
+            .unwrap();
+        let output = &page.result.output["output"];
+        offset = output["next_offset"].as_u64().unwrap();
+        if offset == 1120004 {
+            assert!(output["data"].as_str().unwrap().ends_with("MARK"));
+            break;
+        }
+    }
+    let late = tools
+        .execute(plan(
+            &tools,
+            "late",
+            "poll_pty",
+            json!({"pty_session_id":id,"offset":1048576}),
+        ))
+        .await
+        .unwrap();
+    let window = &late.result.output["output"];
+    assert_eq!(window["truncated"], true);
+    assert_eq!(window["offset"], 1120004 - 32768);
+    tools
+        .execute(plan(
+            &tools,
+            "reply",
+            "input_pty",
+            json!({"pty_session_id":id,"input":"again\n"}),
+        ))
+        .await
+        .unwrap();
+    let done = poll_until_terminal(&tools, id, offset).await;
+    assert!(
+        done.result.output["output"]["data"]
+            .as_str()
+            .unwrap()
+            .ends_with("answer-again")
+    );
+    assert_eq!(done.result.output["completion"]["exit_code"], 0);
+}
+
+#[tokio::test]
+async fn live_utf8_crosses_the_capture_ceiling_and_the_rolling_window() {
+    let project = TestProject::new("pty-live-utf8");
+    let tools = ToolRegistry::for_project(&project.root);
+    let script = "stty -echo; head -c 1048575 /dev/zero | tr '\\000' x; printf 中; read a; \
+        printf 测; head -c 32763 /dev/zero | tr '\\000' y; printf 文; read b; printf done";
+    let start = tools
+        .execute(plan(
+            &tools,
+            "open",
+            "start_pty",
+            json!({
+                "argv":["sh","-c",script]
+            }),
+        ))
+        .await
+        .unwrap();
+    let id = start.result.output["pty_session_id"].as_str().unwrap();
+    let mut cursor = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    for (end, marker) in [(1048578u64, '中'), (1048578 + 32769, '文')] {
+        while cursor < end {
+            assert!(tokio::time::Instant::now() < deadline);
+            let page = tools
+                .execute(plan(
+                    &tools,
+                    "read",
+                    "poll_pty",
+                    json!({"pty_session_id":id,"offset":cursor,"wait_ms":1000}),
+                ))
+                .await
+                .unwrap();
+            let output = &page.result.output["output"];
+            let text = output["data"].as_str().unwrap();
+            assert!(!text.contains('\u{fffd}'));
+            assert_eq!(output["offset"], cursor);
+            cursor += text.len() as u64;
+            assert_eq!(output["next_offset"], cursor);
+            if cursor == end {
+                assert!(text.ends_with(marker));
+            }
+        }
+        tools
+            .execute(plan(
+                &tools,
+                "advance",
+                "input_pty",
+                json!({"pty_session_id":id,"input":"go\n"}),
+            ))
+            .await
+            .unwrap();
+    }
+    let done = poll_until_terminal(&tools, id, cursor).await;
+    assert_eq!(done.result.output["output"]["data"], "done");
+    assert_eq!(done.result.output["output"]["next_offset"], cursor + 4);
+    let saved = tools
+        .execute(plan(
+            &tools,
+            "prefix",
+            "poll_pty",
+            json!({"pty_session_id":id,"offset":1048574}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(saved.result.output["output"]["data"], "x");
+    assert_eq!(saved.result.output["output"]["next_offset"], 1048575);
+}
+
+#[tokio::test]
 async fn interactive_echo_uses_caller_offsets_and_stable_completion_linkage() {
     let project = TestProject::new("interactive-echo");
     let tools = ToolRegistry::for_project(&project.root);
@@ -655,6 +857,8 @@ fn pty_schemas_and_control_ids_are_exact_and_model_facing() {
     assert_eq!(poll.input_schema["properties"]["offset"]["minimum"], 0);
 
     for (index, (name, arguments)) in [
+        ("list_ptys", json!({"session":"other"})),
+        ("poll_pty", json!({"pty_session_id":"known","wait_ms":5001})),
         ("poll_pty", json!({"pty_session_id": ""})),
         ("input_pty", json!({"pty_session_id": "", "input": "x"})),
         (
@@ -682,4 +886,235 @@ fn pty_schemas_and_control_ids_are_exact_and_model_facing() {
             Err(ToolExecutorError::InvalidArguments { .. })
         ));
     }
+}
+
+#[tokio::test]
+async fn script_opens_one_independent_terminal_with_the_same_launch_lease() {
+    let project = TestProject::new("script-terminal");
+    let tools = ToolRegistry::for_project(&project.root);
+    let other = ToolRegistry::for_project(&project.root);
+    let script = r#"stty -echo
+"$1" terminal -- sh -c 'stty -echo; printf READY; read value; printf "child-%s" "$value"' || exit 5
+if "$1" terminal -- sh -c 'touch unexpected'; then exit 6; fi
+printf PARENT
+read value
+printf "parent-%s" "$value""#;
+    let start=tools.execute(plan(&tools,"pair","start_pty",json!({"argv":["sh","-c",script,"test",env!("CARGO_BIN_EXE_echidna")],"script_terminal":true}))).await.unwrap();
+    let parent = start.result.output["pty_session_id"].as_str().unwrap();
+    let child = start.result.output["companion_id"].as_str().unwrap();
+    assert_ne!(parent, child);
+    let mut seen = String::new();
+    let mut offset = 0;
+    for n in 0..6 {
+        let out = tools
+            .execute(plan(
+                &tools,
+                &format!("parent-{n}"),
+                "poll_pty",
+                json!({"pty_session_id":parent,"offset":offset,"wait_ms":2000}),
+            ))
+            .await
+            .unwrap()
+            .result
+            .output;
+        let text = &out["output"];
+        seen.push_str(text["data"].as_str().unwrap());
+        offset = text["next_offset"].as_u64().unwrap();
+        if seen.contains("PARENT") {
+            break;
+        }
+    }
+    assert!(seen.contains("PARENT") && seen.contains(child), "{seen}");
+    assert!(!project.root.join("unexpected").exists());
+    let list = tools
+        .execute(plan(&tools, "list", "list_ptys", json!({})))
+        .await
+        .unwrap();
+    let ids = list.result.output["terminals"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0]["pid"], ids[1]["pid"]);
+    assert!(!seen.contains("READY"));
+    let denied = other
+        .execute(plan(
+            &other,
+            "wrong",
+            "input_pty",
+            json!({"pty_session_id":child,"input":"other\n"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied.result.status, ToolResultStatus::Failed);
+    let output = tools
+        .execute(plan(
+            &tools,
+            "child-ready",
+            "poll_pty",
+            json!({"pty_session_id":child,"offset":0,"wait_ms":2000}),
+        ))
+        .await
+        .unwrap()
+        .result
+        .output;
+    assert_eq!(output["output"]["data"], "READY");
+    assert_eq!(output["companion"]["parent"], parent);
+    assert_eq!(output["companion"]["program"], "sh");
+    assert!(output["companion"]["pid"].is_number());
+    for (id, input, expected) in [
+        (parent, "blue", "parent-blue"),
+        (child, "green", "child-green"),
+    ] {
+        let sent = tools
+            .execute(plan(
+                &tools,
+                input,
+                "input_pty",
+                json!({"pty_session_id":id,"input":format!("{input}\n")}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(sent.result.status, ToolResultStatus::Succeeded);
+        let done = poll_until_terminal(&tools, id, 0).await;
+        assert!(
+            done.result.output["output"]["data"]
+                .as_str()
+                .unwrap()
+                .ends_with(expected)
+        );
+        assert_eq!(done.result.output["completion"]["exit_code"], 0);
+        assert_eq!(
+            done.result.output["completion"]["start_execution_id"],
+            "execution-pair"
+        );
+        if id == parent {
+            let blocked = tools
+                .execute(plan(
+                    &tools,
+                    "overlap",
+                    "start_pty",
+                    json!({"argv":["true"]}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(blocked.result.status, ToolResultStatus::Failed);
+            assert!(tools.has_active_processes());
+        }
+    }
+    assert!(!tools.has_active_processes());
+    let ordinary = tools
+        .execute(plan(&tools, "after", "start_pty", json!({"argv":["true"]})))
+        .await
+        .unwrap();
+    assert_eq!(ordinary.result.status, ToolResultStatus::Succeeded);
+    poll_until_terminal(
+        &tools,
+        ordinary.result.output["pty_session_id"].as_str().unwrap(),
+        0,
+    )
+    .await;
+}
+
+#[test]
+fn script_launcher_requires_an_opted_in_parent() {
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .env_remove("ECHIDNA_TERMINAL_GRANT")
+        .args(["terminal", "--", "echo", "unused"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("script_terminal=true"));
+}
+
+#[tokio::test]
+async fn script_launch_is_revoked_before_stop_and_during_output_drain() {
+    for action in ["stop", "exit"] {
+        let project = TestProject::new(action);
+        let tools = ToolRegistry::for_project(&project.root);
+        let script = r#"
+launch() {
+  if "$1" terminal -- touch unexpected; then echo started; else echo revoked; fi > result.tmp
+  mv result.tmp result
+}
+if [ "$2" = stop ]; then
+  trap 'launch "$1"; exit 0' HUP
+  printf READY
+  read line
+else
+  trap '' HUP
+  (while kill -0 "$$" 2>/dev/null; do sleep .01; done; launch "$1") &
+fi"#;
+        let start=tools.execute(plan(&tools,"launch","start_pty",json!({"argv":["sh","-c",script,"test",env!("CARGO_BIN_EXE_echidna"),action],"script_terminal":true}))).await.unwrap();
+        let id = start.result.output["pty_session_id"].as_str().unwrap();
+        if action == "stop" {
+            let poll = tools
+                .execute(plan(
+                    &tools,
+                    "ready",
+                    "poll_pty",
+                    json!({"pty_session_id":id,"wait_ms":2000}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(poll.result.output["output"]["data"], "READY");
+            tools
+                .execute(plan(
+                    &tools,
+                    "stop",
+                    "stop_pty",
+                    json!({"pty_session_id":id}),
+                ))
+                .await
+                .unwrap();
+        }
+        poll_until_terminal(&tools, id, 0).await;
+        let path = project.root.join("result");
+        for _ in 0..100 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fs::read_to_string(path).unwrap(), "revoked\n", "{action}");
+        assert!(!project.root.join("unexpected").exists());
+        assert!(!tools.has_active_processes());
+    }
+}
+
+#[tokio::test]
+async fn script_unused_reservation_has_no_process_and_releases_the_lease_on_exit() {
+    let project = TestProject::new("unused-terminal");
+    let tools = ToolRegistry::for_project(&project.root);
+    let start = tools
+        .execute(plan(
+            &tools,
+            "quick",
+            "start_pty",
+            json!({"argv":["true"],"script_terminal":true}),
+        ))
+        .await
+        .unwrap();
+    let parent = start.result.output["pty_session_id"].as_str().unwrap();
+    let reserved = start.result.output["companion_id"].as_str().unwrap();
+    poll_until_terminal(&tools, parent, 0).await;
+    assert!(!tools.has_active_processes());
+    let phantom = tools
+        .execute(plan(
+            &tools,
+            "unused",
+            "poll_pty",
+            json!({"pty_session_id":reserved}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(phantom.result.status, ToolResultStatus::Failed);
+    let after = tools
+        .execute(plan(&tools, "after", "start_pty", json!({"argv":["true"]})))
+        .await
+        .unwrap();
+    assert_eq!(after.result.status, ToolResultStatus::Succeeded);
+    poll_until_terminal(
+        &tools,
+        after.result.output["pty_session_id"].as_str().unwrap(),
+        0,
+    )
+    .await;
 }

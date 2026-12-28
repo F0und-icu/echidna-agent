@@ -21,6 +21,8 @@ fn is_zero(value: &u8) -> bool {
 pub(crate) const TASK_CANDIDATE_POLICY_VERSION: u16 = 7;
 pub(crate) const TASK_REQUEST_PROOF_VERSION: u8 = 12;
 pub(crate) const TASK_FALLBACK_PROOF_VERSION: u8 = 13;
+/// Explicit local continuation has neither a selector sample nor a rejection.
+pub(crate) const TASK_LOCAL_PROOF_VERSION: u8 = 14;
 const CORE_PREVIEW: usize = 1024;
 const CORE_EXPANDED: usize = 4096;
 type PostingReader<'a> =
@@ -332,6 +334,10 @@ pub(crate) struct TaskSelectionFallback {
 }
 
 impl TaskContextSelected {
+    pub(crate) fn continues_locally(&self) -> bool {
+        self.request_proof_version == TASK_LOCAL_PROOF_VERSION || self.fallback.is_some()
+    }
+
     pub(crate) fn has_complete_request_proof(&self) -> bool {
         self.request_proof_version != 0
     }
@@ -1480,7 +1486,7 @@ impl SessionState {
             .map(|(id, selection)| (id, selection))
     }
 
-    pub(crate) fn fallback_legacy_summary(&self) -> Option<String> {
+    fn fallback_legacy_summary(&self) -> Option<String> {
         self.latest_compaction()
             .map(|compaction| compaction.summary())
             .filter(|summary| summary.selected_task_id().is_none())
@@ -1733,7 +1739,11 @@ impl SessionState {
                 .ok_or_else(|| invalid("source refresh dependency is unavailable"))?;
             required.insert(candidate.reference.clone());
         }
-        if let Some(summary) = selected_summary {
+        // A pre-task summary has no task candidate. Only the exact current
+        // compaction may carry through without a candidate reference.
+        if let Some(summary) = selected_summary
+            && self.fallback_legacy_summary().as_ref() != Some(summary)
+        {
             let candidate = candidates
                 .context
                 .iter()
@@ -1995,8 +2005,14 @@ impl SessionState {
                     crate::domain::model::ContentItem::ToolResult { result }
                         if result.tool_name.as_str() == name
                             && result.status == ToolResultStatus::Succeeded
-                            && result.output.get(field).and_then(serde_json::Value::as_str)
-                                == Some(id) =>
+                            && (result.output.get(field).and_then(serde_json::Value::as_str)
+                                == Some(id)
+                                || (name == "start_pty"
+                                    && result
+                                        .output
+                                        .get("companion_id")
+                                        .and_then(serde_json::Value::as_str)
+                                        == Some(id))) =>
                     {
                         Some((event_id, result))
                     }
@@ -2918,7 +2934,12 @@ impl SessionState {
                     let compaction = self
                         .latest_compaction()
                         .ok_or_else(|| invalid("selected Summary is absent"))?;
-                    if reference != &format!("summary:{}", compaction.summary().fingerprint()) {
+                    let prefix = if compaction.summary().selected_task_id().is_some() {
+                        "summary"
+                    } else {
+                        "legacy-summary"
+                    };
+                    if reference != &format!("{prefix}:{}", compaction.summary().fingerprint()) {
                         return Err(invalid(
                             "selected Summary does not match the current task source",
                         ));
@@ -3967,6 +3988,19 @@ impl SessionState {
                 ));
             }
         }
+        // Bind legacy history on the first local decision. Subsequent local
+        // continuations and refreshes can retain it, never reselect it after
+        // a sampled decision has dropped it.
+        let selected_summary = if sample_event_id.is_none() && selected_summary.is_none() {
+            self.fallback_legacy_summary().filter(|reference| {
+                self.latest_task_context_selection()
+                    .is_none_or(|(_, previous)| {
+                        previous.selected_summary.as_ref() == Some(reference)
+                    })
+            })
+        } else {
+            selected_summary
+        };
         let mut selected_core = Vec::new();
         let mut core_scopes = candidates
             .suppressed_core
@@ -4437,7 +4471,17 @@ pub(super) fn apply_selection(
         selection.request_proof_version,
         11 | TASK_FALLBACK_PROOF_VERSION
     );
-    if let Some(fallback) = &selection.fallback {
+    if selection.request_proof_version == TASK_LOCAL_PROOF_VERSION {
+        if selection.sample_event_id.is_some()
+            || selection.refresh_of.is_some()
+            || selection.fallback.is_some()
+            || state.task_selection_sample_count(&selection.input_ref) != 0
+        {
+            return Err(invalid(
+                "local continuation cannot claim a sample, rejection or refresh",
+            ));
+        }
+    } else if let Some(fallback) = &selection.fallback {
         let last = state
             .task_selection_samples
             .iter()

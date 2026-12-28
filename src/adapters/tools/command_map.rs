@@ -1,6 +1,7 @@
 //! Direct operations for one JSONL Chat attached to its local Command Map.
 //! The host still owns reservations, execution attempts and report decisions.
 mod models;
+mod planning;
 use std::num::NonZeroU16;
 use std::sync::Mutex;
 
@@ -15,7 +16,7 @@ use super::{
 use crate::domain::events::StreamId;
 use crate::domain::memory::MemoryScope;
 use crate::domain::tools::{
-    COMMAND_MAP_VERSION, REPORT_SUBMIT, ResourceKey, ToolDeterminism, ToolEffect,
+    COMMAND_MAP_VERSION, MISSION_FINISH, REPORT_SUBMIT, ResourceKey, ToolDeterminism, ToolEffect,
     ToolExecutionOutcome, ToolExecutionPlan, ToolExposure, ToolName, ToolParallelism,
     ToolRetryPolicy, ToolSpec,
 };
@@ -34,6 +35,10 @@ pub(super) enum Tool {
     Claim,
     Submit,
     Review,
+    Create,
+    Launch,
+    Advance,
+    Finish,
     Preflight,
     Recommend,
     Apply,
@@ -51,7 +56,16 @@ impl ToolRegistry {
         };
         let actor = agent_id.as_str();
         let controls: &[Tool] = if actor == "commander" {
-            &[Tool::Review, Tool::Preflight, Tool::Recommend, Tool::Apply]
+            &[
+                Tool::Create,
+                Tool::Launch,
+                Tool::Review,
+                Tool::Advance,
+                Tool::Finish,
+                Tool::Preflight,
+                Tool::Recommend,
+                Tool::Apply,
+            ]
         } else {
             &[Tool::Claim, Tool::Submit]
         };
@@ -148,6 +162,10 @@ impl Tool {
             Self::Claim => "task_claim",
             Self::Submit => REPORT_SUBMIT,
             Self::Review => "report_review",
+            Self::Create => "worker_create",
+            Self::Launch => "task_launch",
+            Self::Advance => "task_advance",
+            Self::Finish => MISSION_FINISH,
             Self::Preflight => "model_preflight",
             Self::Recommend => "model_recommend",
             Self::Apply => "model_apply",
@@ -160,6 +178,7 @@ impl Tool {
         let decision = json!({"type":"string","enum":["accepted","returned"]});
         let (guide, input, output) = match self {
             Self::Preflight | Self::Recommend | Self::Apply => models::schemas(self),
+            Self::Create | Self::Launch | Self::Advance | Self::Finish => planning::schemas(self),
             Self::Claim => (
                 description(
                     "a Command Map graph wake arrives. Call this FIRST with no arguments. The driver binds the current wake",
@@ -258,6 +277,9 @@ impl Tool {
             }
             Self::Submit => serde_json::to_value(decode_arguments::<Submit>(self.name(), value)?),
             Self::Review => serde_json::to_value(decode_arguments::<Review>(self.name(), value)?),
+            Self::Create | Self::Launch | Self::Advance | Self::Finish => {
+                return Ok((planning::arguments(self, value)?, Vec::new()));
+            }
             Self::Preflight | Self::Recommend | Self::Apply => {
                 return Ok((models::arguments(self, value)?, Vec::new()));
             }
@@ -282,6 +304,10 @@ impl Tool {
             Self::Claim => "task.claim",
             Self::Submit => "report.submit",
             Self::Review => "report.review",
+            Self::Create => "worker.create",
+            Self::Launch => "task.launch",
+            Self::Advance => "task.advance",
+            Self::Finish => "mission.finish",
             Self::Preflight => "model.preflight",
             Self::Recommend => "model.recommend",
             Self::Apply => "model.apply",
@@ -340,6 +366,15 @@ impl Tool {
                     && result["decision"] == "pending"
             }
             Self::Review => result["decision"] == command["decision"],
+            Self::Create => nonempty_id(&result["id"]) && result["id"] == command["id"],
+            Self::Launch | Self::Advance => result["published"].as_array().is_some_and(|ids| {
+                !ids.is_empty()
+                    && ids.iter().all(nonempty_id)
+                    && command["tasks"]
+                        .as_array()
+                        .is_some_and(|tasks| tasks.len() == ids.len())
+            }),
+            Self::Finish => crate::domain::tools::confirmed_mission_finish(&command, &result),
             Self::Preflight | Self::Recommend | Self::Apply => {
                 models::confirmed(self, &command, &result)
             }

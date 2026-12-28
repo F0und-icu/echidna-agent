@@ -524,6 +524,21 @@ impl AgentDefinition {
     ) -> Result<ToolExposurePlan, AgentDefinitionError> {
         self.validate()?;
         let names = catalog_names(catalog)?;
+        // Older generated map definitions predate PTY support. An explicitly
+        // configured subset (including Hidden) remains the entire selection.
+        let map_ptys = catalog
+            .iter()
+            .any(|spec| spec.version == crate::domain::tools::COMMAND_MAP_VERSION)
+            && !self
+                .tools
+                .exposures
+                .keys()
+                .any(|name| crate::domain::tools::is_pty_tool(name.as_str()));
+        let can_poll = self
+            .tools
+            .exposures
+            .get(&ToolName::new("poll_pty"))
+            .is_some_and(|exposure| *exposure != ToolExposure::Hidden);
         for (name, exposure) in &self.tools.exposures {
             if !names.contains(name) && *exposure != ToolExposure::Hidden {
                 return Err(AgentDefinitionError::UnknownTool {
@@ -542,7 +557,10 @@ impl AgentDefinition {
                             .get(&spec.name)
                             .copied()
                             .unwrap_or_else(|| {
-                                if spec.name.as_str() == "context_read"
+                                if (map_ptys
+                                    && crate::domain::tools::is_pty_tool(spec.name.as_str()))
+                                    || (can_poll && spec.name.as_str() == "list_ptys")
+                                    || spec.name.as_str() == "context_read"
                                     || spec.version == "native-mcp-v1"
                                     || matches!(
                                         spec.version.as_str(),

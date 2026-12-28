@@ -1906,8 +1906,9 @@ fn completion_anchors(
             ));
         }
         if let Some((proof, _)) = verified {
-            let spec = crate::domain::history::report_submission_spec(&proof.input().tool_specs)
-                .ok_or_else(|| invalid("terminal report is not in the audited tool plan"))?;
+            let spec =
+                crate::domain::history::report_submission_spec(&proof.input().tool_specs, result)
+                    .ok_or_else(|| invalid("terminal report is not in the audited tool plan"))?;
             if !record
                 .receipt
                 .matches_report_plan(call, spec)

@@ -2371,6 +2371,100 @@ fn selection_recovery_retains_legacy_summary_without_prior_task_selection() {
 }
 
 #[test]
+fn local_continuation_and_resume_keep_the_verified_legacy_summary() {
+    let root = TemporaryDirectory::new("local-legacy");
+    let id = load_pre_task_context_fixture(root.path(), "read");
+    let project = Project::discover(root.path()).unwrap();
+    append_v2_compaction_with_progress(
+        &project,
+        &id,
+        TargetSnapshotId::new("snapshot-legacy-zero-floor"),
+        "VERIFIED-LEGACY-SUMMARY",
+    );
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::Response(200, text_response("First continuation", "legacy-one")),
+        ScriptedResponse::Response(
+            200,
+            m4_long_flow_tool_response(
+                "legacy-write",
+                "run_command",
+                json!({"argv":["sh","-c","printf observed >> legacy-check"]}),
+                "legacy-tool",
+            ),
+        ),
+        ScriptedResponse::Response(200, text_response("Continued after resume", "legacy-two")),
+    ]);
+    let config = write_config(root.path(), &server.base_url);
+    fs::write(
+        &config,
+        format!(
+            "{}\n[runtime]\ntask_selection = false\n",
+            fs::read_to_string(&config).unwrap()
+        ),
+    )
+    .unwrap();
+    for input in ["Keep the old summary.", "Continue after resume."] {
+        let result = run_chat(
+            root.path(),
+            &config,
+            &format!("{input}\n/exit\n"),
+            &["--session", &id],
+        );
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let request = f2a_request_body(&server.requests, "legacy-local");
+        assert!(request.to_string().contains("VERIFIED-LEGACY-SUMMARY"));
+    }
+    f2a_request_body(&server.requests, "legacy refresh");
+    server.join();
+    assert_eq!(
+        fs::read_to_string(root.path().join("legacy-check")).unwrap(),
+        "observed"
+    );
+    let events = session_events(root.path(), &id);
+    let selections: Vec<_> = events
+        .iter()
+        .filter(|e| e["event_type"] == "session.task_context_selected")
+        .collect();
+    assert_eq!(selections.len(), 3);
+    assert_eq!(
+        selections[2]["payload"]["refresh_of"],
+        selections[1]["event_id"]
+    );
+    let reference = selections[0]["payload"]["selected_summary"]
+        .as_str()
+        .unwrap();
+    assert!(reference.starts_with("legacy-summary:"));
+    assert_eq!(selections[1]["payload"]["selected_summary"], reference);
+    assert_eq!(selections[2]["payload"]["selected_summary"], reference);
+    let path = root
+        .path()
+        .join(".echidna/sessions")
+        .join(&id)
+        .join("events.jsonl");
+    let mut changed = events;
+    changed
+        .iter_mut()
+        .rfind(|e| e["event_type"] == "session.task_context_selected")
+        .unwrap()["payload"]["selected_summary"] = json!("legacy-summary:unverified");
+    fs::write(
+        &path,
+        changed.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let check = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .args(["session", "show", &id])
+        .output()
+        .unwrap();
+    assert!(!check.status.success());
+}
+
+#[test]
 fn selection_recovery_preserves_legacy_compaction_retained_tool_pair() {
     use echidna::domain::model::ContentItem;
     let root = TemporaryDirectory::new("selection-fallback-legacy-retained");
@@ -4480,13 +4574,34 @@ fn switch_with_real_running_process(
         assert_eq!(releases[1]["status"], "released");
         assert_eq!(releases[0]["session_id"], session_id(root.path()));
         assert_eq!(releases[1]["session_id"], session_id(root.path()));
+        let ptys = events
+            .iter()
+            .filter(|event| event["type"] == "pty")
+            .collect::<Vec<_>>();
+        if start_tool == "start_pty" {
+            assert!(!ptys.is_empty());
+            assert_eq!(ptys[0]["status"], "running");
+            assert!(ptys[0]["pid"].as_u64().is_some());
+            assert!(
+                ptys.iter()
+                    .all(|row| row["session_id"] == releases[0]["session_id"]
+                        && row["pty_session_id"] == ptys[0]["pty_session_id"]
+                        && row["program"] == "/bin/sh")
+            );
+        } else {
+            assert!(ptys.is_empty());
+        }
         let index = events
             .iter()
             .position(|event| event == releases[0])
             .unwrap();
-        assert_eq!(events[index + 1]["type"], "input");
-        assert_eq!(events[index + 1]["mode"], "task");
-        assert_eq!(events[index + 1]["active_processes"], true);
+        let prompt = events[index + 1..]
+            .iter()
+            .find(|row| row["type"] != "pty")
+            .unwrap();
+        assert_eq!(prompt["type"], "input");
+        assert_eq!(prompt["mode"], "task");
+        assert_eq!(prompt["active_processes"], true);
         let last_prompt = events
             .iter()
             .rfind(|event| event["type"] == "input")
