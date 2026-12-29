@@ -30,6 +30,12 @@ Echidna 是面向个人使用的本地优先 Agent Harness，以 Rust 编写。�
 项目文件、工具执行和会话记录保存在本地；若配置远端模型，所选请求内容会发送给该 Provider。
 工具按当前用户权限执行，Harness 不内置沙箱或执行确认层。
 
+**分支试用 · [项目能力画像](guides/capabilities.md)**
+
+在项目内运行 `echidna --config provider.toml capabilities`，或在对话中输入
+`/capabilities`。离线查看模型配置、最近调用、原件核验、质量分母和快照差异。
+试用时请构建当前分支，下方默认安装器跟随主分支。
+
 ## 快速开始
 
 ### CLI + Web 工作台

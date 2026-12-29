@@ -634,7 +634,7 @@ impl PreparedModelRequest for PreparedResponsesRequest {
             let status = response.status();
 
             if let Some(diagnostics) = &mut diagnostics {
-                diagnostics.status(status.as_u16());
+                diagnostics.status(status.as_u16(), response.headers());
             }
             let mut response_events = if status.is_success() {
                 response.bytes_stream().eventsource()

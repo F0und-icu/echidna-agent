@@ -20,6 +20,22 @@ fn vision_candidate(candidates: &Value) -> &Value {
     candidate
 }
 
+// The selector sees a request-local label. Check the durable chain against
+// the original History item, independently of the adopted decision.
+fn vision_history_source<'a>(candidates: &Value, events: &'a [Value]) -> &'a str {
+    let label = vision_candidate(candidates)["ref"].as_str().unwrap();
+    let observation = events
+        .iter()
+        .find(|event| {
+            event["event_type"] == "session.history_item_recorded"
+                && json_contains_text(&event["payload"]["item"], TASK_VISION_MARKER)
+        })
+        .unwrap();
+    let source = observation["event_id"].as_str().unwrap();
+    assert_ne!(label, source);
+    source
+}
+
 fn vision_decision(candidates: &Value) -> Value {
     let source = vision_candidate(candidates);
     json!({
@@ -117,13 +133,13 @@ fn task_selection_preserves_vision_authority_for_history_and_excerpts_and_reject
         let selector = f2a_request_body(&primary.requests, "vision selector");
         assert!(json_contains_text(&first["input"], TASK_VISION_MARKER));
         let candidates = super::task_context::selector_candidates(&selector);
-        let source = vision_candidate(&candidates)["ref"].as_str().unwrap();
+        let events = session_events(root.path(), &session_id(root.path()));
+        let source = vision_history_source(&candidates, &events);
         if invalid {
             for _ in 0..2 {
                 let wire = f2a_request_body(&primary.requests, "vision selector correction");
                 vision_candidate(&super::task_context::selector_candidates(&wire));
             }
-            let events = session_events(root.path(), &session_id(root.path()));
             let rejected = events
                 .iter()
                 .filter(|event| event["event_type"] == "session.task_selection_sample_recorded")
@@ -256,10 +272,6 @@ fn selected_vision_history_and_excerpt_keep_reference_chain_through_resume() {
         let _first_main = f2a_request_body(&primary.requests, "Vision first main");
         let selector = f2a_request_body(&primary.requests, "Vision excerpt selection");
         let candidates = super::task_context::selector_candidates(&selector);
-        let source = vision_candidate(&candidates)["ref"]
-            .as_str()
-            .unwrap()
-            .to_owned();
         let excerpt_main = f2a_request_body(&primary.requests, "Vision excerpt main");
         assert!(json_contains_text(
             &excerpt_main["input"],
@@ -268,6 +280,7 @@ fn selected_vision_history_and_excerpt_keep_reference_chain_through_resume() {
         let id = session_id(root.path());
         let project = Project::discover(root.path()).unwrap();
         let events = session_events(root.path(), &id);
+        let source = vision_history_source(&candidates, &events);
         let selected = events
             .iter()
             .rev()

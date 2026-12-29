@@ -12,18 +12,21 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::domain::tools::{
-    PtySessionStatus, ResourceKey, ToolExecutionOutcome, ToolExecutionPlan,
+    PtySessionId, PtySessionStatus, ResourceKey, ToolExecutionOutcome, ToolExecutionPlan,
 };
 use crate::ports::tool::ToolExecutorError;
 
-use super::super::active::{ActiveProcessId, ActiveProcessLeases};
+use super::super::active::{ActiveProcessId, ActiveProcessLeaseGuard, ActiveProcessLeases};
 use super::super::command::{
     CommandResource, RunCommandArgs, command_resource_keys, validate_command,
 };
 use super::super::filesystem::{display_path, resolve_path};
 use super::super::output::{CapturedOutput, lock_captured_output};
 use super::super::{decode_arguments, invalid_arguments, invalid_plan};
-use super::{PtyKiller, PtyMaster, PtySessionEntry, PtySessions, PtySupervisor, PtyWriter};
+use super::{
+    PtyKiller, PtyMaster, PtySessionEntry, PtySessionTable, PtySessions, PtySupervisor, PtyWriter,
+    lock_table,
+};
 
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
@@ -32,6 +35,8 @@ const DEFAULT_COLS: u16 = 80;
 #[serde(deny_unknown_fields)]
 struct StartPtyArgs {
     argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    script_terminal: bool,
     #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
@@ -43,6 +48,15 @@ struct StartPtyArgs {
 }
 
 impl StartPtyArgs {
+    fn builder(&self, cwd: &Path) -> CommandBuilder {
+        let mut command = CommandBuilder::new(&self.argv[0]);
+        command.args(&self.argv[1..]);
+        command.cwd(cwd);
+        // Nested agents must not pass an inherited launch grant to another PTY.
+        command.env_remove("ECHIDNA_TERMINAL_GRANT");
+        command
+    }
+
     fn command(&self) -> RunCommandArgs {
         RunCommandArgs {
             verified_inputs: Vec::new(),
@@ -82,17 +96,46 @@ pub(in crate::adapters::tools) async fn execute_start(
     }
     let cwd = resolve_path(project_root, arguments.cwd.as_deref().unwrap_or("."));
     let session_id = sessions.next_session_id();
+    let companion_id = arguments
+        .script_terminal
+        .then(|| sessions.next_session_id());
     let process_id = ActiveProcessId::Pty(session_id.clone());
     let mut lease_keys = plan.resolved_resource_keys.clone();
     lease_keys.push(ResourceKey::pty(session_id.as_str()));
+    if let Some(id) = &companion_id {
+        lease_keys.push(ResourceKey::pty(id.as_str()));
+    }
     let active_lease = match active_leases.acquire(process_id, lease_keys) {
         Ok(active_lease) => active_lease,
         Err(conflict) => return resource_busy(plan, conflict),
     };
+    #[cfg(unix)]
+    let endpoint = if arguments.script_terminal {
+        match super::companion::Endpoint::new() {
+            Ok(endpoint) => Some(endpoint),
+            Err(error) => {
+                return ToolExecutionOutcome::failed(
+                    plan,
+                    "pty_start_failed",
+                    json!({"error":error.to_string()}),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let command = arguments.builder(&cwd);
+    #[cfg(unix)]
+    let command = {
+        let mut command = command;
+        if let Some(endpoint) = &endpoint {
+            endpoint.configure(&mut command);
+        }
+        command
+    };
     let spawn_arguments = arguments.clone();
-    let spawn_cwd = cwd.clone();
-    let spawned = match tokio::task::spawn_blocking(move || {
-        spawn_pty(&spawn_arguments, &spawn_cwd).map(|spawned| (spawned, active_lease))
+    let (spawned, active_lease) = match tokio::task::spawn_blocking(move || {
+        spawn_pty(&spawn_arguments, command).map(|child| (child, Arc::new(active_lease)))
     })
     .await
     {
@@ -112,68 +155,156 @@ pub(in crate::adapters::tools) async fn execute_start(
             );
         }
     };
-    let (mut spawned, active_lease) = spawned;
-    let output = Arc::new(Mutex::new(CapturedOutput::new(
-        crate::domain::tools::MAX_CAPTURE_STREAM_BYTES,
-    )));
-    let (reader_done_sender, reader_done_receiver) = mpsc::channel();
-    spawn_reader(
-        spawned
-            .reader
-            .take()
-            .expect("successful PTY setup owns one reader"),
-        output.clone(),
-        reader_done_sender,
-    );
-    let (terminal, _) = watch::channel(());
-    let entry = PtySessionEntry {
-        status: PtySessionStatus::Running,
-        output: output.clone(),
-        writer: Some(Arc::new(Mutex::new(
-            spawned
-                .writer
-                .take()
-                .expect("successful PTY setup owns one writer"),
-        ))),
-        master: Some(Arc::new(Mutex::new(
-            spawned
-                .master
-                .take()
-                .expect("successful PTY setup owns one master"),
-        ))),
-        killer: Some(Arc::new(Mutex::new(
-            spawned
-                .killer
-                .take()
-                .expect("successful PTY setup owns one killer"),
-        ))),
-        terminal,
-        completion: None,
-    };
-    sessions.insert(session_id.clone(), entry);
-    let supervisor = PtySupervisor {
-        child: spawned
-            .child
-            .take()
-            .expect("successful PTY setup owns one child"),
-        session_id: session_id.clone(),
-        plan: plan.clone(),
-        output,
-        reader_done: reader_done_receiver,
+    // An unused listener cannot keep resources busy after the parent exits.
+    #[cfg(unix)]
+    let group = Arc::downgrade(&active_lease);
+    let owner = Launch {
         sessions: sessions.sessions.clone(),
-        active_lease,
+        changed: sessions.changed.clone(),
+        plan: plan.clone(),
+        cwd: display_path(project_root, &cwd),
     };
-    thread::spawn(move || supervisor.run());
-    ToolExecutionOutcome::succeeded(
-        plan,
-        json!({
-            "pty_session_id": session_id,
-            "status": PtySessionStatus::Running,
-            "cwd": display_path(project_root, &cwd),
-            "rows": arguments.rows,
-            "cols": arguments.cols,
-        }),
-    )
+    let (result, ended) = owner.register(
+        lock_table(&owner.sessions),
+        session_id.clone(),
+        None,
+        &arguments,
+        spawned,
+        active_lease,
+    );
+    #[cfg(unix)]
+    let result = if let (Some(endpoint), Some(id)) = (endpoint, companion_id) {
+        let mut result = result;
+        result["companion_id"] = json!(id);
+        tokio::spawn(async move {
+            let launch = async move |argv| {
+                let args = StartPtyArgs {
+                    argv,
+                    script_terminal: false,
+                    ..arguments
+                };
+                validate_start(&args).map_err(|e| e.to_string())?;
+                tokio::task::spawn_blocking(move || {
+                    let command = args.builder(&cwd);
+                    // Serialize the one launch with request_stop and close_io.
+                    // A reaped parent can still say Running while output drains.
+                    let table = lock_table(&owner.sessions);
+                    let parent = &table.entries[&session_id];
+                    if parent.status != PtySessionStatus::Running || parent.master.is_none() {
+                        return Err("The launching PTY already stopped".to_owned());
+                    }
+                    let lease = group.upgrade().expect("live parent holds its lease");
+                    let spawned = spawn_pty(&args, command)?;
+                    Ok(owner
+                        .register(table, id, Some(session_id), &args, spawned, lease)
+                        .0)
+                })
+                .await
+                .map_err(|error| error.to_string())?
+            };
+            if let Err(error) = endpoint.serve(ended, launch).await {
+                eprintln!("Script terminal request failed: {error}");
+            }
+        });
+        result
+    } else {
+        result
+    };
+    #[cfg(not(unix))]
+    drop(ended);
+    ToolExecutionOutcome::succeeded(plan, result)
+}
+
+// A script and its one optional companion are a single authorized launch.
+// Keep the declared resource lease until both direct children have settled.
+struct Launch {
+    sessions: Arc<Mutex<PtySessionTable>>,
+    changed: watch::Sender<()>,
+    plan: ToolExecutionPlan,
+    cwd: String,
+}
+
+impl Launch {
+    fn register(
+        &self,
+        mut table: std::sync::MutexGuard<'_, PtySessionTable>,
+        session_id: PtySessionId,
+        parent: Option<PtySessionId>,
+        arguments: &StartPtyArgs,
+        mut spawned: SpawnedPty,
+        active_lease: Arc<ActiveProcessLeaseGuard>,
+    ) -> (Value, watch::Receiver<()>) {
+        let output = Arc::new(Mutex::new(CapturedOutput::pty()));
+        let pid = spawned.child.as_ref().expect("PTY child").process_id();
+        let (reader_done_sender, reader_done_receiver) = mpsc::channel();
+        spawn_reader(
+            spawned
+                .reader
+                .take()
+                .expect("successful PTY setup owns one reader"),
+            output.clone(),
+            reader_done_sender,
+            self.changed.clone(),
+        );
+        let (terminal, ended) = watch::channel(());
+        let entry = PtySessionEntry {
+            parent,
+            program: arguments.argv[0].clone(),
+            cwd: self.cwd.clone(),
+            pid,
+            status: PtySessionStatus::Running,
+            output: output.clone(),
+            writer: Some(Arc::new(Mutex::new(
+                spawned
+                    .writer
+                    .take()
+                    .expect("successful PTY setup owns one writer"),
+            ))),
+            master: Some(Arc::new(Mutex::new(
+                spawned
+                    .master
+                    .take()
+                    .expect("successful PTY setup owns one master"),
+            ))),
+            killer: Some(Arc::new(Mutex::new(
+                spawned
+                    .killer
+                    .take()
+                    .expect("successful PTY setup owns one killer"),
+            ))),
+            terminal,
+            completion: None,
+        };
+        table.entries.insert(session_id.clone(), entry);
+        drop(table);
+        self.changed.send_replace(());
+        let supervisor = PtySupervisor {
+            child: spawned
+                .child
+                .take()
+                .expect("successful PTY setup owns one child"),
+            session_id: session_id.clone(),
+            plan: self.plan.clone(),
+            output,
+            reader_done: reader_done_receiver,
+            sessions: self.sessions.clone(),
+            changed: self.changed.clone(),
+            active_lease,
+        };
+        thread::spawn(move || supervisor.run());
+        (
+            json!({
+                "pty_session_id": session_id,
+                "status": PtySessionStatus::Running,
+                "program": arguments.argv[0],
+                "cwd": self.cwd,
+                "pid": pid,
+                "rows": arguments.rows,
+                "cols": arguments.cols,
+            }),
+            ended,
+        )
+    }
 }
 
 struct SpawnedPty {
@@ -193,7 +324,7 @@ impl Drop for SpawnedPty {
     }
 }
 
-fn spawn_pty(arguments: &StartPtyArgs, cwd: &Path) -> Result<SpawnedPty, String> {
+fn spawn_pty(arguments: &StartPtyArgs, command: CommandBuilder) -> Result<SpawnedPty, String> {
     let system = native_pty_system();
     let pair = system
         .openpty(PtySize {
@@ -203,9 +334,6 @@ fn spawn_pty(arguments: &StartPtyArgs, cwd: &Path) -> Result<SpawnedPty, String>
             pixel_height: 0,
         })
         .map_err(|error| error.to_string())?;
-    let mut command = CommandBuilder::new(&arguments.argv[0]);
-    command.args(&arguments.argv[1..]);
-    command.cwd(cwd);
     let reader = pair
         .master
         .try_clone_reader()
@@ -233,16 +361,21 @@ fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
     output: Arc<Mutex<CapturedOutput>>,
     done: mpsc::Sender<()>,
+    changed: watch::Sender<()>,
 ) {
     thread::spawn(move || {
         let mut buffer = [0_u8; 8 * 1024];
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) => break,
-                Ok(read) => lock_captured_output(&output).append(&buffer[..read]),
+                Ok(read) => {
+                    lock_captured_output(&output).append(&buffer[..read]);
+                    changed.send_replace(());
+                }
                 Err(error) if is_terminal_pty_read_error(&error) => break,
                 Err(error) => {
                     lock_captured_output(&output).set_read_error(error.to_string());
+                    changed.send_replace(());
                     break;
                 }
             }
@@ -295,6 +428,13 @@ const fn default_cols() -> u16 {
 }
 
 fn validate_start(arguments: &StartPtyArgs) -> Result<(), ToolExecutorError> {
+    #[cfg(not(unix))]
+    if arguments.script_terminal {
+        return Err(invalid_arguments(
+            "start_pty",
+            "script_terminal requires Unix",
+        ));
+    }
     if arguments.rows == 0 || arguments.cols == 0 {
         return Err(invalid_arguments(
             "start_pty",

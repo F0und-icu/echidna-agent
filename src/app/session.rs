@@ -1153,7 +1153,7 @@ where
             capture_blob: &selection.capture_blob,
             input_ref: &selection.input_ref,
             request_proof_version: selection.request_proof_version,
-            source_refresh: selection.refresh_of.is_some() || selection.fallback.is_some(),
+            source_refresh: selection.refresh_of.is_some() || selection.continues_locally(),
         },
         events,
         project_events,
@@ -1239,6 +1239,13 @@ where
             &rejected_capture,
             blobs,
         )?;
+        let parse = |output: &str| {
+            crate::app::agent_loop::parse_selection(
+                output,
+                &rejected_capture.candidates,
+                rejected_capture.compile.selection_prompt_version,
+            )
+        };
         match (&rejected.decision, &rejected.rejection) {
             (Some(decision), rejection) => {
                 let reason = rejected_capture
@@ -1248,10 +1255,9 @@ where
                     .ok_or_else(|| invalid("fallback sample contains a valid decision".to_owned()))?
                     .to_string();
                 if let Some(rejection) = rejection {
-                    let parsed: crate::domain::task_context::TaskSelectionDecision =
-                        serde_json::from_str(&rejection.output).map_err(|error| {
-                            invalid(format!("fallback decision output is invalid: {error}"))
-                        })?;
+                    let parsed = parse(&rejection.output).map_err(|error| {
+                        invalid(format!("fallback decision output is invalid: {error}"))
+                    })?;
                     if &parsed != decision || rejection.reason != reason {
                         return Err(invalid(
                             "fallback rejection differs from its decision output".to_owned(),
@@ -1260,28 +1266,30 @@ where
                 }
             }
             (None, Some(rejection)) => {
-                let error = serde_json::from_str::<
-                    crate::domain::task_context::TaskSelectionDecision,
-                >(&rejection.output)
-                .err()
-                .ok_or_else(|| invalid("fallback rejected output is valid".to_owned()))?;
+                let error = parse(&rejection.output)
+                    .err()
+                    .ok_or_else(|| invalid("fallback rejected output is valid".to_owned()))?;
                 if rejection.reason != format!("invalid selection JSON ({:?})", error.classify()) {
                     return Err(invalid("fallback JSON rejection reason differs".to_owned()));
                 }
             }
             (None, None) => return Err(invalid("fallback rejection has no output".to_owned())),
         }
+        expected.fallback = Some(fallback.clone());
+    }
+    if selection.continues_locally() {
         let (prior, decision) =
             source_state.deterministic_task_fallback(&selection.input_ref, &capture.candidates)?;
-        if prior != fallback.prior_selection_event_id || decision != selection.decision {
+        if selection
+            .fallback
+            .as_ref()
+            .is_some_and(|fallback| prior != fallback.prior_selection_event_id)
+            || decision != selection.decision
+        {
             return Err(invalid(
-                "fallback differs from independently derived prior conversation".to_owned(),
+                "local selection differs from independently derived prior conversation".to_owned(),
             ));
         }
-        if prior.is_none() {
-            expected.selected_summary = source_state.fallback_legacy_summary();
-        }
-        expected.fallback = Some(fallback.clone());
     }
     if let Some(refresh_of) = &selection.refresh_of {
         let (id, decision) = source_state.deterministic_task_refresh(

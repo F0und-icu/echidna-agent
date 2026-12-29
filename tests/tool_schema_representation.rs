@@ -63,7 +63,14 @@ fn complete_catalog_preserves_baseline_outside_explicit_tool_and_file_contract_a
     let tools = ToolRegistry::for_project(".");
     let catalog = tools.catalog();
     assert_eq!(catalog, tools.catalog(), "deterministic construction");
-    assert_eq!(catalog.len(), before.as_object().unwrap().len() + 1);
+    assert_eq!(catalog.len(), before.as_object().unwrap().len() + 2);
+    assert_eq!(
+        catalog
+            .iter()
+            .filter(|spec| spec.name.as_str() == "list_ptys")
+            .count(),
+        1
+    );
     assert_eq!(
         catalog
             .iter()
@@ -71,6 +78,12 @@ fn complete_catalog_preserves_baseline_outside_explicit_tool_and_file_contract_a
             .count(),
         1
     );
+    let execution = catalog
+        .iter()
+        .find(|spec| spec.name.as_str() == "poll_pty")
+        .unwrap()
+        .input_schema["properties"]["execution"]
+        .clone();
     let mut baseline_saved = 0;
     for spec in catalog {
         // ADR-0074 adds this one Tool. Its full current contract is pinned by
@@ -79,11 +92,21 @@ fn complete_catalog_preserves_baseline_outside_explicit_tool_and_file_contract_a
             assert_eq!(spec.version, "1");
             continue;
         }
+        if spec.name.as_str() == "list_ptys" {
+            assert_eq!(spec.version, "1");
+            assert_eq!(
+                spec.input_schema,
+                json!({"type":"object","properties":{"execution":execution},"additionalProperties":false})
+            );
+            continue;
+        }
         let original = &before[spec.name.as_str()];
         // Preserve the frozen R6 oracle. Reverse only explicitly checked
         // current-contract deltas before comparing all historical constraints.
         let schema = historical_input_schema(spec.name.as_str(), &spec.input_schema);
-        if spec.name.as_str() == "inspect_project" {
+        if matches!(spec.name.as_str(), "start_pty" | "poll_pty") {
+            assert_eq!(spec.version, "4");
+        } else if matches!(spec.name.as_str(), "inspect_project" | "stop_pty") {
             assert_eq!(spec.version, "3");
         } else if matches!(spec.name.as_str(), "memory_read" | "memory_write") {
             assert_eq!(spec.version, "2");
@@ -124,6 +147,23 @@ fn complete_catalog_preserves_baseline_outside_explicit_tool_and_file_contract_a
 
 fn historical_input_schema(name: &str, schema: &Value) -> Value {
     let mut baseline = schema.clone();
+    if name == "start_pty" {
+        let field = baseline["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("script_terminal");
+        assert_eq!(field, Some(json!({"type":"boolean"})));
+    }
+    if name == "poll_pty" {
+        let wait = baseline["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("wait_ms");
+        assert_eq!(
+            wait,
+            Some(json!({"type":"integer","minimum":0,"maximum":5000}))
+        );
+    }
     // Check the default 32k percentage-policy limits before restoring only
     // these admitted deltas for the immutable pre-sharing Schema oracle.
     let capacity_delta = match name {

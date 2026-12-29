@@ -5,6 +5,17 @@ changes remain available in Git history.
 
 ## Unreleased
 
+### Offline capability profiles
+
+- Inspect project resources, supporting evidence and changes with
+  `capabilities` or the local Chat command `/capabilities`. The Web inspector
+  reads the same versioned snapshot.
+- Keep observations from explicit catalog reads and audited requests in a
+  project-local SQLite index. An optional verifier export supplies document
+  checks, attribution, corrections and versioned public references.
+- Session deletion removes its observations. Project history reset also
+  removes the index and the verifier export under the project control directory.
+
 ### Background sessions and model connections
 
 - Web clients on macOS and Linux can drive different JSONL Chat sessions in

@@ -187,7 +187,7 @@ pub(super) fn reset_history(control: &File) -> io::Result<()> {
         if pending
             || matches!(
                 key,
-                "sessions" | "artifacts" | "memory" | "evolution" | "cache"
+                "sessions" | "artifacts" | "memory" | "evolution" | "cache" | "capabilities"
             )
         {
             let dir = open_child(control, key, true)?

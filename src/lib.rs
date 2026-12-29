@@ -23,6 +23,7 @@ pub mod trace_eval_runtime;
 mod chat_display;
 mod cli_agent;
 mod cli_auth;
+mod cli_capabilities;
 mod cli_chat;
 mod cli_inspection;
 mod cli_mcp_output;
@@ -52,6 +53,12 @@ pub struct Cli {
 enum CliCommand {
     /// Initialize the current directory as an Echidna project.
     Init,
+    /// Open a companion PTY from a script started with script_terminal enabled.
+    #[cfg(unix)]
+    Terminal {
+        #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM_AND_ARGS")]
+        argv: Vec<String>,
+    },
     /// Start an interactive research session.
     Chat {
         /// Select a local Agent definition directory or agent.toml for a new Session.
@@ -67,6 +74,9 @@ enum CliCommand {
         /// Bind this JSONL driver to the local Command Map coordinator.
         #[arg(long, value_name = "PORT")]
         command_map_port: Option<std::num::NonZeroU16>,
+        /// Restrict an assigned Session to fresh work or cited originals.
+        #[arg(long, value_enum, requires = "command_map_port")]
+        command_map_isolation: Option<cli_chat::MapIsolation>,
         /// Save diagnostic snapshots of failed Provider requests to this directory.
         #[arg(long, value_name = "DIR")]
         debug_failures: Option<PathBuf>,
@@ -86,6 +96,15 @@ enum CliCommand {
     },
     /// Inspect local configuration and runtime readiness.
     Doctor,
+    /// Read offline project capabilities, evidence or changes without a model request.
+    Capabilities {
+        /// Expand one visible subject and its evidence.
+        #[arg(long)]
+        subject: Option<String>,
+        /// Include only changes after this snapshot generation.
+        #[arg(long)]
+        since: Option<u32>,
+    },
     /// Manage explicit subscriptions and select configured Provider models.
     Auth {
         #[command(subcommand)]
@@ -129,6 +148,15 @@ enum SessionCommand {
     Show {
         #[arg(value_name = "SESSION_ID")]
         session: String,
+    },
+    /// Inspect read-only command receipts, without replay or terminal access.
+    Commands {
+        #[arg(value_name = "SESSION_ID")]
+        session: String,
+        #[arg(long, value_name = "CALL_ID")]
+        call: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Durably end one Active Session.
     End {
@@ -295,6 +323,11 @@ enum PromptCommand {
 
 #[derive(Debug, Error)]
 pub enum CliError {
+    #[cfg(unix)]
+    #[error("Script terminal: {0}")]
+    ScriptTerminal(String),
+    #[error("Capability inspection failed: {message}")]
+    Capabilities { message: String },
     #[error("Agent definition: {message}")]
     AgentDefinition { message: String },
     #[error("failed to render CLI help: {0}")]
@@ -450,6 +483,7 @@ fn run_chat(
 ) -> Result<(), CliError> {
     let config = config.ok_or(CliError::ChatConfigurationRequired)?;
     let config = ProviderComposition::load_config(config)?;
+    let channels = config.channels();
     let project = discover_current_project()?;
     launch.session = cli_session::resolve_resume_target(&project, launch.session.as_deref())?;
     let composition = ProviderComposition::compose_for_project(
@@ -461,7 +495,10 @@ fn run_chat(
     )?;
     let runtime = chat_runtime()?;
     runtime
-        .block_on(cli_chat::run(project, composition, debug_failures, launch))
+        .block_on(cli_capabilities::track(
+            channels,
+            cli_chat::run(project, composition, debug_failures, launch),
+        ))
         .map_err(|error| CliError::Chat {
             message: error.to_string(),
         })
@@ -486,6 +523,16 @@ where
 
     match cli.command {
         Some(CliCommand::Init) => initialize_current_project(),
+        #[cfg(unix)]
+        Some(CliCommand::Terminal { argv }) => {
+            let result = crate::adapters::tools::open_script_terminal(argv)
+                .map_err(|error| CliError::ScriptTerminal(error.to_string()))?;
+            println!("{result}");
+            Ok(())
+        }
+        Some(CliCommand::Capabilities { subject, since }) => {
+            cli_capabilities::inspect(cli.config.as_deref(), subject.as_deref(), since)
+        }
         Some(CliCommand::Chat {
             agent,
             session,
@@ -494,6 +541,7 @@ where
             debug_failures,
             output_format,
             command_map_port,
+            command_map_isolation,
             debug,
         }) => {
             if command_map_port.is_some() && matches!(output_format, ChatOutputFormat::Text) {
@@ -509,7 +557,10 @@ where
                         session,
                         domain: domain.map(DomainProfile::from),
                         phase: phase.map(ResearchPhase::from),
-                        command_map_port,
+                        command_map: command_map_port.map(|port| cli_chat::CommandMap {
+                            port,
+                            isolation: command_map_isolation,
+                        }),
                     },
                     debug_failures,
                     debug,
@@ -575,6 +626,11 @@ where
         Some(CliCommand::Session { command }) => match command {
             SessionCommand::List => cli_session::print_list(),
             SessionCommand::Show { session } => cli_session::print_show(&session),
+            SessionCommand::Commands {
+                session,
+                call,
+                json,
+            } => cli_session::commands::print(&session, call.as_deref(), json),
             SessionCommand::End { session } => cli_session::end(&session),
             SessionCommand::Delete { session, check } => cli_session::delete(&session, check),
             SessionCommand::Reset { confirm_project } => cli_session::reset(&confirm_project),

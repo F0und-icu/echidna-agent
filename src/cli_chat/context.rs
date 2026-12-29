@@ -53,6 +53,9 @@ impl ChatContextCache {
             .inspect(&tools.specs(), &[], "context-refresh")
             .map_err(ChatContextRefreshError::ProjectSnapshot)?;
         let project_snapshot = ProjectSnapshotContext::new(snapshot.snapshot)?;
+        if tools.isolated_assignment() {
+            return Ok(CurrentContextState::new(None, project_snapshot, None));
+        }
         let core_memory = load_core_memory(
             project,
             binding,
@@ -115,12 +118,14 @@ pub(super) fn load_task_memory(
         .into_iter()
         .map(
             |document| match (document.document.content, document.document.hash) {
-                (Some(content), Some(revision)) => Ok(crate::domain::session::TaskMemoryDocument {
-                    scope: scope.clone(),
-                    path: document.path,
-                    revision,
-                    content,
-                }),
+                (Some(content), Some(revision)) => {
+                    Ok(crate::domain::session::TaskMemoryDocument::Note {
+                        scope: scope.clone(),
+                        path: document.path,
+                        revision,
+                        content,
+                    })
+                }
                 _ => Err(ChatContextRefreshError::MemoryRevision(
                     "Memory document and revision differ".to_owned(),
                 )),

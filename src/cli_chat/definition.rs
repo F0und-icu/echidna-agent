@@ -192,7 +192,13 @@ impl DurableChatSession {
             composition.media_bindings(),
             observer,
         )
-        .and_then(|tools| tools.with_command_map(self.command_map_port, &self.session_id))
+        .and_then(|tools| {
+            tools.with_command_map(
+                self.command_map.map(|map| map.port),
+                &self.session_id,
+                self.isolation().is_some(),
+            )
+        })
         .map(|tools| {
             tools
                 .with_project(&self.project)

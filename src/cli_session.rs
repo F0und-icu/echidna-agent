@@ -1,5 +1,7 @@
 //! Session inspection and explicit lifecycle operations.
 
+pub(crate) mod commands;
+
 #[cfg(unix)]
 mod delete;
 #[cfg(unix)]

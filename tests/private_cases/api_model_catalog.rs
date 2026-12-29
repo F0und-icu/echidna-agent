@@ -209,7 +209,7 @@ generation = 1
                 credentials.0.lock().unwrap().is_empty(),
                 "construction is offline"
             );
-            let ConfiguredModelCatalog::ApiKey(adapter) = catalog else {
+            let (ConfiguredModelCatalog::ApiKey(adapter), _) = catalog else {
                 panic!("API-key route expected")
             };
             let models = adapter.models().await.unwrap();
@@ -679,7 +679,7 @@ generation = 1
             &server.base,
             &format!("api_key = \"{KEY}\""),
         );
-        let ConfiguredModelCatalog::ApiKey(adapter) = ProviderComposition::model_catalog(
+        let (ConfiguredModelCatalog::ApiKey(adapter), _) = ProviderComposition::model_catalog(
             &path,
             "custom",
             Arc::new(ExactCredentials(Mutex::new(Vec::new()))),
@@ -710,7 +710,7 @@ generation = 1
             &server.base,
             &format!("api_key = \"{KEY}\""),
         );
-        let ConfiguredModelCatalog::ApiKey(adapter) = ProviderComposition::model_catalog(
+        let (ConfiguredModelCatalog::ApiKey(adapter), _) = ProviderComposition::model_catalog(
             &path,
             "custom",
             Arc::new(ExactCredentials(Mutex::new(Vec::new()))),
@@ -728,7 +728,7 @@ generation = 1
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         drop(listener);
         let path = write_config(directory.path(), &base, &format!("api_key = \"{KEY}\""));
-        let ConfiguredModelCatalog::ApiKey(adapter) = ProviderComposition::model_catalog(
+        let (ConfiguredModelCatalog::ApiKey(adapter), _) = ProviderComposition::model_catalog(
             &path,
             "custom",
             Arc::new(ExactCredentials(Mutex::new(Vec::new()))),
@@ -768,7 +768,7 @@ generation = 1
                 message: format!("private source details {KEY}"),
             }),
         ] {
-            let ConfiguredModelCatalog::ApiKey(adapter) = ProviderComposition::model_catalog(
+            let (ConfiguredModelCatalog::ApiKey(adapter), _) = ProviderComposition::model_catalog(
                 &path,
                 "custom",
                 Arc::new(SuppliedCredential(supplied)),

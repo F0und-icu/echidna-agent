@@ -27,6 +27,7 @@ mod definition;
 mod evolution;
 mod improvement;
 mod input;
+mod knowledge;
 mod memory;
 mod persistence;
 mod recovery;
@@ -80,12 +81,26 @@ use crate::provider_composition::ProviderComposition;
 
 static NEXT_CHAT_SESSION: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub(crate) enum MapIsolation {
+    Independent,
+    EvidenceOnly,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CommandMap {
+    pub(crate) port: std::num::NonZeroU16,
+    pub(crate) isolation: Option<MapIsolation>,
+}
+
 pub(crate) struct Launch {
     pub(crate) agent: Option<PathBuf>,
     pub(crate) session: Option<String>,
     pub(crate) domain: Option<DomainProfile>,
     pub(crate) phase: Option<ResearchPhase>,
-    pub(crate) command_map_port: Option<std::num::NonZeroU16>,
+    pub(crate) command_map: Option<CommandMap>,
 }
 
 /// Runs the fixed line-oriented CLI path. The caller has already loaded the
@@ -102,7 +117,7 @@ pub(crate) async fn run(
         session: requested_session,
         domain: mut requested_domain,
         phase: mut requested_phase,
-        command_map_port,
+        command_map,
     } = launch;
     let debug = active_composition.diagnostic_output_enabled();
     let startup_timing = timing::TurnTiming::new(active_composition.diagnostic_output_enabled());
@@ -159,12 +174,8 @@ pub(crate) async fn run(
                 "--domain/--phase require a research-enabled Agent definition",
             ));
         }
-        let mut session = DurableChatSession::new(
-            project.clone(),
-            session_id.clone(),
-            binding,
-            command_map_port,
-        )?;
+        let mut session =
+            DurableChatSession::new(project.clone(), session_id.clone(), binding, command_map)?;
         session.driver = shared.then(std::sync::OnceLock::new);
         session.new_generic_sampling = !explicit_resume && !research_enabled;
         session.projection = Arc::new(std::sync::Mutex::new(projection));
@@ -193,7 +204,7 @@ pub(crate) async fn run(
                 .unwrap_or(DomainProfile::Source)
         });
 
-        let tools = session.bound_tools(&discovered_mcp, composition)?;
+        let tools = Arc::new(session.bound_tools(&discovered_mcp, composition)?);
         drop(discovered_mcp);
         tools.bind_mcp(
             &project,
@@ -204,7 +215,7 @@ pub(crate) async fn run(
         let initial_primary = composition.primary_provider_shared();
         let mut agent = AgentLoop::with_primary_context(
             initial_primary.as_ref(),
-            &tools,
+            tools.as_ref(),
             composition.agent_profile().primary().model().clone(),
             composition.agent_profile().primary().profile().clone(),
             provider_session.clone(),
@@ -244,6 +255,9 @@ pub(crate) async fn run(
         );
 
         let theme = theme::Theme::detect();
+        // Drop with this Session. Never let a child reader own the display
+        // sender, which would keep the JSONL writer alive after Chat exits.
+        let mut pty_display = tokio::task::JoinSet::new();
         if let Some(display) = &display {
             display.send(DisplayEvent::Session {
                 session_id: session_id.as_str(),
@@ -269,6 +283,29 @@ pub(crate) async fn run(
                     count: items.len(),
                 })?;
             }
+            let tools = Arc::clone(&tools);
+            let mut monitor = tools.pty_monitor();
+            let display = display.clone();
+            let id = session_id.clone();
+            pty_display.spawn(async move {
+                while let Some(views) = monitor.updates().await {
+                    for view in views {
+                        if display
+                            .send(DisplayEvent::Pty {
+                                session_id: id.as_str(),
+                                active_processes: tools.has_active_processes(),
+                                view: &view,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    // Coalesce bursts without blocking the PTY reader or
+                    // waking idle terminals to check for output.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            });
         } else {
             theme.welcome();
             if research_enabled {
@@ -309,6 +346,7 @@ pub(crate) async fn run(
             recovery::RecoveryState::Ready
         };
         let mut completed_turn_boundary = true;
+        let mut next_knowledge = knowledge::KnowledgeGrant::default();
         let committed_step = std::cell::RefCell::new(
             None::<(String, EventId, crate::domain::context::ProviderSessionRef)>,
         );
@@ -356,11 +394,16 @@ pub(crate) async fn run(
             };
             let mut input_time = received.time;
             let line = received.text;
-            if line == "/paste" && recovery_state != recovery::RecoveryState::Ready {
+            // The coordinator frames one instruction. Its choice never changes
+            // Session settings or a later input, including after cancellation.
+            let select_for_instruction =
+                command_map.is_some() && display.is_some() && line == "/paste --task-selection";
+            let paste = line == "/paste" || select_for_instruction;
+            if paste && recovery_state != recovery::RecoveryState::Ready {
                 console_println!("Task input not accepted or saved while recovery is required.");
                 continue;
             }
-            let line = if line == "/paste" {
+            let line = if paste {
                 console_println!("Paste mode; finish with /end on its own line.");
                 let mut pasted = Vec::new();
                 let pasted = loop {
@@ -408,6 +451,14 @@ pub(crate) async fn run(
                 console_println!("Empty input ignored.");
                 continue;
             }
+            if line == "/capabilities" || line.starts_with("/capabilities ") {
+                match crate::cli_capabilities::local(&project, line["/capabilities".len()..].trim())
+                {
+                    Ok(view) => console_println!("{}", view),
+                    Err(error) => console_eprintln!("Capability inspection failed: {}", error),
+                }
+                continue;
+            }
             if line == "/exit" {
                 console_println!(
                     "Session `{}` remains active for explicit resume.",
@@ -451,78 +502,86 @@ pub(crate) async fn run(
                 continue;
             }
             if line == "/host context" || line.starts_with("/host context ") {
+                // Rejecting a replacement must not leave its predecessor queued.
+                next_knowledge = knowledge::KnowledgeGrant::default();
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct HostContextInput {
                     text: String,
+                    #[serde(default)]
+                    knowledge: knowledge::KnowledgeGrant,
                 }
                 let input = line
                     .strip_prefix("/host context ")
                     .and_then(|value| serde_json::from_str::<HostContextInput>(value).ok())
-                    .filter(|value| !value.text.trim().is_empty());
-                let (status, message, revision) =
-                    if recovery_state != recovery::RecoveryState::Ready {
-                        (
-                            "rejected",
-                            "Host context requires resolving the stopped state first.",
-                            None,
-                        )
-                    } else if let Some(input) = input {
-                        let revision = blake3::hash(input.text.as_bytes()).to_hex().to_string();
-                        let result = session.with_projection(|projection, store, stream_id| {
-                            if projection
-                                .state()
-                                .host_context()
-                                .is_some_and(|(_, text)| text == input.text)
-                            {
-                                return Ok(Ok(None));
-                            }
-                            if !completed_turn_boundary {
-                                return Ok(Err("Host context changes require a completed Turn."));
-                            }
-                            let sequence = store.next_sequence()?;
-                            let event = SessionEvent::HostContextApplied { text: input.text }
-                                .into_envelope(
-                                    event_id(
-                                        session.project.project_id(),
-                                        &session_id,
-                                        sequence.get(),
-                                        "host-context",
-                                    ),
-                                    stream_id,
-                                    sequence,
-                                    occurred_at(),
-                                )?;
-                            projection
-                                .append(store, event)
-                                .map_err(ChatError::from_session_append)?;
-                            Ok(Ok(Some(projection.state().clone())))
-                        })?;
-                        match result {
-                            Ok(state) => {
-                                if let Some(state) = state {
-                                    agent.queue_prompt_composition(definition::prompt_for_state(
-                                        &session.project,
-                                        &session.binding,
-                                        &state,
-                                        session_id.as_str(),
-                                    )?);
-                                }
-                                (
-                                    "applied",
-                                    "Host context is applied for future Turns.",
-                                    Some(revision),
-                                )
-                            }
-                            Err(message) => ("rejected", message, None),
+                    .filter(|value| {
+                        !value.text.trim().is_empty() && value.knowledge.valid(session.isolation())
+                    });
+                let (status, message, revision) = if recovery_state
+                    != recovery::RecoveryState::Ready
+                {
+                    (
+                        "rejected",
+                        "Host context requires resolving the stopped state first.",
+                        None,
+                    )
+                } else if let Some(input) = input {
+                    let revision = blake3::hash(input.text.as_bytes()).to_hex().to_string();
+                    let result = session.with_projection(|projection, store, stream_id| {
+                        if projection
+                            .state()
+                            .host_context()
+                            .is_some_and(|(_, text)| text == input.text)
+                        {
+                            return Ok(Ok(None));
                         }
-                    } else {
-                        (
-                            "rejected",
-                            "Host context requires a JSON object with non-empty text.",
-                            None,
-                        )
-                    };
+                        if !completed_turn_boundary {
+                            return Ok(Err("Host context changes require a completed Turn."));
+                        }
+                        let sequence = store.next_sequence()?;
+                        let event = SessionEvent::HostContextApplied { text: input.text }
+                            .into_envelope(
+                                event_id(
+                                    session.project.project_id(),
+                                    &session_id,
+                                    sequence.get(),
+                                    "host-context",
+                                ),
+                                stream_id,
+                                sequence,
+                                occurred_at(),
+                            )?;
+                        projection
+                            .append(store, event)
+                            .map_err(ChatError::from_session_append)?;
+                        Ok(Ok(Some(projection.state().clone())))
+                    })?;
+                    match result {
+                        Ok(state) => {
+                            next_knowledge = input.knowledge;
+                            if let Some(state) = state {
+                                agent.queue_prompt_composition(definition::prompt_for_state(
+                                    &session.project,
+                                    &session.binding,
+                                    &state,
+                                    session_id.as_str(),
+                                )?);
+                            }
+                            (
+                                "applied",
+                                "Host guidance applied. Knowledge is scoped to the next input.",
+                                Some(revision),
+                            )
+                        }
+                        Err(message) => ("rejected", message, None),
+                    }
+                } else {
+                    (
+                        "rejected",
+                        "Host context requires non-empty text and valid bounded knowledge entries.",
+                        None,
+                    )
+                };
                 if let Some(display) = &display {
                     display.send(DisplayEvent::HostContext {
                         session_id: session_id.as_str(),
@@ -566,17 +625,18 @@ pub(crate) async fn run(
                             if !composition.model_reload_compatible(&config) {
                                 return Err("Model reload cannot change context budget or prompt/Agent paths.".to_owned());
                             }
+                            let channels=config.channels();
                             ProviderComposition::compose_for_project(
                                 config,
                                 Arc::new(crate::adapters::credentials::ProcessEnvironmentCredentialSource),
                                 project.clone(),
                                 debug_failures.clone(),
                                 debug,
-                            ).map_err(|error| error.to_string())
+                            ).map(|candidate|(candidate,channels)).map_err(|error| error.to_string())
                         })
                 };
                 let candidate = match candidate {
-                    Ok(candidate) => {
+                    Ok((candidate, channels)) => {
                         let preparation = async {
                             let discovered = if composition.mcp_changed(&candidate) {
                                 candidate
@@ -606,14 +666,16 @@ pub(crate) async fn run(
                         match preparation {
                             Ok(candidate_tools) => session
                                 .replace_provider_session(&agent, &candidate, &candidate_tools)?
-                                .map(|replacement| (candidate, candidate_tools, replacement)),
+                                .map(|replacement| {
+                                    (candidate, candidate_tools, replacement, channels)
+                                }),
                             Err(error) => Err(error),
                         }
                     }
                     Err(error) => Err(error),
                 };
                 let (status, message) = match candidate {
-                    Ok((candidate, candidate_tools, replacement)) => {
+                    Ok((candidate, candidate_tools, replacement, channels)) => {
                         tools.set_window_policy(candidate_tools.window_policy());
                         agent.replace_primary_provider(
                             candidate.primary_provider_shared(),
@@ -631,6 +693,7 @@ pub(crate) async fn run(
                         tools.replace_media_from(&candidate_tools);
                         agent.queue_prompt_composition(replacement.prompt);
                         active_composition.install_model_composition(candidate);
+                        crate::cli_capabilities::reconfigure(channels);
                         tools.bind_mcp(
                             &project,
                             active_composition.mcp_runtime(),
@@ -644,7 +707,7 @@ pub(crate) async fn run(
                     Err(error) => {
                         report_model_reload(
                             display.as_ref(),
-                            &session_id,
+                            &session,
                             composition,
                             &tools,
                             "rejected",
@@ -655,7 +718,7 @@ pub(crate) async fn run(
                 };
                 report_model_reload(
                     display.as_ref(),
-                    &session_id,
+                    &session,
                     &active_composition,
                     &tools,
                     status,
@@ -782,6 +845,9 @@ pub(crate) async fn run(
                         "session_id": session_id.as_str(),
                         "session_release": true,
                         "host_context": true,
+                        "shared_knowledge": true,
+                        "map_task_selection": command_map.is_some(),
+                        "map_isolation": session.isolation(),
                     })
                 );
                 continue;
@@ -903,7 +969,7 @@ pub(crate) async fn run(
                         session.project.clone(),
                         next_id.clone(),
                         candidate.clone(),
-                        command_map_port,
+                        command_map,
                     )?;
                     if let Err(error) = preview.preflight_binding(
                         &SessionState::default(),
@@ -924,6 +990,7 @@ pub(crate) async fn run(
                     next_binding = Some(candidate);
                     requested_domain = None;
                     requested_phase = None;
+                    pty_display.shutdown().await;
                     continue 'sessions;
                 }
                 let discovered_mcp = composition.mcp_runtime().current_tools();
@@ -962,7 +1029,7 @@ pub(crate) async fn run(
                     session.project.clone(),
                     session_id.clone(),
                     candidate,
-                    command_map_port,
+                    command_map,
                 )?;
                 let state = candidate_session.durable_state()?;
                 if let Err(error) =
@@ -1214,6 +1281,8 @@ pub(crate) async fn run(
 
             // Show local preparation immediately; a follow-up is only accepted
             // after its current sources and durable Session have been checked.
+            // Consume once, even if media preparation or selection is cancelled.
+            let grant = std::mem::take(&mut next_knowledge);
             completed_turn_boundary = false;
             lines.prompt(
                 crate::terminal_console::InputMode::Processing,
@@ -1411,10 +1480,10 @@ pub(crate) async fn run(
                         message: error.to_string(),
                     }),
                 ChatDurabilityCheckpoint::Subcommand(checkpoint) => {
-                    session
+                    let at = session
                         .record_subcommand(checkpoint)
                         .map_err(ChatError::into_execution_receipt_agent_loop_error)?;
-                    tool_output.borrow_mut().checkpointed(checkpoint);
+                    tool_output.borrow_mut().checkpointed(checkpoint, &at);
                     Ok(())
                 }
                 ChatDurabilityCheckpoint::History(items) => session
@@ -1498,11 +1567,19 @@ pub(crate) async fn run(
                 ChatDurabilityCheckpoint::ExecutionReceipt(outcome) => {
                     let disposition = session
                         .record_execution(outcome)
+                        .inspect_err(|_| {
+                            if crate::cli_session::commands::is_command(outcome.result.tool_name.as_str()) {
+                                console_eprintln!("Command receipt save failed. Direct process result unconfirmed in history. No automatic replay.");
+                                if let Err(error) = crate::adapters::capabilities::commands::record(
+                                    &session.project, session.session_id.as_str(), outcome.receipt.execution_id.as_str(),
+                                    &outcome.result.call_id, &occurred_at(), &outcome.receipt.plan_fingerprint, None,
+                                ) {
+                                    console_eprintln!("Receipt failure observation was not saved: {error}");
+                                }
+                            }
+                        })
                         .map_err(ChatError::into_execution_receipt_agent_loop_error)?;
-                    tool_output.borrow_mut().recorded(
-                        outcome,
-                        matches!(disposition, ReceiptRecordDisposition::Existing),
-                    );
+                    tool_output.borrow_mut().recorded(outcome, disposition);
                     session
                         .present_tool_media(display.as_ref(), outcome)
                         .map_err(ChatError::into_execution_receipt_agent_loop_error)?;
@@ -1563,11 +1640,15 @@ pub(crate) async fn run(
                 binding: session.binding.clone(),
                 batches: 0,
             };
+            *session.knowledge()? = grant;
             let outcome = {
                 tools.bind_command_map_input(&line);
                 let mut task_context = task_context::TaskContextRuntime::new(&session)
-                    .with_diagnostics(composition.diagnostic_output_enabled())
-                    .with_selection_provider(composition.task_selection_provider());
+                    .with_diagnostics(composition.diagnostic_output_enabled());
+                if select_for_instruction || session.task_selection_enabled(composition) {
+                    task_context =
+                        task_context.with_selection_provider(composition.task_selection_provider());
+                }
                 let turn = agent.run_turn_audited_with_context_refresh_and_vision_stages(
                     line,
                     initial_images,
@@ -1598,6 +1679,7 @@ pub(crate) async fn run(
                 .await?
             };
 
+            *session.knowledge()? = knowledge::KnowledgeGrant::default();
             let tool_batch_compaction_deferred = tool_batch.deferred;
             let effective_binding = tool_batch.binding.clone();
             drop(tool_batch);
@@ -1738,6 +1820,7 @@ pub(crate) async fn run(
                         display.send(DisplayEvent::Turn { state: "cancelled" })?;
                     }
                     console_println!("\n[request cancelled]");
+                    console_println!("{}", recovery::STOP_SCOPE);
                     let protected = session.with_projection(|projection, _, _| {
                         Ok(projection.state().current_protected_operator_context()?)
                     })?;
@@ -1789,7 +1872,7 @@ struct DurableChatSession {
     /// Only the outer JSONL driver owns this lease. Reload previews run
     /// under that driver and /resume keeps its original descriptor.
     driver: Option<std::sync::OnceLock<std::fs::File>>,
-    command_map_port: Option<std::num::NonZeroU16>,
+    command_map: Option<CommandMap>,
     session_id: StreamId,
     artifacts: LocalArtifactStore,
     binding: AgentDefinitionBinding,
@@ -1799,6 +1882,7 @@ struct DurableChatSession {
     receipt_cache:
         Arc<std::sync::Mutex<crate::adapters::research_projection::SessionReceiptCatalogCache>>,
     memory_cache: std::sync::Mutex<crate::adapters::project_memory::MemoryReadCache>,
+    knowledge: Arc<std::sync::Mutex<knowledge::KnowledgeGrant>>,
     context_source_index: Arc<std::sync::Mutex<Option<Arc<context_read::index::ColdIndex>>>>,
     task_index: std::sync::Mutex<Option<task_index::TaskIndex>>,
 }
@@ -1809,6 +1893,20 @@ struct ModelReplacement {
 }
 
 impl DurableChatSession {
+    fn knowledge(&self) -> std::io::Result<std::sync::MutexGuard<'_, knowledge::KnowledgeGrant>> {
+        self.knowledge
+            .lock()
+            .map_err(|_| std::io::Error::other("Knowledge grant lock poisoned"))
+    }
+
+    fn task_selection_enabled(&self, composition: &ProviderComposition) -> bool {
+        self.command_map.is_none() && composition.runtime().task_selection.unwrap_or(true)
+    }
+
+    fn isolation(&self) -> Option<MapIsolation> {
+        self.command_map.and_then(|map| map.isolation)
+    }
+
     fn replace_provider_session<Provider, Tools>(
         &self,
         agent: &AgentLoop<'_, '_, Provider, Tools>,
@@ -1893,13 +1991,13 @@ impl DurableChatSession {
         project: Project,
         session_id: StreamId,
         binding: AgentDefinitionBinding,
-        command_map_port: Option<std::num::NonZeroU16>,
+        command_map: Option<CommandMap>,
     ) -> Result<Self, ChatError> {
         let artifacts = LocalArtifactStore::for_project(&project);
         Ok(Self {
             project,
             driver: None,
-            command_map_port,
+            command_map,
             session_id,
             artifacts,
             current_binding: Arc::new(std::sync::RwLock::new(binding.clone())),
@@ -1910,6 +2008,7 @@ impl DurableChatSession {
                 crate::adapters::research_projection::SessionReceiptCatalogCache::default(),
             )),
             memory_cache: std::sync::Mutex::new(Default::default()),
+            knowledge: Arc::default(),
             context_source_index: Arc::new(std::sync::Mutex::new(None)),
             task_index: std::sync::Mutex::new(None),
         })
@@ -2136,9 +2235,11 @@ impl DurableChatSession {
                 &self.artifacts,
                 RequestAuditBinding::new(self.project.project_id().clone(), stream_id)?,
             );
-            service
+            let manifest = service
                 .record(attempt, event_id, occurred_at, projection, store)
-                .map_err(|error| ChatError::Agent(error.into_agent_loop_error()))
+                .map_err(|error| ChatError::Agent(error.into_agent_loop_error()))?;
+            crate::cli_capabilities::admitted(&self.project, self.session_id.as_str(), &manifest);
+            Ok(manifest)
         })
     }
 
@@ -2154,7 +2255,7 @@ impl DurableChatSession {
     fn record_subcommand(
         &self,
         checkpoint: &crate::domain::tools::SubcommandCheckpoint,
-    ) -> Result<(), ChatError> {
+    ) -> Result<OccurredAt, ChatError> {
         self.with_projection(|projection, store, stream_id| {
             let sequence = store.next_sequence()?;
             let event = SessionEvent::SubcommandCheckpointed {
@@ -2171,10 +2272,25 @@ impl DurableChatSession {
                 sequence,
                 occurred_at(),
             )?;
+            let source = event.event_id.clone();
+            let at = event.occurred_at.clone();
             projection
                 .append(store, event)
                 .map_err(ChatError::from_session_append)?;
-            Ok(())
+            if let Some(fact) = checkpoint.command_fact
+                && let Err(error) = crate::adapters::capabilities::commands::record(
+                    &self.project,
+                    self.session_id.as_str(),
+                    source.as_str(),
+                    &checkpoint.call_id,
+                    &at,
+                    &checkpoint.plan_fingerprint,
+                    Some(&[(Some(checkpoint.index), fact)]),
+                )
+            {
+                console_eprintln!("Supplemental command observation was not saved: {error}");
+            }
+            Ok(at)
         })
     }
 
@@ -2214,10 +2330,11 @@ impl DurableChatSession {
                 sequence,
                 occurred_at(),
             )?;
+            let at = event.occurred_at.clone();
             projection
                 .append(store, event)
                 .map_err(ChatError::from_session_append)?;
-            Ok(ReceiptRecordDisposition::Recorded)
+            Ok(ReceiptRecordDisposition::Recorded(at))
         })
     }
 
@@ -2265,14 +2382,33 @@ impl DurableChatSession {
                 result: outcome.result.clone(),
             }
         }
-        .into_envelope(receipt_event_id, stream_id.clone(), sequence, occurred_at())?;
+        .into_envelope(
+            receipt_event_id.clone(),
+            stream_id.clone(),
+            sequence,
+            occurred_at(),
+        )?;
+        let at = event.occurred_at.clone();
         projection
             .append(store, event)
             .map_err(ChatError::from_session_append)?;
+        if !outcome.command_facts.is_empty()
+            && let Err(error) = crate::adapters::capabilities::commands::record(
+                &self.project,
+                self.session_id.as_str(),
+                receipt_event_id.as_str(),
+                &outcome.result.call_id,
+                &at,
+                &outcome.receipt.plan_fingerprint,
+                Some(&outcome.command_facts),
+            )
+        {
+            console_eprintln!("Supplemental command observation was not saved: {error}");
+        }
         Ok(if reused {
             ReceiptRecordDisposition::Existing
         } else {
-            ReceiptRecordDisposition::Recorded
+            ReceiptRecordDisposition::Recorded(at)
         })
     }
 
@@ -2809,7 +2945,7 @@ impl DurableChatSession {
 
 fn report_model_reload(
     display: Option<&JsonLines>,
-    session_id: &StreamId,
+    session: &DurableChatSession,
     composition: &ProviderComposition,
     tools: &crate::adapters::tools::ToolRegistry,
     status: &str,
@@ -2830,7 +2966,7 @@ fn report_model_reload(
     let runtime = composition.runtime();
     if let Some(display) = display {
         display.send(DisplayEvent::ModelReload {
-            session_id: session_id.as_str(),
+            session_id: session.session_id.as_str(),
             status,
             message,
             model: &model,
@@ -2841,6 +2977,7 @@ fn report_model_reload(
             media: composition.media_selection(),
             model_request_limit_per_turn: runtime.model_request_limit_per_turn,
             auto_compact: runtime.auto_compact,
+            task_selection: session.task_selection_enabled(composition),
             compaction_reasoning_effort: runtime
                 .compaction_reasoning_effort
                 .as_ref()
@@ -2869,7 +3006,7 @@ fn report_model_reload(
 }
 
 enum ReceiptRecordDisposition {
-    Recorded,
+    Recorded(OccurredAt),
     Existing,
 }
 

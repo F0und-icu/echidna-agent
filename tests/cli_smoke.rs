@@ -8,6 +8,16 @@ use std::{fs, path::Path};
 use support::TemporaryDirectory;
 
 #[test]
+fn the_workbench_cannot_launch_a_separate_user_shell() {
+    let result = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .arg("workspace-terminal")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("unrecognized subcommand"));
+}
+
+#[test]
 fn echidna_version_separates_release_version_and_source_base() {
     let short = Command::new(env!("CARGO_BIN_EXE_echidna"))
         .arg("-V")

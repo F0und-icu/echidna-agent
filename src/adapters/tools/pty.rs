@@ -5,12 +5,18 @@ use crate::domain::tools::{
     ResourceKey, ToolDeterminism, ToolEffect, ToolExecutionOutcome, ToolExecutionPlan,
     ToolExposure, ToolParallelism, ToolRetryPolicy, ToolSpec,
 };
-use crate::ports::tool::ToolExecutorError;
+use crate::ports::tool::{ToolCancellation, ToolExecutorError};
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+mod companion;
 mod control;
+#[cfg(unix)]
+pub(crate) use companion::open_script_terminal;
 mod launch;
 mod supervisor;
+mod view;
+pub(crate) use view::PtyView;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -40,6 +46,7 @@ type PtyKiller = Box<dyn ChildKiller + Send + Sync>;
 /// unsafe claim that an OS terminal survives a new Cyber Agent process.
 pub(super) struct PtySessions {
     pub(in crate::adapters::tools::pty) sessions: Arc<Mutex<PtySessionTable>>,
+    changed: watch::Sender<()>,
     handles: ProcessHandleSequence,
 }
 
@@ -47,20 +54,13 @@ impl PtySessions {
     pub(super) fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(PtySessionTable::default())),
+            changed: watch::channel(()).0,
             handles: ProcessHandleSequence::new(),
         }
     }
 
     pub(in crate::adapters::tools::pty) fn next_session_id(&self) -> PtySessionId {
         PtySessionId::new(self.handles.next("pty"))
-    }
-
-    pub(in crate::adapters::tools::pty) fn insert(
-        &self,
-        session_id: PtySessionId,
-        entry: PtySessionEntry,
-    ) {
-        lock_table(&self.sessions).entries.insert(session_id, entry);
     }
 
     pub(super) fn has_active_processes(&self) -> bool {
@@ -72,7 +72,7 @@ impl PtySessions {
         })
     }
 
-    pub(super) fn live_processes(&self) -> Vec<(PtySessionId, PtySessionStatus)> {
+    pub(super) fn live_processes(&self) -> Vec<(PtySessionId, PtySessionStatus, PtySessionId)> {
         lock_table(&self.sessions)
             .entries
             .iter()
@@ -82,7 +82,13 @@ impl PtySessions {
                     PtySessionStatus::Running | PtySessionStatus::Stopping
                 )
             })
-            .map(|(id, entry)| (id.clone(), entry.status))
+            .map(|(id, entry)| {
+                (
+                    id.clone(),
+                    entry.status,
+                    entry.parent.as_ref().unwrap_or(id).clone(),
+                )
+            })
             .collect()
     }
 }
@@ -93,6 +99,10 @@ pub(in crate::adapters::tools::pty) struct PtySessionTable {
 }
 
 pub(in crate::adapters::tools::pty) struct PtySessionEntry {
+    parent: Option<PtySessionId>,
+    program: String,
+    cwd: String,
+    pid: Option<u32>,
     pub(in crate::adapters::tools::pty) status: PtySessionStatus,
     pub(in crate::adapters::tools::pty) output: Arc<Mutex<CapturedOutput>>,
     pub(in crate::adapters::tools::pty) writer: Option<Arc<Mutex<PtyWriter>>>,
@@ -160,6 +170,7 @@ pub(in crate::adapters::tools::pty) fn lock_killer(
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Tool {
+    List,
     Start,
     Poll,
     Input,
@@ -168,7 +179,8 @@ pub(super) enum Tool {
 }
 
 impl Tool {
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
+        Self::List,
         Self::Start,
         Self::Poll,
         Self::Input,
@@ -178,6 +190,7 @@ impl Tool {
 
     pub(super) const fn name(self) -> &'static str {
         match self {
+            Self::List => "list_ptys",
             Self::Start => "start_pty",
             Self::Poll => "poll_pty",
             Self::Input => "input_pty",
@@ -188,14 +201,34 @@ impl Tool {
 
     pub(super) fn spec(self) -> ToolSpec {
         match self {
+            Self::List => super::spec(
+                self.name(),
+                "1",
+                super::description(
+                    "finding this Session's debugger, REPL or shell.",
+                    "the live ID is known.",
+                    "poll_pty then input_pty with the exact PTY ID.",
+                    "active IDs, programs, launch directories, PIDs and status.",
+                    false,
+                ),
+                ToolExposure::Deferred,
+                json!({"type":"object","properties":{},"additionalProperties":false}),
+                self.output_schema(),
+                ToolParallelism::Parallel,
+                None,
+                ToolEffect::ReadOnly,
+                ToolRetryPolicy::ReplaySafe,
+                ToolDeterminism::Nondeterministic,
+                10_000,
+            ),
             Self::Start => super::spec(
                 self.name(),
-                "2",
+                "4",
                 super::description(
-                    "a terminal-required child",
-                    "non-terminal work is sufficient.",
-                    "run_command or start_job for non-terminal work. Declare actual resources; omitted/empty resources retain a global execution lease. Retain the PTY ID; tool_search can discover poll_pty/stop_pty while it runs. Stopping a Turn is not stopping a PTY.",
-                    "PTY ID and status.",
+                    "starting a new interactive shell, debugger or REPL.",
+                    "list_ptys finds the desired live PTY. Reuse its ID.",
+                    "explicit resources (default global). On Unix, script_terminal lets a script run \"$ECHIDNA_BIN\" terminal -- PROGRAM ARGS once.",
+                    "reusable PTY ID. A reserved companion_id becomes live on launch.",
                     false,
                 ),
                 ToolExposure::Deferred,
@@ -203,6 +236,7 @@ impl Tool {
                     "type": "object",
                     "properties": {
                         "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                        "script_terminal": {"type":"boolean"},
                         "cwd": {"type": "string"},
                         "resources": {"type": "array", "items": command::resource_schema()},
                         "rows": {"type": "integer", "minimum": 1, "maximum": 65535},
@@ -221,12 +255,12 @@ impl Tool {
             ),
             Self::Poll => super::spec(
                 self.name(),
-                "2",
+                "4",
                 super::description(
-                    "new PTY output or completion",
-                    "there is no PTY ID or offset is stale.",
-                    "increasing offsets.",
-                    "status, content and truncation.",
+                    "reading PTY output or exit.",
+                    "ID unknown. Use list_ptys.",
+                    "last next_offset and wait_ms for new output.",
+                    "status and bytes. Higher offset means a gap. Running does not imply waiting for input.",
                     false,
                 ),
                 ToolExposure::Deferred,
@@ -234,7 +268,8 @@ impl Tool {
                     "type": "object",
                     "properties": {
                         "pty_session_id": {"type": "string", "minLength": 1},
-                        "offset": {"type": "integer", "minimum": 0}
+                        "offset": {"type": "integer", "minimum": 0},
+                        "wait_ms": {"type": "integer", "minimum": 0, "maximum": 5000}
                     },
                     "required": ["pty_session_id"],
                     "additionalProperties": false
@@ -251,10 +286,10 @@ impl Tool {
                 self.name(),
                 "1",
                 super::description(
-                    "input for a running PTY",
-                    "the process is closed or not a PTY.",
-                    "one bounded input.",
-                    "PTY ID and bytes.",
+                    "sending input to a running PTY.",
+                    "closed.",
+                    "newline to submit. Read via poll_pty.",
+                    "ID and bytes written.",
                     false,
                 ),
                 ToolExposure::Deferred,
@@ -306,7 +341,7 @@ impl Tool {
             ),
             Self::Stop => super::spec(
                 self.name(),
-                "2",
+                "3",
                 super::description(
                     "stop a running PTY",
                     "polling, resizing or input is needed.",
@@ -341,6 +376,15 @@ impl Tool {
     ) -> Result<(Value, Vec<ResourceKey>), ToolExecutorError> {
         let project_root = &registry.project_root;
         match self {
+            Self::List => {
+                if arguments != json!({}) {
+                    return Err(super::invalid_arguments(
+                        self.name(),
+                        "Expected an empty object",
+                    ));
+                }
+                Ok((arguments, vec![]))
+            }
             Self::Start => normalize_start(project_root, arguments),
             Self::Poll => normalize_poll(arguments),
             Self::Input => normalize_input(arguments),
@@ -353,8 +397,24 @@ impl Tool {
         self,
         registry: &ToolRegistry,
         plan: ToolExecutionPlan,
+        cancellation: ToolCancellation,
     ) -> ToolExecutionOutcome {
         match self {
+            Self::List => {
+                let table = lock_table(&registry.ptys.sessions);
+                let terminals = table
+                    .entries
+                    .iter()
+                    .filter(|(_, entry)| entry.completion.is_none())
+                    .map(|(id, entry)| {
+                        json!({
+                            "pty_session_id":id, "program":entry.program, "cwd":entry.cwd,
+                            "pid":entry.pid, "status":entry.status
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                ToolExecutionOutcome::succeeded(plan, json!({"terminals":terminals}))
+            }
             Self::Start => {
                 execute_start(
                     &registry.project_root,
@@ -364,8 +424,8 @@ impl Tool {
                 )
                 .await
             }
-            Self::Poll => execute_poll(&registry.ptys, plan).await,
-            Self::Input => execute_input(&registry.ptys, plan).await,
+            Self::Poll => execute_poll(&registry.ptys, plan, cancellation).await,
+            Self::Input => execute_input(&registry.ptys, plan, cancellation).await,
             Self::Resize => execute_resize(&registry.ptys, plan).await,
             Self::Stop => execute_stop(&registry.ptys, plan).await,
         }
@@ -373,10 +433,31 @@ impl Tool {
 
     fn output_schema(self) -> Value {
         let mut schema = match self {
-            Self::Start => json!({
-                "type": "object", "properties": {"pty_session_id": json!({"type": "string", "minLength": 1}), "status": json!({"type": "string", "enum": ["running"]})},
-                "required": ["pty_session_id", "status"], "additionalProperties": false
-            }),
+            Self::List | Self::Start => {
+                let mut entry = json!({
+                    "type":"object","properties":{
+                        "pty_session_id":{"type":"string","minLength":1},
+                        "program":{"type":"string"},"cwd":{"type":"string"},
+                        "pid":{"type":["integer","null"]},
+                        "status":{"type":"string","enum":["running","stopping"]}
+                    },
+                    "required":["pty_session_id","program","cwd","pid","status"],
+                    "additionalProperties":false
+                });
+                if self == Self::List {
+                    json!({"type":"object","properties":{"terminals":{"type":"array","items":entry}},
+                        "required":["terminals"],"additionalProperties":false})
+                } else {
+                    entry["properties"]["status"]["enum"] = json!(["running"]);
+                    entry["properties"]["companion_id"] = json!({"type":"string","minLength":1});
+                    for key in ["rows", "cols"] {
+                        entry["properties"][key] =
+                            json!({"type":"integer","minimum":1,"maximum":65535});
+                        entry["required"].as_array_mut().unwrap().push(json!(key));
+                    }
+                    entry
+                }
+            }
             Self::Poll => json!({
                 "type": "object", "properties": {"pty_session_id": json!({"type": "string", "minLength": 1}), "status": json!({"type": "string", "enum": ["running", "stopping", "completed", "failed", "cancelled"]}), "output": super::output::stream_schema(), "completion": {"oneOf": [pty_completion_schema(), {"type": "null"}]}},
                 "required": ["pty_session_id", "status", "output", "completion"], "additionalProperties": false
@@ -396,6 +477,9 @@ impl Tool {
         };
         if matches!(self, Self::Poll | Self::Stop) {
             schema["properties"]["output_captures"] = crate::domain::tools::capture_schema();
+            schema["properties"]["companion"] = json!({"type":"object","properties":{
+                "parent":{"type":"string"},"program":{"type":"string"},"pid":{"type":["integer","null"]}},
+                "required":["parent","program","pid"],"additionalProperties":false});
         }
         schema
     }

@@ -1,7 +1,7 @@
 //! Black-box cold-source discovery beyond one page and cursor scope changes.
 use super::task_context::{
-    ScriptedResponse, definition, initial_selection_response, new_selection_response,
-    selector_candidates, spawn_scripted_responses_server,
+    ScriptedResponse, captured_candidates, definition, initial_selection_response,
+    new_selection_response, selector_candidates, spawn_scripted_responses_server,
 };
 use super::task_context_paging::{
     append_source_items, delivered_result, paged_server, paged_server_with_request_waits,
@@ -97,8 +97,14 @@ fn rebuilt_navigation_streams_real_same_input_source_refreshes() {
     let id = selections[0]["payload"]["task_revisions"][0]["task_id"]
         .as_str()
         .unwrap();
-    let candidates = selector_candidates(&wires[5]);
+    let wire = selector_candidates(&wires[5]);
+    let candidates = captured_candidates(root.path());
     let cards = candidates["tasks"].as_array().unwrap();
+    assert_eq!(wire["tasks"].as_array().unwrap().len(), cards.len());
+    for (index, card) in cards.iter().enumerate() {
+        assert_eq!(wire["tasks"][index]["ref"], format!("t{index}"));
+        assert_eq!(wire["tasks"][index]["goal"], card["goal"]);
+    }
     assert_eq!(cards.iter().filter(|card| card["ref"] == id).count(), 1);
     assert!(cards.iter().any(|card| {
         card["ref"] == id

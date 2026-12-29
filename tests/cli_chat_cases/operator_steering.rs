@@ -1288,17 +1288,16 @@ fn terminal_command_interruption_settles_and_accepts_the_next_turn() {
                 ]}),
             )
         };
+        let mut calls = vec![("interrupt-command", tool, arguments)];
+        if mode == "single" {
+            // A separate call blocked on the same output will never cross
+            // the scheduler start boundary. It has a Result but no Receipt.
+            calls.push(("pending-command","run_command",
+                json!({"argv":["/bin/sh","-c","printf x >> forbidden"],"resources":[{"kind":"output","path":"started"}]})));
+        }
         let server = spawn_scripted_responses_server(vec![
             InitialSelection,
-            Response(
-                200,
-                m4_long_flow_tool_response(
-                    "interrupt-command",
-                    tool,
-                    arguments,
-                    "interrupt-response",
-                ),
-            ),
+            Response(200, tool_calls_response(&calls, "interrupt-response")),
             ContinueSelection { usage: None },
             Response(
                 200,
@@ -1331,6 +1330,34 @@ fn terminal_command_interruption_settles_and_accepts_the_next_turn() {
         let wire = next.to_string();
         assert!(wire.contains("PARTIAL_OUTPUT"));
         assert!(wire.contains("cancelled"));
+        let rows = super::command_diagnostics::receipts(root.path());
+        let active = usize::from(mode != "single");
+        assert_eq!(rows[active]["call_end"], "aborted");
+        assert_eq!(rows[active]["direct_process"], "terminated");
+        assert!(rows[active]["exit_code"].is_null());
+        assert_eq!(rows[active]["interrupted"], true);
+        assert_eq!(rows[active]["signal"], libc::SIGKILL);
+        if mode == "single" {
+            assert_eq!(rows.len(), 2);
+            let pending = &rows[1];
+            assert_eq!(pending["call_id"], "pending-command");
+            assert_eq!(pending["call_end"], "aborted");
+            assert_eq!(pending["direct_process"], "not_started");
+            assert_eq!(pending["receipt_state"], "not_applicable");
+            assert!(pending["receipt_ref"].is_null());
+            let events = session_events(root.path(), &session_id(root.path()));
+            let source = events
+                .iter()
+                .find(|event| event["event_id"] == pending["evidence_ref"])
+                .unwrap();
+            assert!(source["payload"].to_string().contains("tool_not_started"));
+        } else {
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0]["exit_code"], 0);
+            assert_eq!(rows[0]["interrupted"], false);
+            assert_eq!(rows[2]["direct_process"], "not_started");
+            assert!(rows[2]["exit_code"].is_null());
+        }
         assert!(!root.path().join("forbidden").exists());
         assert_eq!(fs::read(root.path().join("started")).unwrap(), b"x");
         if mode != "single" {

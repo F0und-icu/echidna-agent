@@ -28,6 +28,8 @@ pub use resolution::{DeferredActivationSet, ResolvedToolPlan};
 pub use resource::ResourceKey;
 pub(crate) use resource::scheduling_conflicts;
 
+pub(crate) const MAX_COMMANDS: usize = 32;
+
 macro_rules! string_id {
     ($name:ident) => {
         #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -62,7 +64,28 @@ string_id!(JobId);
 string_id!(PtySessionId);
 
 pub(crate) const COMMAND_MAP_VERSION: &str = "native-command-map-v2";
+
+pub(crate) fn is_pty_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "start_pty" | "list_ptys" | "poll_pty" | "input_pty" | "resize_pty" | "stop_pty"
+    )
+}
 pub(crate) const REPORT_SUBMIT: &str = "report_submit";
+pub(crate) const MISSION_FINISH: &str = "mission_finish";
+
+pub(crate) fn confirmed_report_submit(command: &Value, result: &Value) -> bool {
+    result["attempt"] == command["attempt"]
+        && result["id"].as_str().is_some_and(|id| !id.is_empty())
+        && result["decision"] == "pending"
+}
+
+pub(crate) fn confirmed_mission_finish(command: &Value, result: &Value) -> bool {
+    result["ok"] == true
+        && result["state"] == "completed"
+        && result["mission"].as_str().is_some_and(|id| !id.is_empty())
+        && result["mission"] == command["mission"]
+}
 
 impl ExecutionId {
     /// The one stable execution identity for a model-originated Tool Call.
@@ -602,7 +625,7 @@ pub struct ExecutionReceipt {
 }
 
 impl ExecutionReceipt {
-    /// Report submission has no resource keys. Reconstruct its plan from
+    /// Native report submission and mission finish have no resource keys. Reconstruct the plan from
     /// the delivered call and audited spec, including older rerun reasons.
     pub(crate) fn matches_report_plan(
         &self,
@@ -740,12 +763,24 @@ pub struct PtySessionCompletion {
     pub exit_reason: String,
 }
 
+/// Direct observations the existing Tool result cannot represent. Never part
+/// of History, the wire response, the Receipt, or a resumed execution.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CommandFact {
+    NotStarted,
+    Terminated(i32),
+    Interrupted(Option<i32>),
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ToolExecutionOutcome {
     pub receipt: ExecutionReceipt,
     pub result: ToolResult,
     #[serde(skip)]
     pub(crate) pending_captures: Vec<PendingOutputCapture>,
+    #[serde(skip)]
+    pub(crate) command_facts: Vec<(Option<u8>, CommandFact)>,
 }
 
 impl ToolExecutionOutcome {
@@ -830,6 +865,7 @@ impl ToolExecutionOutcome {
         Self {
             receipt: source.receipt.clone(),
             pending_captures: Vec::new(),
+            command_facts: Vec::new(),
             result: source.result.for_deduplicated_call(&plan.call),
         }
     }
@@ -869,6 +905,7 @@ impl ToolExecutionOutcome {
             receipt,
             result,
             pending_captures: Vec::new(),
+            command_facts: Vec::new(),
         }
     }
 }

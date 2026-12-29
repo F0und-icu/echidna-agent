@@ -1357,6 +1357,36 @@ fn exchange_keeps_retries_and_public_summary_with_their_own_attempts() {
     assert_eq!(requests.len(), 2);
     assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
     assert_eq!(requests[0]["content"], requests[1]["content"]);
+    // One selection and two attempts, without copying any of the responses
+    // into the project capability index or claiming a checked delivery.
+    let snapshot = Command::new(env!("CARGO_BIN_EXE_echidna"))
+        .current_dir(root.path())
+        .arg("--config")
+        .arg(&config)
+        .arg("capabilities")
+        .output()
+        .unwrap();
+    assert!(
+        snapshot.status.success(),
+        "{}",
+        String::from_utf8_lossy(&snapshot.stderr)
+    );
+    let view: Value = serde_json::from_slice(&snapshot.stdout).unwrap();
+    let service = &view["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["data"]["provider"] == "primary")
+        .unwrap()["data"]["service"];
+    assert_eq!(service["attempts"], 3);
+    assert_eq!(service["current"], "recent_success");
+    assert_eq!(view["unassigned_audits"], json!([]));
+    let text = view.to_string();
+    assert!(
+        !text.contains("discarded")
+            && !text.contains("actual answer")
+            && !text.contains("public summary")
+    );
     for (request, terminal) in requests.iter().zip(["interrupted", "completed"]) {
         let id = &request["request_id"];
         let states: Vec<_> = events

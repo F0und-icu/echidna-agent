@@ -202,13 +202,13 @@ fn source_refresh_pins_old_selected_excerpt_past_candidate_limit() {
         .map(|_| f2a_request_body(&server.requests, "old excerpt refresh"))
         .collect::<Vec<_>>();
     let expanded = super::task_context::selector_candidates(&wires[1]);
-    assert!(
-        expanded["context"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|unit| unit["ref"] == ids[0])
-    );
+    let index = expanded["context"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|unit| unit["excerpt"] == OLD_METHOD_MARKER)
+        .unwrap();
+    assert_eq!(expanded["context"][index]["ref"], format!("h{index}"));
     assert!(json_contains_text(&wires[2]["input"], OLD_METHOD_MARKER));
     if wires[3]["previous_response_id"].is_null() {
         assert!(json_contains_text(&wires[3]["input"], OLD_METHOD_MARKER));
@@ -216,6 +216,14 @@ fn source_refresh_pins_old_selected_excerpt_past_candidate_limit() {
         assert_eq!(wires[3]["previous_response_id"], "excerpt-write");
     }
     let events = session_events(root.path(), &id);
+    let initial = events
+        .iter()
+        .find(|event| event["event_type"] == "session.task_context_selected")
+        .unwrap();
+    assert_eq!(
+        initial["payload"]["selected_excerpts"][0]["source_event_id"],
+        ids[0]
+    );
     let audit = events
         .iter()
         .rfind(|event| event["event_type"] == "session.request_audit_recorded")

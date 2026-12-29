@@ -6,6 +6,7 @@ use crate::domain::artifacts::BlobId;
 use crate::domain::context::ProviderSessionRef;
 use crate::domain::events::EventId;
 use crate::domain::history::HistoryDeliveryProjection;
+use crate::domain::model::ContentItem;
 use crate::domain::request_audit::{RequestAuditComponentSource, RequestAuditDeliveryMode};
 use crate::domain::task_context::{
     ConstraintRange, ContextCandidate, CoreRange, SelectionCandidates, SelectionInput,
@@ -15,12 +16,35 @@ use crate::domain::task_context::{
 use super::{OperatorTurnBoundary, SessionError, SessionSourceIdentity, SessionState};
 
 const TASK_SELECTION_INPUT_BYTES: usize = 16 * 1024;
+// History delivery closes tool dependencies in both directions. Offering even
+// the call alone would bring the old source excerpt back into the next Turn.
+fn knowledge_reads(history: &[ContentItem]) -> impl Fn(&ContentItem) -> bool + '_ {
+    let ids = history
+        .iter()
+        .filter_map(|item| match item {
+            ContentItem::ToolResult { result }
+                if result.tool_name.as_str() == "context_read"
+                    && result.output["entries"][0]["scope"] == "knowledge" =>
+            {
+                Some(&result.call_id)
+            }
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    move |item| match item {
+        ContentItem::ToolCall { call } => ids.contains(&call.call_id),
+        ContentItem::ToolResult { result } => ids.contains(&result.call_id),
+        _ => false,
+    }
+}
 fn is_zero(value: &u8) -> bool {
     *value == 0
 }
 pub(crate) const TASK_CANDIDATE_POLICY_VERSION: u16 = 7;
 pub(crate) const TASK_REQUEST_PROOF_VERSION: u8 = 12;
 pub(crate) const TASK_FALLBACK_PROOF_VERSION: u8 = 13;
+/// Explicit local continuation has neither a selector sample nor a rejection.
+pub(crate) const TASK_LOCAL_PROOF_VERSION: u8 = 14;
 const CORE_PREVIEW: usize = 1024;
 const CORE_EXPANDED: usize = 4096;
 type PostingReader<'a> =
@@ -116,12 +140,56 @@ pub(crate) struct TaskContextCapture {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct TaskMemoryDocument {
-    pub(crate) scope: crate::domain::memory::MemoryScope,
-    pub(crate) path: crate::domain::memory::MemoryPath,
-    pub(crate) revision: String,
-    pub(crate) content: String,
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum TaskMemoryDocument {
+    // Preserve the shape and field order of existing task captures.
+    Note {
+        scope: crate::domain::memory::MemoryScope,
+        path: crate::domain::memory::MemoryPath,
+        revision: String,
+        content: String,
+    },
+    Knowledge {
+        knowledge_id: String,
+        revision: String,
+        content: String,
+    },
+}
+
+impl TaskMemoryDocument {
+    pub(crate) const CARD_LIMIT: usize = 6;
+    pub(crate) const CARD_BYTES: usize = 1024;
+
+    pub(crate) fn valid_knowledge_id(id: &str) -> bool {
+        matches!(id.as_bytes(), [b'E' | b'O' | b'K' | b'H' | b'Q', b'-', hex @ ..]
+            if hex.len() == 24 && hex.iter().all(u8::is_ascii_hexdigit))
+    }
+
+    pub(crate) fn reference(&self) -> String {
+        match self {
+            Self::Note { path, revision, .. } => format!("memory:{path}:{revision}"),
+            Self::Knowledge {
+                knowledge_id,
+                revision,
+                ..
+            } => format!("knowledge:{knowledge_id}:{revision}"),
+        }
+    }
+
+    pub(crate) fn verified_text(&self) -> Result<(&str, &str), SessionError> {
+        let (content, revision) = match self {
+            Self::Note {
+                content, revision, ..
+            }
+            | Self::Knowledge {
+                content, revision, ..
+            } => (content, revision),
+        };
+        if blake3::hash(content.as_bytes()).to_hex().as_str() != revision {
+            return Err(invalid("captured Memory revision differs from its content"));
+        }
+        Ok((content, revision))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -332,6 +400,10 @@ pub(crate) struct TaskSelectionFallback {
 }
 
 impl TaskContextSelected {
+    pub(crate) fn continues_locally(&self) -> bool {
+        self.request_proof_version == TASK_LOCAL_PROOF_VERSION || self.fallback.is_some()
+    }
+
     pub(crate) fn has_complete_request_proof(&self) -> bool {
         self.request_proof_version != 0
     }
@@ -1480,7 +1552,7 @@ impl SessionState {
             .map(|(id, selection)| (id, selection))
     }
 
-    pub(crate) fn fallback_legacy_summary(&self) -> Option<String> {
+    fn fallback_legacy_summary(&self) -> Option<String> {
         self.latest_compaction()
             .map(|compaction| compaction.summary())
             .filter(|summary| summary.selected_task_id().is_none())
@@ -1583,8 +1655,11 @@ impl SessionState {
             .map(|value| value.task_history_retention())
             .transpose()?;
         let cancelled = self.cancelled_initial_inputs();
-        for id in &self.history_event_ids[start..end] {
+        let items = &self.history.items()[start..end];
+        let knowledge = knowledge_reads(items);
+        for (id, item) in self.history_event_ids[start..end].iter().zip(items) {
             if !cancelled.contains(id)
+                && !knowledge(item)
                 && retention
                     .as_ref()
                     .is_none_or(|value| value.retains(std::slice::from_ref(id)))
@@ -1639,7 +1714,8 @@ impl SessionState {
                 .context
                 .iter()
                 .filter(|candidate| {
-                    candidate.source_event_ref.is_some() && candidate.constraint_range.is_none()
+                    (candidate.source_event_ref.is_some() && candidate.constraint_range.is_none())
+                        || candidate.is_knowledge()
                 })
                 .map(|candidate| candidate.reference.clone())
                 .collect(),
@@ -1716,6 +1792,11 @@ impl SessionState {
             .iter()
             .chain(&previous.selected_memory)
         {
+            // The host grants a fresh project shortlist for each new input.
+            // A same-input refresh still needs the exact selected dependencies.
+            if fallback && reference.starts_with("knowledge:") {
+                continue;
+            }
             let (identity, _) = reference
                 .rsplit_once(':')
                 .ok_or_else(|| invalid("source refresh dependency reference is invalid"))?;
@@ -1733,7 +1814,20 @@ impl SessionState {
                 .ok_or_else(|| invalid("source refresh dependency is unavailable"))?;
             required.insert(candidate.reference.clone());
         }
-        if let Some(summary) = selected_summary {
+        if fallback {
+            required.extend(
+                candidates
+                    .context
+                    .iter()
+                    .filter(|row| row.is_knowledge())
+                    .map(|row| row.reference.clone()),
+            );
+        }
+        // A pre-task summary has no task candidate. Only the exact current
+        // compaction may carry through without a candidate reference.
+        if let Some(summary) = selected_summary
+            && self.fallback_legacy_summary().as_ref() != Some(summary)
+        {
             let candidate = candidates
                 .context
                 .iter()
@@ -1995,8 +2089,14 @@ impl SessionState {
                     crate::domain::model::ContentItem::ToolResult { result }
                         if result.tool_name.as_str() == name
                             && result.status == ToolResultStatus::Succeeded
-                            && result.output.get(field).and_then(serde_json::Value::as_str)
-                                == Some(id) =>
+                            && (result.output.get(field).and_then(serde_json::Value::as_str)
+                                == Some(id)
+                                || (name == "start_pty"
+                                    && result
+                                        .output
+                                        .get("companion_id")
+                                        .and_then(serde_json::Value::as_str)
+                                        == Some(id))) =>
                     {
                         Some((event_id, result))
                     }
@@ -2604,39 +2704,51 @@ impl SessionState {
             }
         });
         let mut paths = std::collections::BTreeSet::new();
-        if memory.len() > 64 {
+        let mut ids = std::collections::BTreeSet::new();
+        let notes = memory
+            .iter()
+            .filter(|doc| matches!(doc, TaskMemoryDocument::Note { .. }))
+            .count();
+        if notes > 64 || memory.len() - notes > TaskMemoryDocument::CARD_LIMIT {
             return Err(invalid("captured Memory document limit exceeded"));
         }
-        if memory.len() == 64 {
+        if notes == 64 {
             candidates.gaps.push(
                 "Memory candidate limit reached; additional documents may be omitted".to_owned(),
             );
         }
         for document in memory {
-            if Some(&document.scope) != expected_scope.as_ref()
-                || document.path.as_str() == "core.md"
-                || !paths.insert(&document.path)
-                || document.content.len() > 64 * 1024
-                || document.revision
-                    != blake3::hash(document.content.as_bytes())
-                        .to_hex()
-                        .to_string()
-            {
-                return Err(invalid(
-                    "captured Memory scope, path or revision is invalid",
-                ));
+            let (content, _) = document.verified_text()?;
+            match document {
+                TaskMemoryDocument::Note { scope, path, .. } => {
+                    if Some(scope) != expected_scope.as_ref()
+                        || path.as_str() == "core.md"
+                        || !paths.insert(path)
+                        || content.len() > 64 * 1024
+                    {
+                        return Err(invalid(
+                            "captured Memory scope, path or revision is invalid",
+                        ));
+                    }
+                }
+                TaskMemoryDocument::Knowledge { knowledge_id, .. } => {
+                    if !TaskMemoryDocument::valid_knowledge_id(knowledge_id)
+                        || !ids.insert(knowledge_id)
+                        || content.trim().is_empty()
+                        || content.len() > TaskMemoryDocument::CARD_BYTES
+                    {
+                        return Err(invalid("captured project knowledge card is invalid"));
+                    }
+                }
             }
-            let reference = format!("memory:{}:{}", document.path, document.revision);
-            let inspected = excerpt(
-                &document.content,
-                if expansion.is_some() { 4096 } else { 1024 },
-            );
+            let reference = document.reference();
+            let inspected = excerpt(content, if expansion.is_some() { 4096 } else { 1024 });
             candidates.context.push(ContextCandidate {
                 reference: reference.clone(),
                 task_ref: None,
                 excerpt: inspected.to_owned(),
                 source_event_ref: None,
-                truncated: inspected.len() != document.content.len(),
+                truncated: inspected.len() != content.len(),
                 core_range: None,
                 constraint_range: None,
                 research_ref: None,
@@ -2918,7 +3030,12 @@ impl SessionState {
                     let compaction = self
                         .latest_compaction()
                         .ok_or_else(|| invalid("selected Summary is absent"))?;
-                    if reference != &format!("summary:{}", compaction.summary().fingerprint()) {
+                    let prefix = if compaction.summary().selected_task_id().is_some() {
+                        "summary"
+                    } else {
+                        "legacy-summary"
+                    };
+                    if reference != &format!("{prefix}:{}", compaction.summary().fingerprint()) {
                         return Err(invalid(
                             "selected Summary does not match the current task source",
                         ));
@@ -3614,12 +3731,16 @@ impl SessionState {
             Some(selected) => Box::new(selected.iter().copied()),
             None => Box::new(0..input_index),
         };
+        let knowledge = knowledge_reads(&history[..input_index]);
         for index in indices {
             let id = &history_ids[index];
             if candidate_policy_version >= 4 && cancelled.contains(id) {
                 continue;
             }
             let item = &history[index];
+            if knowledge(item) {
+                continue;
+            }
             let current_task = metadata.task_at(index)?;
             let (mut rendered, mut truncated) = match navigation.remove(&index) {
                 Some((text, truncated)) => (std::borrow::Cow::Owned(text), truncated),
@@ -3967,6 +4088,19 @@ impl SessionState {
                 ));
             }
         }
+        // Bind legacy history on the first local decision. Subsequent local
+        // continuations and refreshes can retain it, never reselect it after
+        // a sampled decision has dropped it.
+        let selected_summary = if sample_event_id.is_none() && selected_summary.is_none() {
+            self.fallback_legacy_summary().filter(|reference| {
+                self.latest_task_context_selection()
+                    .is_none_or(|(_, previous)| {
+                        previous.selected_summary.as_ref() == Some(reference)
+                    })
+            })
+        } else {
+            selected_summary
+        };
         let mut selected_core = Vec::new();
         let mut core_scopes = candidates
             .suppressed_core
@@ -4437,7 +4571,17 @@ pub(super) fn apply_selection(
         selection.request_proof_version,
         11 | TASK_FALLBACK_PROOF_VERSION
     );
-    if let Some(fallback) = &selection.fallback {
+    if selection.request_proof_version == TASK_LOCAL_PROOF_VERSION {
+        if selection.sample_event_id.is_some()
+            || selection.refresh_of.is_some()
+            || selection.fallback.is_some()
+            || state.task_selection_sample_count(&selection.input_ref) != 0
+        {
+            return Err(invalid(
+                "local continuation cannot claim a sample, rejection or refresh",
+            ));
+        }
+    } else if let Some(fallback) = &selection.fallback {
         let last = state
             .task_selection_samples
             .iter()

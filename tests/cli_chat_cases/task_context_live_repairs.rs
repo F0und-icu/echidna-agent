@@ -16,6 +16,84 @@ fn decision(candidates: &Value) -> Value {
 }
 
 #[test]
+fn a_new_interpretation_can_keep_the_user_contract_without_selecting_the_old_plan() {
+    const CONTRACT: &str = "Reconcile the counts. Read only the sample. Verify each distinct ID.";
+    let root = TemporaryDirectory::new("task-new-interpretation");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let server = paged_server(|step, wire| match step {
+        0 => {
+            let candidates = selector_candidates(wire);
+            let mut selected = decision(&candidates);
+            selected["constraint_updates"] = json!([{"source_ref":candidates["input"]["ref"],
+                "start_byte":0,"end_byte":CONTRACT.len(),"scope":{"kind":"current_task"},"supersedes":null}]);
+            (text_response(&selected.to_string(), "terms"), false)
+        }
+        1 => (
+            text_response("I suspect repeated exports.", "first-plan"),
+            false,
+        ),
+        2 => {
+            let candidates = selector_candidates(wire);
+            let mut selected = decision(&candidates);
+            selected["related_task_refs"] = json!([candidates["tasks"][0]["ref"]]);
+            (text_response(&selected.to_string(), "new-focus"), false)
+        }
+        3 => (
+            text_response("I will compare batch membership.", "new-plan"),
+            true,
+        ),
+        _ => unreachable!(),
+    });
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!("{CONTRACT}\nReconsider the explanation from scratch.\n/exit\n"),
+        &["--agent", agent.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let wires = (0..4)
+        .map(|_| f2a_request_body(&server.requests, "new interpretation"))
+        .collect::<Vec<_>>();
+    server.join();
+    assert!(
+        wires[2]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Prior task structure is optional")
+    );
+    assert!(json_contains_text(&wires[3]["input"], CONTRACT));
+    let id = session_id(root.path());
+    let events = session_events(root.path(), &id);
+    let selections = events
+        .iter()
+        .filter(|e| e["event_type"] == "session.task_context_selected")
+        .map(|e| &e["payload"])
+        .collect::<Vec<_>>();
+    let next = selections[1];
+    assert_eq!(next["decision"]["relation"], "new");
+    assert_ne!(
+        next["task_revisions"][0]["task_id"],
+        selections[0]["task_revisions"][0]["task_id"]
+    );
+    assert_eq!(
+        next["decision"]["related_task_refs"][0],
+        selections[0]["task_revisions"][0]["task_id"]
+    );
+    assert_eq!(next["selected_history"], json!([]));
+    assert_eq!(next["selected_constraints"].as_array().unwrap().len(), 1);
+    assert_audits_reconstruct(
+        root.path(),
+        &reduced_session(&Project::discover(root.path()).unwrap(), &id),
+    );
+}
+
+#[test]
 fn explicitly_selected_foreign_constraint_survives_source_refresh_and_resume() {
     const RULE: &str = "DEPENDENCY-RULE";
     const OTHER: &str = "UNSELECTED-RULE";
@@ -277,7 +355,7 @@ fn repeated_active_constraints_keep_exact_scope_range_and_single_revision() {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(capture["compile"]["selection_prompt_version"], 4);
+        assert_eq!(capture["compile"]["selection_prompt_version"], 5);
         if valid {
             let revisions = selections[1]["constraint_revisions"].as_array().unwrap();
             assert_eq!(revisions.len(), usize::from(mode == "partial"));
@@ -1314,11 +1392,11 @@ fn context_read_accepts_flat_advertised_fields_for_each_operation() {
     let root = TemporaryDirectory::new("context-read-flat-operations");
     initialize_project(root.path());
     let agent = definition(root.path(), None);
-    let mut original_ref = String::new();
+    let project = root.path().to_owned();
     let server = paged_server(move |step, wire| match step {
         0 => {
             let candidates = selector_candidates(wire);
-            original_ref = candidates["input"]["ref"].as_str().unwrap().to_owned();
+            assert_eq!(candidates["input"]["ref"], "input");
             (
                 text_response(&decision(&candidates).to_string(), "flat-first-select"),
                 false,
@@ -1336,6 +1414,7 @@ fn context_read_accepts_flat_advertised_fields_for_each_operation() {
             )
         }
         3 => {
+            let original_ref = super::task_context::first_input_ref(&project);
             let task = format!("task:{original_ref}");
             let args = |operation: &str| {
                 json!({
@@ -1435,6 +1514,132 @@ fn context_read_accepts_flat_advertised_fields_for_each_operation() {
     assert_eq!(call.arguments["offset"], 0);
     assert!(call.arguments["execution"].is_object());
     let resumed = run_chat(root.path(), &config, "/exit\n", &["--resume", "latest"]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+}
+
+#[test]
+fn hot_task_selection_preserves_local_history_and_verifiable_resume_without_extra_samples() {
+    use super::task_context::{
+        ScriptedResponse::{ContinueSelection, Response},
+        spawn_scripted_responses_server,
+    };
+    use echidna::domain::{events::EventEnvelope, session::SessionReducer};
+    let root = TemporaryDirectory::new("local-selection");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let server = spawn_scripted_responses_server(vec![
+        Response(200, text_response("LOCAL-SEED-42", "first")),
+        Response(200, text_response("LOCAL-SECOND", "second")),
+        ContinueSelection { usage: None },
+        Response(200, text_response("SELECTED-THIRD", "third")),
+        Response(200, text_response("Done.", "fourth")),
+    ]);
+    let enabled = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let disabled = root.path().join("local.toml");
+    fs::write(
+        &disabled,
+        format!(
+            "{}\n[runtime]\ntask_selection = false\nmodel_request_limit_per_turn = 1\n",
+            fs::read_to_string(&enabled).unwrap()
+        ),
+    )
+    .unwrap();
+    let result = run_chat(
+        root.path(),
+        &disabled,
+        &format!(
+            "Keep the fixture token.\nRepeat that token.\n/model reload {}\nSelect our previous task.\n/model reload {}\nFinish that task.\n/exit\n",
+            enabled.display(),
+            disabled.display()
+        ),
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stderr),
+        String::from_utf8_lossy(&result.stdout)
+    );
+    let display = String::from_utf8(result.stdout).unwrap();
+    let reloads = display
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["type"] == "model_reload")
+        .map(|row| {
+            assert_eq!(row["status"], "applied");
+            row["task_selection"].clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reloads, vec![json!(true), json!(false)]);
+    let wires = (0..5)
+        .map(|_| f2a_request_body(&server.requests, "local/selected"))
+        .collect::<Vec<_>>();
+    server.join();
+    assert_eq!(wires[1]["previous_response_id"], "first");
+    let last = wires[4]["input"].to_string();
+    for text in [
+        "LOCAL-SEED-42",
+        "LOCAL-SECOND",
+        "SELECTED-THIRD",
+        "Finish that task.",
+    ] {
+        assert!(last.contains(text), "{text}");
+    }
+    let events = session_events(root.path(), &session_id(root.path()));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event_type"] == "session.task_selection_sample_recorded")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event_type"] == "session.request_audit_recorded")
+            .count(),
+        5
+    );
+    let selections = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e["event_type"] == "session.task_context_selected")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        selections
+            .iter()
+            .map(|(_, e)| e["payload"]["request_proof_version"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [14, 14, 12, 14]
+    );
+    for (index, field, value) in [
+        (0, "sample_event_id", json!("not-a-sample")),
+        (2, "request_proof_version", json!(14)),
+        (3, "request_proof_version", json!(12)),
+    ] {
+        let (position, _) = selections[index];
+        let mut changed = events[..=position].to_vec();
+        changed[position]["payload"][field] = value;
+        assert!(
+            SessionReducer
+                .reduce(
+                    changed
+                        .into_iter()
+                        .map(|e| serde_json::from_value::<EventEnvelope<Value>>(e).unwrap())
+                )
+                .is_err()
+        );
+    }
+    let resumed = run_chat(root.path(), &enabled, "/exit\n", &["--resume", "latest"]);
     assert!(
         resumed.status.success(),
         "{}",

@@ -1,5 +1,5 @@
 //! Multi-objective attribution uses synthetic real Tool outcomes.
-use super::task_context::{definition, selector_candidates};
+use super::task_context::{captured_candidates, definition, first_input_ref, selector_candidates};
 use super::task_context_paging::{delivered_result, paged_server};
 use super::*;
 
@@ -47,6 +47,7 @@ fn multi_objective_results_remain_unattributed_until_exact_source_selection() {
     let root = TemporaryDirectory::new("task-progress-multi-attribution");
     initialize_project(root.path());
     let agent = definition(root.path(), None);
+    let project = root.path().to_owned();
     let mut alpha = String::new();
     let mut beta = String::new();
     let mut source_refs = Vec::new();
@@ -104,9 +105,13 @@ fn multi_objective_results_remain_unattributed_until_exact_source_selection() {
             ),
             4 => {
                 let candidates = selector_candidates(wire);
-                alpha = task(&candidates, "OBJECTIVE A");
-                beta = task(&candidates, "OBJECTIVE B");
-                (decision(&alpha, Vec::new()), false)
+                let captured = captured_candidates(&project);
+                alpha = task(&captured, "OBJECTIVE A");
+                beta = task(&captured, "OBJECTIVE B");
+                (
+                    decision(&task(&candidates, "OBJECTIVE A"), Vec::new()),
+                    false,
+                )
             }
             5 => {
                 assert!(wire["previous_response_id"].is_null());
@@ -156,8 +161,11 @@ fn multi_objective_results_remain_unattributed_until_exact_source_selection() {
             }
             8 => {
                 let candidates = selector_candidates(wire);
-                assert_eq!(task(&candidates, "OBJECTIVE B"), beta);
-                (decision(&beta, Vec::new()), false)
+                assert_eq!(task(&captured_candidates(&project), "OBJECTIVE B"), beta);
+                (
+                    decision(&task(&candidates, "OBJECTIVE B"), Vec::new()),
+                    false,
+                )
             }
             9 => {
                 assert!(wire["previous_response_id"].is_null());
@@ -178,19 +186,30 @@ fn multi_objective_results_remain_unattributed_until_exact_source_selection() {
             }
             11 => {
                 let candidates = selector_candidates(wire);
-                let shared = candidates["context"]
+                let captured = captured_candidates(&project);
+                assert_eq!(task(&captured, "OBJECTIVE A"), alpha);
+                let index = captured["context"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .find(|candidate| {
+                    .position(|candidate| {
                         source_refs.contains(&candidate["ref"])
                             && candidate["excerpt"]
                                 .as_str()
                                 .is_some_and(|text| text.contains("SHARED_ONLY_VALUE"))
                     })
                     .expect("the explicitly selected shared original is a candidate");
+                let shared = &candidates["context"][index];
+                assert_eq!(shared["ref"], format!("h{index}"));
+                assert_eq!(shared["excerpt"], captured["context"][index]["excerpt"]);
                 assert!(shared.get("source_event_ref").is_none());
-                (decision(&alpha, vec![shared["ref"].clone()]), false)
+                (
+                    decision(
+                        &task(&candidates, "OBJECTIVE A"),
+                        vec![shared["ref"].clone()],
+                    ),
+                    false,
+                )
             }
             12 => {
                 assert!(wire.to_string().contains("SHARED_ONLY_VALUE"));
@@ -327,12 +346,14 @@ fn tiny_progress_reads_keep_large_tool_result_exactly_recoverable() {
     let result_ref = refs[1].clone();
     let expected = original.clone();
     let source_ref = result_ref.clone();
-    let mut selected_task = String::new();
+    let selected_task = format!("task:{}", first_input_ref(root.path()));
     let server = paged_server(move |step, wire| match step {
         0 => {
             let candidates = selector_candidates(wire);
-            selected_task = candidates["tasks"][0]["ref"].as_str().unwrap().to_owned();
-            (decision(&selected_task, Vec::new()), false)
+            (
+                decision(candidates["tasks"][0]["ref"].as_str().unwrap(), Vec::new()),
+                false,
+            )
         }
         1 => {
             let calls = [

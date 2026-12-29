@@ -4,9 +4,25 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::domain::tools::{OutputStream, PendingOutputCapture};
-use serde_json::{Value, json};
+use serde::Serialize;
 
 pub(super) const OUTPUT_DRAIN_GRACE: Duration = Duration::from_millis(100);
+const PTY_WINDOW: usize = 32 * 1024;
+
+#[derive(Default)]
+struct PtyWindow {
+    prefix_end: usize,
+    bytes: Vec<u8>,
+}
+
+#[derive(Serialize)]
+pub(super) struct OutputSlice {
+    offset: u64,
+    next_offset: u64,
+    pub data: String,
+    truncated: bool,
+    pub read_error: Option<String>,
+}
 
 pub(super) struct BoundedText {
     pub text: String,
@@ -37,6 +53,9 @@ pub(super) fn bounded_text(bytes: &[u8], max_bytes: usize) -> BoundedText {
 /// binary streams cannot diverge in their incremental poll behavior.
 pub(super) struct CapturedOutput {
     bytes: Vec<u8>,
+    // A long-running terminal must still answer after the immutable capture
+    // prefix fills. Only PTYs have a volatile overflow window.
+    pty_tail: Option<PtyWindow>,
     limit: usize,
     truncated: bool,
     read_error: Option<String>,
@@ -49,12 +68,20 @@ impl CapturedOutput {
     pub(super) fn new(limit: usize) -> Self {
         Self {
             bytes: Vec::new(),
+            pty_tail: None,
             limit,
             truncated: false,
             read_error: None,
             sealed: false,
             observed_bytes: 0,
             eof: false,
+        }
+    }
+
+    pub(super) fn pty() -> Self {
+        Self {
+            pty_tail: Some(PtyWindow::default()),
+            ..Self::new(crate::domain::tools::MAX_CAPTURE_STREAM_BYTES)
         }
     }
 
@@ -66,7 +93,41 @@ impl CapturedOutput {
         let available = self.limit.saturating_sub(self.bytes.len());
         let captured = available.min(bytes.len());
         self.bytes.extend_from_slice(&bytes[..captured]);
+        if captured < bytes.len()
+            && let Some(tail) = &mut self.pty_tail
+        {
+            if !self.truncated {
+                // Carry a code point split by the immutable capture ceiling.
+                tail.prefix_end = valid_utf8_prefix(&self.bytes).map_or(self.bytes.len(), str::len);
+                tail.bytes.extend_from_slice(&self.bytes[tail.prefix_end..]);
+            }
+            tail.bytes.extend_from_slice(&bytes[captured..]);
+            if tail.bytes.len() > PTY_WINDOW {
+                let mut skip = tail.bytes.len() - PTY_WINDOW;
+                // Retain up to three extra bytes when the window splits a UTF-8 character.
+                let earliest = skip.saturating_sub(3);
+                while skip > earliest && tail.bytes[skip] & 0xc0 == 0x80 {
+                    skip -= 1;
+                }
+                tail.bytes.drain(..skip);
+            }
+        }
         self.truncated |= captured < bytes.len();
+    }
+
+    pub(super) fn observation(&self) -> (u64, Option<&str>) {
+        (self.observed_bytes, self.read_error.as_deref())
+    }
+
+    pub(super) fn pty_preview(&self) -> Vec<u8> {
+        let tail = &self.pty_tail.as_ref().expect("PTY capture").bytes;
+        if tail.len() >= PTY_WINDOW {
+            return tail[tail.len() - PTY_WINDOW..].to_vec();
+        }
+        let end = (self.observed_bytes - tail.len() as u64).min(self.bytes.len() as u64) as usize;
+        let mut preview = self.bytes[end.saturating_sub(PTY_WINDOW - tail.len())..end].to_vec();
+        preview.extend_from_slice(tail);
+        preview
     }
 
     pub(super) fn set_read_error(&mut self, error: impl Into<String>) {
@@ -134,62 +195,58 @@ impl CapturedOutput {
         &self,
         offset: u64,
         max_bytes: usize,
-    ) -> Result<Value, OffsetError> {
-        let offset = usize::try_from(offset).map_err(|_| OffsetError {
-            requested: offset,
-            available: self.bytes.len(),
-            reason: "offset_out_of_range",
-        })?;
-        let utf8_prefix = self.valid_utf8_prefix();
-        let available = utf8_prefix.unwrap_or(self.bytes.len());
+    ) -> Result<OutputSlice, OffsetError> {
+        let (bytes, base) = match &self.pty_tail {
+            Some(tail) if !tail.bytes.is_empty() && offset >= tail.prefix_end as u64 => {
+                (&tail.bytes, self.observed_bytes - tail.bytes.len() as u64)
+            }
+            _ => (&self.bytes, 0),
+        };
+        let utf8_prefix = valid_utf8_prefix(bytes);
+        let available = utf8_prefix.map_or(bytes.len(), str::len);
+        let requested = offset;
+        let offset = usize::try_from(requested.saturating_sub(base)).unwrap_or(usize::MAX);
         if offset > available {
             return Err(OffsetError {
-                requested: offset as u64,
-                available,
+                requested,
+                available: base + available as u64,
                 reason: "offset_out_of_range",
             });
         }
-        if let Some(valid_end) = utf8_prefix
-            && offset < valid_end
-            && let Ok(text) = std::str::from_utf8(&self.bytes[..valid_end])
-            && !text.is_char_boundary(offset)
-        {
+        if utf8_prefix.is_some_and(|text| !text.is_char_boundary(offset)) {
             return Err(OffsetError {
-                requested: offset as u64,
-                available,
+                requested,
+                available: base + available as u64,
                 reason: "offset_not_utf8_boundary",
             });
         }
         let mut end = available.min(offset.saturating_add(max_bytes));
-        if let Some(valid_end) = utf8_prefix {
-            let text =
-                std::str::from_utf8(&self.bytes[..valid_end]).expect("validated UTF8 prefix");
-            while end > offset && !text.is_char_boundary(end) {
-                end -= 1;
-            }
+        if let Some(text) = utf8_prefix {
+            end = text.floor_char_boundary(end);
         }
-        let data = bounded_text(&self.bytes[offset..end], max_bytes);
-        Ok(json!({
-            "offset": offset,
-            "next_offset": end,
-            "data": data.text,
-            "truncated": self.truncated || end < available || data.truncated,
-            "read_error": self.read_error,
-        }))
-    }
-
-    fn valid_utf8_prefix(&self) -> Option<usize> {
-        match std::str::from_utf8(&self.bytes) {
-            Ok(_) => Some(self.bytes.len()),
-            Err(error) if error.error_len().is_none() => Some(error.valid_up_to()),
-            Err(_) => None,
-        }
+        let data = bounded_text(&bytes[offset..end], max_bytes);
+        Ok(OutputSlice {
+            offset: base + offset as u64,
+            next_offset: base + end as u64,
+            data: data.text,
+            truncated: self.truncated || end < available || data.truncated,
+            read_error: self.read_error.clone(),
+        })
     }
 }
 
+fn valid_utf8_prefix(bytes: &[u8]) -> Option<&str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(error) if error.error_len().is_none() => Some(
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).expect("validated UTF-8 prefix"),
+        ),
+        Err(_) => None,
+    }
+}
 pub(super) struct OffsetError {
     pub(super) requested: u64,
-    pub(super) available: usize,
+    pub(super) available: u64,
     pub(super) reason: &'static str,
 }
 

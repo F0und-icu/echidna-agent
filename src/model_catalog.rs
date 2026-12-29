@@ -1,9 +1,9 @@
 //! Private, validated catalog data shared by explicit model-selection commands.
 //! Wire decoding and authentication remain inside their respective adapters.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub(crate) struct CatalogModel {
     pub(crate) slug: String,
     pub(crate) display_name: String,
@@ -25,7 +25,7 @@ pub(crate) struct CatalogModel {
     pub(crate) reasoning_levels_advertised: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub(crate) struct CatalogReasoningLevel {
     pub(crate) effort: String,
     pub(crate) description: String,

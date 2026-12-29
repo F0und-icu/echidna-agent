@@ -44,7 +44,67 @@
 这不会撤销已发生的操作，也不代表远端、后台或其他后代进程已停止。
 无法确认执行结果或无法保存记录时，仍会明确报错，不会自动重跑命令。
 
+### 查看命令回执
+
+在项目根目录中运行以下命令。用实际会话 ID 和调用 ID 替换占位符。
+
+```sh
+"$ECHIDNA_BIN" session commands SESSION_ID
+"$ECHIDNA_BIN" session commands SESSION_ID --call CALL_ID --json
+```
+
+历史视图按调用列出直接进程结果，批次按原顺序逐项显示。退出码 0 可以和输出截断同时出现。
+信号终止会显示信号编号，退出码为空。等待超时、未收到结果、已中断、已证实未启动分别展示。
+输出末行、提示符和静默时长都不能证明成功或等待输入。时间来自原始记录，重新查看不会刷新时间。
+
+JSON 视图版本为 `schema_revision: 2`。每行的 `call_end` 描述调用，`receipt_state` 区分保存、
+保存失败和缺少记录。调度前已明确取消或被拒绝的调用没有执行回执，标为 `not_applicable`，
+使用其结果事件证明未启动。`direct_process`、`exit_code`、`signal` 描述直接进程。`capture` 表示采集情况，
+`preview_truncated` 仅表示工具预览有省略。按 `scope_ref`、`call_id`、从 0 开始的 `child_index`、
+`receipt_ref` 和 `evidence_ref` 可定位到原项目的调用与证据，`observed_at` 为记录时间。
+
+查询只读，沿用原会话格式。旧记录缺少的事实保留为未知。无法写入原日志的新事实仅存入本机
+能力索引的独立审计表，删除该表会失去补充信息。停用视图无需重写日志。模型的工具参数和返回正文保持不变。
+## 在同一会话继续调试
+
+`run_command` 与 `run_commands` 仍是一次性执行。调试器、交互式解释器或需要保留当前环境的 Shell 由 Agent 在本会话中管理。通过 `tool_search` 搜索 `pty`。每个回合可以重新发现工具，同一运行时中的原进程继续保留。
+
+1. 先用 `list_ptys({})` 查找当前会话中的活动终端。用准确的 `pty_session_id` 继续操作。程序名、启动目录和 PID 只用于辨认，不能用来代替这个句柄。
+2. 仅在需要新进程时调用 `start_pty`。同一会话有其他工作时，按实际情况声明 `resources`。留空将占用全局执行资源，直到进程退出。
+3. 用 `poll_pty` 读取输出。保存返回的 `next_offset` 作为下一次的 `offset`。可设 `wait_ms` 为 0 到 5000，等待新输出或退出。以 `input_pty` 向原程序发送输入，提交一行时带换行符。程序需要时可用 `resize_pty` 调整尺寸。
+4. 操作结束后，让程序正常退出并再次查询结果，或用 `stop_pty` 结束原进程。停止回合与结束终端是独立操作。
+
+在 `poll_pty` 等待期间停止回合，会结束等待并记录最后一次观测，程序可以继续运行。Command Map 中，同一会话可保留调试进程，继续认领任务、提交和审核报告。普通命令和文件操作仍须遵守资源占用限制。
+
+原始输出仍按每个流最多 1 MiB 保留前缀。超出后，Agent 可继续读取最近约 32 KiB 的输出。若返回的 `offset` 大于请求值，中间已有输出移出缓存。Web 只显示当前会话的终端。更换浏览器标签页不影响进程。运行时已结束时，历史、检查点和 `/resume` 都不能让旧句柄重新生效。
+
+在 Unix 上，用 `start_pty({"argv":["sh","debug.sh"],"script_terminal":true})` 启动脚本后，脚本可调用一次 `"$ECHIDNA_BIN" terminal -- python3 -m pdb example.py`。第二个进程使用原启动目录和同一组已声明资源。两个终端的句柄、输入和输出偏移各自独立，最后一个进程退出后释放资源。返回的 `companion_id` 仅为预留编号。用 `list_ptys` 或实际轮询确认启动。入口在使用后或脚本退出时失效，无法接管已有系统终端。
+
+`input_pty` 的 `bytes_written` 只记录终端收到的字节数。在 macOS 上，运行时根据待读字节数分段写入长文本，给交互式编辑器留出处理时间。中断或超时后，前缀可能已经到达程序。先用 `poll_pty` 查看原进程的反应，再决定下一步。运行时不会自动重发。
+
+## 使用项目知识和重新规划
+
+配套的 Web 工作台从 Command Map 的报告、审核和原件生成 **Knowledge**。子任务可以在正常的 `report_submit` 中附带观察、事实、假设或问题。每条关联一项完整的验收条件。事实还要引用该项已提交的文件。主控审核后，假设仍然标为待验证。共享范围限于当前项目。
+
+主控在 `task_launch` 或 `task_advance` 的每个任务上选择 `context_mode`。默认 `shared` 使用本 Mission 的相关材料。`evidence_only` 在新 Session 里只引入原件。`independent` 在新 Session 里从当前任务和原始约束出发，不引入旧判断。`synthesis` 比较相互冲突的说法、适用条件和证据。同一尝试的后续交互沿用该尝试的 Session。已有进程留在原 Session，不能随任务转移。
+
+要复用其他 Mission 的资料，主控可用 `knowledge_search` 提交当前 `mission` 和 `query`，再将选定的 ID 放入任务的 `knowledge_refs`。`evidence_only` 只接受原件 ID，`independent` 不接受旧资料。综合比较时，正反双方一起占用六张卡的额度。未共享的假设留在原 Mission。选择模式与 `task_selection` 开关互相独立。
+
+在同一 Mission 内，报告可以附加 `condition` 描述适用条件。使用 `relation` 关联当前有效条目，`kind` 可选 `supports`、`refutes` 或 `invalidates`，`target` 填目标 ID。反驳保留两方。只有同一主题和版本、有文件依据的事实可以使条目失效。修订同类型、同主题、同版本的条目可改用 `supersedes`。审核通过后生效，旧记录可查。
+
+工作台每次最多提供 6 张知识卡。Chat 开启 **Context** 时可以从中选择，关闭时不自动检索。Command Map 默认使用显式关联，主控也可为单次任务开启语义选择。卡片保留版本、状态和来源编号。要核对原文，可对给出的 `knowledge:E-…` 调用 `context_read` 的 `read` 操作。文本摘录限前 8 KiB，二进制文件和截断部分请打开工作台中的原件。选择卡片只决定本轮参考哪些信息，不能证明内容为真或授予操作权限。
+
+同一输入的工具续接可以反复核对来源。下次输入时工作台重新确定范围。读取原件的工具调用和结果保留在历史中，后续选择不会自动带入这对记录。恢复会话也不会恢复读取资格。
+
+主控可以沿现有任务推进，或用 `task_advance` 的 `reframe: true` 和 `reason` 发布独立路线。此时 `reports` 可为空，引用的旧报告只解释判断改变的原因。原始目标、权限和正式验收条件继续生效，未决工作仍需明确处理。最终路径由 `mission_finish` 的逐项引用和实际依赖决定。
+
+若客户端会填入原生 `task_advance` 的所有字段，发布任务时用 `stop: null`，结束分支时用 `tasks: null`。同时指定两个动作会在执行前被拒绝。
+
 ## 压缩与请求预算
+
+`[runtime].task_selection` 控制 Chat 是否额外请求模型选择历史，默认开启。通过输入框旁的 **Context** 开关或在正常输入边界使用 `/model reload` 应用改动，不会关闭活动终端。关闭后，由本地逻辑保留当前输入、相关历史与约束，预算校验和压缩策略不变。
+
+Command Map 独立于 Chat 配置。主控可在 `task_launch`、`task_advance` 中的单个任务或给子会话的普通 `worker.send` 指令中指定 `task_selection: true`，仅为这条指令额外选择历史。新指令默认使用本地上下文，保持原 Session 和进程。
 
 可在模型配置中开启自动压缩，缺省关闭：
 

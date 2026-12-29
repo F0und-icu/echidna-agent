@@ -18,6 +18,8 @@ mod operation_time;
 mod output;
 mod process_identity;
 mod pty;
+#[cfg(unix)]
+pub(crate) use pty::open_script_terminal;
 mod read_output;
 mod research;
 mod resources;
@@ -32,6 +34,7 @@ pub(crate) use command::read_attested_input;
 pub(crate) use media::{
     MediaBinding, MediaBindings, MediaCredential, MediaObserver, MediaOperationEvent,
 };
+pub(crate) use pty::PtyView;
 pub(crate) use view_image::ViewImageToolInput;
 
 use std::collections::BTreeMap;
@@ -528,21 +531,18 @@ impl ToolExecutor for ToolRegistry {
                 }
             })
             .collect::<Vec<_>>();
-        observed.extend(
-            self.ptys
-                .live_processes()
-                .into_iter()
-                .map(|(pty_session_id, status)| {
-                    let resources = self
-                        .active_leases
-                        .resources_for(&ActiveProcessId::Pty(pty_session_id.clone()));
-                    LiveProcessObservation::Pty {
-                        pty_session_id,
-                        status,
-                        resources,
-                    }
-                }),
-        );
+        observed.extend(self.ptys.live_processes().into_iter().map(
+            |(pty_session_id, status, lease_owner)| {
+                let resources = self
+                    .active_leases
+                    .resources_for(&ActiveProcessId::Pty(lease_owner));
+                LiveProcessObservation::Pty {
+                    pty_session_id,
+                    status,
+                    resources,
+                }
+            },
+        ));
         Some(observed)
     }
     fn catalog(&self) -> Vec<ToolSpec> {
@@ -629,7 +629,9 @@ impl ToolExecutor for ToolRegistry {
                 .read()
                 .expect("tool catalog lock poisoned")
                 .get(&plan.call.name),
-            Some(RegisteredTool::Builtin(BuiltinTool::Command(_)))
+            Some(RegisteredTool::Builtin(
+                BuiltinTool::Command(_) | BuiltinTool::Pty(pty::Tool::Poll)
+            ))
         );
         let execution = self.execute_with_observer(plan, observer, cancellation.clone());
         if cooperative {
@@ -678,7 +680,7 @@ impl ToolRegistry {
                 return tool.execute(self, plan, observer, cancellation).await;
             }
             if !matches!(tool, BuiltinTool::Job(_) | BuiltinTool::Pty(_))
-                && let Some(conflict) = self.active_leases.conflicting(&plan)
+                && let Some(conflict) = self.active_leases.conflicting(tool, &plan)
             {
                 return Ok(active_resource_busy(plan, conflict));
             }
@@ -842,7 +844,7 @@ impl BuiltinTool {
             }
             Self::CommandMap(tool) => return tool.execute(registry, plan).await,
             Self::Job(tool) => tool.execute(registry, plan).await,
-            Self::Pty(tool) => tool.execute(registry, plan).await,
+            Self::Pty(tool) => tool.execute(registry, plan, cancellation).await,
             Self::Memory(tool) => tool.execute(registry, plan).await,
             Self::McpManagement(tool) => tool.execute(registry, plan).await,
             Self::Research(tool) => tool.execute(registry, plan).await,

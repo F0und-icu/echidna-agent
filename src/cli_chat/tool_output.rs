@@ -26,6 +26,7 @@ struct ActiveTool {
     started: Instant,
     deadline_ms: u64,
     commands: Vec<String>,
+    checkpoints: Vec<Option<String>>,
 }
 
 impl ActiveTool {
@@ -41,6 +42,18 @@ impl ActiveTool {
 impl ToolOutput {
     pub(super) fn started(&mut self, plan: &ToolExecutionPlan) {
         self.next += 1;
+        let commands: Vec<String> = if plan.call.name.as_str() == "run_commands" {
+            plan.call
+                .arguments
+                .get("commands")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|command| ContentView::preview(&command["argv"]))
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.active.insert(
             plan.call.call_id.clone(),
             ActiveTool {
@@ -48,18 +61,8 @@ impl ToolOutput {
                 name: escaped_text(plan.call.name.as_str()),
                 started: Instant::now(),
                 deadline_ms: plan.timeout_ms,
-                commands: if plan.call.name.as_str() == "run_commands" {
-                    plan.call
-                        .arguments
-                        .get("commands")
-                        .and_then(serde_json::Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .map(|command| ContentView::preview(&command["argv"]))
-                        .collect()
-                } else {
-                    Vec::new()
-                },
+                checkpoints: vec![None; commands.len()],
+                commands,
             },
         );
         self.sink.send(&plan.call.call_id, plan.call.name.as_str(), "started", None, format!(
@@ -72,8 +75,12 @@ impl ToolOutput {
     }
 
     // Invoked only after the real Session child Event has been appended.
-    pub(super) fn checkpointed(&mut self, checkpoint: &SubcommandCheckpoint) {
-        let Some(active) = self.active.get(&checkpoint.call_id) else {
+    pub(super) fn checkpointed(
+        &mut self,
+        checkpoint: &SubcommandCheckpoint,
+        at: &super::OccurredAt,
+    ) {
+        let Some(active) = self.active.get_mut(&checkpoint.call_id) else {
             return;
         };
         let status = match checkpoint.status {
@@ -81,6 +88,9 @@ impl ToolOutput {
             ToolResultStatus::Failed => "failed",
             ToolResultStatus::Cancelled => return,
         };
+        active.checkpoints[checkpoint.index as usize] = Some(
+            crate::cli_session::commands::checkpoint_summary(checkpoint, at),
+        );
         let command = active
             .commands
             .get(checkpoint.index as usize)
@@ -104,8 +114,24 @@ impl ToolOutput {
     }
 
     // Called only after the existing durable Receipt owner has succeeded.
-    pub(super) fn recorded(&mut self, outcome: &ToolExecutionOutcome, reused: bool) {
+    pub(super) fn recorded(
+        &mut self,
+        outcome: &ToolExecutionOutcome,
+        disposition: super::ReceiptRecordDisposition,
+    ) {
         let active = self.active.remove(&outcome.result.call_id);
+        let summary = match &disposition {
+            super::ReceiptRecordDisposition::Recorded(at)
+                if crate::cli_session::commands::is_command(outcome.result.tool_name.as_str()) =>
+            {
+                crate::cli_session::commands::live_summary(
+                    outcome,
+                    active.as_ref().map_or(&[], |a| a.checkpoints.as_slice()),
+                    at,
+                )
+            }
+            _ => String::new(),
+        };
         let timing = active.as_ref().map(ActiveTool::timing).unwrap_or_default();
         let number = active.map(|active| active.number).unwrap_or_else(|| {
             self.next += 1;
@@ -133,7 +159,7 @@ impl ToolOutput {
             .filter(|reason| !reason.trim().is_empty())
             .map(|reason| format!(" · reason {}", bounded_reason(reason)))
             .unwrap_or_default();
-        let reuse = if reused {
+        let reuse = if matches!(disposition, super::ReceiptRecordDisposition::Existing) {
             " · reused receipt (not executed again)"
         } else if outcome.receipt.cache_source.is_some() {
             " · cached result"
@@ -146,7 +172,7 @@ impl ToolOutput {
             "recorded",
             Some(outcome.receipt.status),
             format!(
-                "└ Tool #{number} · {} · {status}{reason}{reuse} · {timing}\n{}\n{}",
+                "└ Tool #{number} · {} · {status}{reason}{reuse} · {timing}\n{summary}{}\n{}",
                 escaped_text(outcome.result.tool_name.as_str()),
                 ContentView::preview(&outcome.result.output),
                 capture_hints(&outcome.receipt.output_captures)

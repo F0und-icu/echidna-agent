@@ -38,6 +38,7 @@ containing it and need a compatible newer binary.
 | `host_context` | `session_id`, `status` (`applied` or `rejected`), `message` and `revision` (BLAKE3 of the applied UTF-8 text or null on rejection). Applied includes unchanged text. The Session event records changes, while user History and model admission remain unchanged by this control. |
 | `model_reload` | `session_id`, `status` (`applied` or `rejected`), `message`, active primary `model` and nullable `reasoning_effort`, `vision_mode`, nullable dedicated `vision_model` and `vision_reasoning_effort`, `model_request_limit_per_turn` (0 means unlimited), `auto_compact`, nullable configured `compaction_reasoning_effort` and `task_selection_reasoning_effort`. Sorted arrays report `configured_mcp_servers` (active TOML IDs before project overrides), `mcp_servers` (connection IDs) and `mcp_tools` (local tool names). Both outcomes report the active values. Wait for the following `input.mode=task` before sending another command. |
 | `input` | `mode` is `task`, `processing` or `paste`. A task prompt with `active_processes: true` still owns Jobs or PTYs. Keep that child alive when switching views. A task prompt can carry `recovery` while normal task input is blocked. For `resume`, send `/resume` to rebuild the provider session. For `context`, inspect `/context` or request `/compact`. Neither operation replays the stopped task. Wait for the next task prompt without `recovery` before sending a new task. |
+| `pty` | A volatile read-only observation for this `session_id` and `pty_session_id`. Match the handle to the Session's recorded start. `program`, launch `cwd`, nullable `pid`, `status`, nullable `exit_code`, `exit_reason` and `read_error` describe the direct process. `active_processes` includes Jobs and PTYs. `data` is a base64 snapshot of the last up to 32768 bytes ending at `observed_bytes` (exclusive). Snapshots may overlap or have gaps. Updates are coalesced and may arrive between Turns. Discard live state when the Session changes or disconnects. No input, resize or replay action is implied. |
 | `input.mcp` | At each task prompt the child reports the servers loaded in this Chat, sorted by `name`. Each entry has `scope` (`session` or `project`), `active_version` (0 for inherited TOML), `enabled`, `transport` (`stdio` or `http`), `protocol_version`, `connection` (`ready`, `closed`, `unknown` or `disconnected`) and discovered `tool_count`. An empty array means no servers are loaded. Children predating Session registrations omit `scope` and report positive versions only for project entries. Earlier builds can omit the whole array. This observation performs no probe. Saved settings can differ from the active catalog. |
 | `assistant_delta` | Append `text` to the assistant's draft. Preserve embedded whitespace. |
 | `sample` | `role`, process-local `request_id` and `state` (`started`, `completed`, `rejected` or `interrupted`). Use the primary sample boundary to mark abandoned draft output. Completion here refers to the Provider stream. |
@@ -53,6 +54,20 @@ containing it and need a compatible newer binary.
 | `error` | A Chat failure, including startup errors after CLI argument parsing. `text` explains the failure. Once the writer flushes the record, the CLI reports it only on stdout. Fatal exits still return a nonzero code. Keep stderr available for CLI parsing and output failures. |
 
 The stream is a live display. Read it continuously. Regular output applies pipe backpressure. Tool previews share a bounded queue and can be skipped while execution proceeds. Use the existing Session export for a durable transcript.
+
+The `model_reload` record includes the Session default `task_selection`.
+Only an applied acknowledgement establishes a change for subsequent Chat
+inputs. Command Map always reports a false default. When `/agent` advertises
+`map_task_selection: true`, its JSONL host may start one selected instruction
+with `/paste --task-selection` and finish it with `/end`. Plain inputs and
+ordinary `/paste` use local continuation without a selector sample. The
+control line stays out of history. The choice ends with that input.
+
+On Unix a successful `start_pty` can reserve one `companion_id`. A matching
+`pty` event or successful companion poll/stop confirms the second process.
+The latter records `companion.parent`, `companion.program` and nullable
+`companion.pid`. Keep separate byte cursors. Never infer a live process
+from a reservation or from terminal text.
 
 At a completed idle boundary, `/model reload <absolute config path>` changes
 the configured model while retaining the Session and Agent. The candidate may

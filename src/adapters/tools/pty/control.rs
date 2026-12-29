@@ -1,5 +1,8 @@
 //! Poll, input, resize and stop controls for a live PTY session.
 
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -10,7 +13,7 @@ use crate::domain::tools::{
     PtySessionCompletion, PtySessionId, PtySessionStatus, ResourceKey, ToolExecutionOutcome,
     ToolExecutionPlan,
 };
-use crate::ports::tool::ToolExecutorError;
+use crate::ports::tool::{ToolCancellation, ToolExecutorError};
 
 use super::super::output::{OffsetError, lock_captured_output};
 use super::super::{decode_arguments, invalid_arguments, invalid_plan};
@@ -28,6 +31,8 @@ struct PollPtyArgs {
     pty_session_id: PtySessionId,
     #[serde(default)]
     offset: u64,
+    #[serde(default)]
+    wait_ms: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -50,6 +55,12 @@ pub(in crate::adapters::tools) fn normalize_poll(
 ) -> Result<(Value, Vec<ResourceKey>), ToolExecutorError> {
     let arguments: PollPtyArgs = decode_arguments("poll_pty", value)?;
     validate_session_id("poll_pty", &arguments.pty_session_id)?;
+    if arguments.wait_ms > 5000 {
+        return Err(invalid_arguments(
+            "poll_pty",
+            "wait_ms must be between 0 and 5000",
+        ));
+    }
     let session_id = arguments.pty_session_id.clone();
     Ok((
         serde_json::to_value(arguments).expect("PollPtyArgs serialization cannot fail"),
@@ -97,24 +108,44 @@ pub(in crate::adapters::tools) fn normalize_stop(
 pub(in crate::adapters::tools) async fn execute_poll(
     sessions: &PtySessions,
     plan: ToolExecutionPlan,
+    cancellation: ToolCancellation,
 ) -> ToolExecutionOutcome {
     let arguments: PollPtyArgs = match decode_arguments("poll_pty", plan.call.arguments.clone()) {
         Ok(arguments) => arguments,
         Err(error) => return invalid_plan(plan, error),
     };
-    let snapshot = {
-        let table = lock_table(&sessions.sessions);
-        let Some(session) = table.entries.get(&arguments.pty_session_id) else {
-            return unknown_session(plan, &arguments.pty_session_id);
+    let mut changes = sessions.changed.subscribe();
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(arguments.wait_ms);
+    let (snapshot, output) = loop {
+        let snapshot = {
+            let table = lock_table(&sessions.sessions);
+            let Some(session) = table.entries.get(&arguments.pty_session_id) else {
+                return unknown_session(plan, &arguments.pty_session_id);
+            };
+            (
+                session.status,
+                session.output.clone(),
+                session.completion.clone(),
+            )
         };
-        (
-            session.status,
-            session.output.clone(),
-            session.completion.clone(),
-        )
+        let output = lock_captured_output(&snapshot.1)
+            .slice_after_offset(arguments.offset, plan.output_policy.max_bytes);
+        if arguments.wait_ms == 0
+            || cancellation.is_cancelled()
+            || snapshot.2.is_some()
+            || !matches!(&output, Ok(data) if data.data.is_empty() && data.read_error.is_none())
+            || tokio::time::Instant::now() >= deadline
+        {
+            break (snapshot, output);
+        }
+        tokio::select! {
+            // Stop only the wait. Take a final observation to pair the read.
+            () = cancellation.wait() => {},
+            _ = tokio::time::sleep_until(deadline) => {},
+            _ = changes.changed() => {},
+        }
     };
-    let output = lock_captured_output(&snapshot.1)
-        .slice_after_offset(arguments.offset, plan.output_policy.max_bytes);
     match output {
         Ok(output) => {
             let mut outcome = ToolExecutionOutcome::succeeded(
@@ -126,6 +157,7 @@ pub(in crate::adapters::tools) async fn execute_poll(
                     "completion": snapshot.2,
                 }),
             );
+            record_companion(sessions, &arguments.pty_session_id, &mut outcome);
             if snapshot.2.is_some() {
                 outcome.pending_captures = terminal_captures(sessions, &arguments.pty_session_id);
             }
@@ -139,6 +171,17 @@ pub(in crate::adapters::tools) async fn execute_poll(
                 "output": offset_error_value(error),
             }),
         ),
+    }
+}
+
+// A script launch is asynchronous. Its parent receipt reserved the ID only.
+// Persist the program and process identity when the Agent observes it.
+fn record_companion(sessions: &PtySessions, id: &PtySessionId, outcome: &mut ToolExecutionOutcome) {
+    let table = lock_table(&sessions.sessions);
+    let entry = &table.entries[id];
+    if let Some(parent) = &entry.parent {
+        outcome.result.output["companion"] =
+            json!({"parent":parent,"program":entry.program,"pid":entry.pid});
     }
 }
 
@@ -163,12 +206,13 @@ fn terminal_captures(
 pub(in crate::adapters::tools) async fn execute_input(
     sessions: &PtySessions,
     plan: ToolExecutionPlan,
+    cancellation: ToolCancellation,
 ) -> ToolExecutionOutcome {
     let arguments: InputPtyArgs = match decode_arguments("input_pty", plan.call.arguments.clone()) {
         Ok(arguments) => arguments,
         Err(error) => return invalid_plan(plan, error),
     };
-    let writer = {
+    let handles = {
         let table = lock_table(&sessions.sessions);
         let Some(session) = table.entries.get(&arguments.pty_session_id) else {
             return unknown_session(plan, &arguments.pty_session_id);
@@ -176,34 +220,64 @@ pub(in crate::adapters::tools) async fn execute_input(
         if session.status != PtySessionStatus::Running {
             return not_running(plan, &arguments.pty_session_id, session.status);
         }
-        session.writer.clone()
+        session.writer.clone().zip(session.master.clone())
     };
-    let Some(writer) = writer else {
+    let Some((writer, _master)) = handles else {
         return ToolExecutionOutcome::failed(
             plan,
             "pty_input_closed",
             json!({"pty_session_id": arguments.pty_session_id, "error": "PTY input is closed"}),
         );
     };
-    let input = arguments.input.clone();
+    let input = arguments.input;
+    let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
     let write_result = tokio::task::spawn_blocking(move || {
         let mut writer = lock_writer(&writer);
-        std::io::Write::write_all(&mut *writer, input.as_bytes())?;
-        std::io::Write::flush(&mut *writer)
+        let mut written = 0;
+        while written < input.len() {
+            // Dropping the async wait does not stop a blocking writer.
+            if cancellation.is_cancelled() || Instant::now() >= deadline {
+                return Err((written, io::Error::other("PTY input interrupted")));
+            }
+            let next = &input.as_bytes()[written..];
+            #[cfg(target_os = "macos")]
+            let next = {
+                let chunk = &next[..next.len().min(256)];
+                if !(input.len() == 1 && chunk[0].is_ascii_control())
+                    && pending_input(&**lock_master(&_master)).map_err(|error| (written, error))?
+                        + chunk.len()
+                        > 512
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                chunk
+            };
+            match writer.write(next) {
+                Ok(0) => return Err((written, io::ErrorKind::WriteZero.into())),
+                Ok(count) => written += count,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err((written, e)),
+            }
+        }
+        writer
+            .flush()
+            .map(|()| written)
+            .map_err(|error| (written, error))
     })
     .await;
     match write_result {
-        Ok(Ok(())) => ToolExecutionOutcome::succeeded(
+        Ok(Ok(written)) => ToolExecutionOutcome::succeeded(
             plan,
             json!({
                 "pty_session_id": arguments.pty_session_id,
-                "bytes_written": arguments.input.len(),
+                "bytes_written": written,
             }),
         ),
-        Ok(Err(error)) => ToolExecutionOutcome::failed(
+        Ok(Err((written, error))) => ToolExecutionOutcome::failed(
             plan,
             "pty_input_failed",
-            json!({"pty_session_id": arguments.pty_session_id, "error": error.to_string()}),
+            json!({"pty_session_id": arguments.pty_session_id, "bytes_written": written, "error": error.to_string()}),
         ),
         Err(error) => ToolExecutionOutcome::failed(
             plan,
@@ -211,6 +285,22 @@ pub(in crate::adapters::tools) async fn execute_input(
             json!({"pty_session_id": arguments.pty_session_id, "error": error.to_string()}),
         ),
     }
+}
+
+// Darwin reports queued slave input on the master. A burst that fills its
+// 1024-byte queue can corrupt typeahead as a line editor switches modes.
+// Keep half free for edits and control input. Other kernels report output.
+#[cfg(target_os = "macos")]
+fn pending_input(master: &dyn portable_pty::MasterPty) -> io::Result<usize> {
+    let fd = master
+        .as_raw_fd()
+        .expect("native macOS PTY has a master fd");
+    let mut pending: libc::c_int = 0;
+    // SAFETY: the borrowed master owns fd and FIONREAD writes one C int.
+    if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut pending) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pending as usize)
 }
 
 pub(in crate::adapters::tools) async fn execute_resize(
@@ -304,6 +394,7 @@ pub(in crate::adapters::tools) async fn execute_stop(
     // the Tokio runtime; a natural completion may win this race, and the
     // supervisor remains the sole terminal publication authority.
     if let Some(killer) = killer {
+        sessions.changed.send_replace(());
         let _ = tokio::task::spawn_blocking(move || lock_killer(&killer).kill()).await;
     }
     let Some((status, completion)) =
@@ -364,6 +455,7 @@ fn terminal_outcome(
             "already_terminal": already_terminal,
         }),
     );
+    record_companion(sessions, session_id, &mut outcome);
     outcome.pending_captures = terminal_captures(sessions, session_id);
     outcome
 }

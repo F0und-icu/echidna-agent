@@ -108,6 +108,14 @@ pub(crate) struct ContextCandidate {
     pub(crate) known_scope: Option<UnitScope>,
 }
 
+impl ContextCandidate {
+    pub(crate) fn is_knowledge(&self) -> bool {
+        self.memory_ref
+            .as_deref()
+            .is_some_and(|id| id.starts_with("knowledge:"))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SourceRange {

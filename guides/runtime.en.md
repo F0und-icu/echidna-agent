@@ -48,7 +48,140 @@ Chat then returns to input or handles queued instructions. This does not undo ef
 or imply that remote, background or descendant processes have stopped. Unknown outcomes
 and persistence failures remain explicit errors; commands are not automatically replayed.
 
+### Inspect command receipts
+
+Run in the project directory, using IDs from the original Session.
+
+```sh
+"$ECHIDNA_BIN" session commands SESSION_ID
+"$ECHIDNA_BIN" session commands SESSION_ID --call CALL_ID --json
+```
+
+Each batch member has its own row in request order. A direct process can exit with
+code 0 and still have truncated output. Signal termination has a null exit code.
+A wait deadline alone leaves the process outcome unconfirmed. Only recorded facts
+can establish an interruption or a member that never started. A prompt, silence,
+or a line of output cannot establish success or a need for input.
+
+The read-only JSON projection uses `schema_revision: 2`. `call_end` describes the
+invocation. `receipt_state` distinguishes saved, save failed, and missing records.
+For a recorded cancellation or rejection before execution it is `not_applicable`.
+The pre-execution result and its timestamp establish that the process never started.
+`direct_process`, `exit_code`, and `signal` describe the immediate process.
+`capture` covers retained output. `preview_truncated` describes the tool preview.
+Use `scope_ref`, `call_id`, zero-based `child_index`, `receipt_ref`, and `evidence_ref`
+to locate the source. `observed_at` is the original observation time.
+
+Older logs are read without rewriting. A separate local audit table in the
+capability index supplements facts absent from the original schema. Removing that
+table loses those observations. Turning off this view requires no log migration.
+One-shot command arguments and model-visible results are unchanged.
+
+## Continue an interactive program in the same Session
+
+Use `tool_search` with `pty` for a debugger, REPL or shell that needs state across steps.
+Discover deferred tools again on a later Turn. The live Session keeps the same process.
+
+1. Call `list_ptys({})` first. Use the exact `pty_session_id`. The program, launch directory
+   and PID help identify the process but cannot substitute for its handle.
+2. Use `start_pty` only for a fresh process. Declare the actual `resources` for concurrent
+   work. Omitting them holds a global execution lease until the process exits.
+3. Read with `poll_pty`. Pass the previous `next_offset` as `offset` and optionally set
+   `wait_ms` from 0 to 5000 to wait for output or completion. Send input to that ID with
+   `input_pty`, including a newline to submit a line. Use `resize_pty` if needed.
+4. Exit the program and poll for completion, or use `stop_pty`. Stopping a Turn can
+   leave a terminal running.
+
+Stopping a Turn during `poll_pty` ends the wait and records a final observation.
+In Command Map, a Session can keep a debugger open while claiming tasks, submitting
+reports or reviewing them. Commands and file operations still respect resource leases.
+
+The immutable capture retains the first 1 MiB. Beyond that ceiling, a volatile window
+holds about 32 KiB of recent output. A returned `offset` greater than requested marks
+a gap. Web only observes the selected Session. Changing tabs leaves the process alone.
+After the runtime ends, history, checkpoints and `/resume` cannot revive an old handle.
+
+On Unix, start a local script with
+`start_pty({"argv":["sh","debug.sh"],"script_terminal":true})`.
+Inside that script, `"$ECHIDNA_BIN" terminal -- python3 -m pdb example.py`
+opens one additional Agent PTY in the original launch directory. Its process
+uses the launch's declared resources. Both processes have separate handles,
+input and byte offsets. The lease lasts through the last exit. The reserved
+`companion_id` alone does not prove the script opened the terminal. Check
+`list_ptys` or poll the exact handle. The launch grant expires on use or when
+the script exits. It cannot attach to an existing desktop terminal.
+
+`input_pty` reports the bytes written to the terminal. On macOS it paces
+long input against the pending queue so the line editor can catch up.
+An interruption or timeout can leave a prefix in the program. Inspect
+`poll_pty` before doing anything else. Echidna never resends the tail.
+
+## Using project knowledge and revisiting a plan
+
+The paired workbench builds **Knowledge** from Command Map reports, reviews
+and retained originals. A child can add observations, facts, hypotheses or
+questions to a normal `report_submit`. Each entry cites an exact check.
+Facts require an artifact cited by that check. Hypotheses remain unverified
+after review. Sharing stays within the project.
+
+For each task in `task_launch` or `task_advance` the commander chooses
+`context_mode`. The default `shared` follows links in this mission.
+`evidence_only` starts a fresh Session with original sources. Use
+`independent` to start fresh with the assignment and the user's contract
+without earlier findings. Both modes keep continuations of the same attempt.
+Live processes stay in the Session that started them. Use `synthesis` to
+compare conflicting accounts, their conditions and their sources.
+The separate `task_selection` switch controls semantic selection.
+
+To reuse material across missions, the commander can call `knowledge_search`
+with the current `mission` and a `query`, then supply selected IDs in the
+task's `knowledge_refs`. Use only original IDs for `evidence_only` and no
+references for `independent`. Both sides of a dispute count toward the same
+six cards in synthesis. Working hypotheses stay in their original mission.
+
+Add `condition` to describe applicability. A file-backed claim can cite a
+current entry in this mission via `relation` with a `target` ID and a `kind`
+of `supports`, `refutes` or `invalidates`. A refutation preserves both accounts.
+Invalidation requires a fact for the same subject and version. For a revision
+of the same kind, subject and version use `supersedes` instead. The review
+rechecks the target before applying the change. History remains available.
+
+The workbench offers at most six cards per input. Chat looks them up when
+**Context** is on. Command Map starts with explicit links and lets the
+commander request semantic selection for an individual assignment. Cards
+carry status, version and references. Use `context_read` with operation
+`read` and a supplied `knowledge:E-…` to check the original text. The
+excerpt covers up to 8 KiB. Open the retained original in the workbench
+for binary data or the rest of a long file. Selection establishes neither
+truth nor authority. A source can be checked repeatedly during that turn.
+The next input gets its own shortlist. The call and its source result stay
+in Session history and leave the automatic selection pool together.
+Resuming a Session does not reissue its read grants.
+
+The commander can extend the previous plan or publish an independent
+route using `task_advance` with `reframe: true` and a reason. In this case
+`reports` may be empty. Cited reports explain the change of judgment only.
+The original user goal, permissions and formal acceptance criteria still
+apply. Resolve outstanding work explicitly. The completion path follows
+the reports cited by `mission_finish` for each criterion and their actual
+dependencies. When a client fills every field of the native `task_advance`
+tool, send `stop: null` to publish tasks or `tasks: null` to close a branch.
+Two simultaneous actions are rejected before dispatch.
+
 ## Compaction and request budgets
+
+`[runtime].task_selection` controls Chat's extra model request to select history.
+It defaults to true. Set it to false for local continuation with the
+current input, applicable history, constraints and ordinary budget checks.
+The context window and compaction policy are independent. Apply a change
+with the workbench Context switch or `/model reload` at a normal input
+boundary. Running PTYs retain their handles.
+
+Command Map ignores the Chat switch. The commander may set
+`task_selection: true` on an individual task in `task_launch` or
+`task_advance`, or on a single ordinary `worker.send` to a child. Each new
+instruction defaults to local context. The choice preserves the Session and
+its running processes.
 
 Automatic compaction remains opt-in with `[runtime] auto_compact = true`. After
 a complete durable tool batch or completed Turn, fresh current context and

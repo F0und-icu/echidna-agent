@@ -1,5 +1,7 @@
 //! Direct operations for one JSONL Chat attached to its local Command Map.
 //! The host still owns reservations, execution attempts and report decisions.
+mod models;
+mod planning;
 use std::num::NonZeroU16;
 use std::sync::Mutex;
 
@@ -14,7 +16,7 @@ use super::{
 use crate::domain::events::StreamId;
 use crate::domain::memory::MemoryScope;
 use crate::domain::tools::{
-    COMMAND_MAP_VERSION, REPORT_SUBMIT, ResourceKey, ToolDeterminism, ToolEffect,
+    COMMAND_MAP_VERSION, MISSION_FINISH, REPORT_SUBMIT, ResourceKey, ToolDeterminism, ToolEffect,
     ToolExecutionOutcome, ToolExecutionPlan, ToolExposure, ToolName, ToolParallelism,
     ToolRetryPolicy, ToolSpec,
 };
@@ -24,6 +26,7 @@ pub(super) struct Binding {
     client: Client,
     url: String,
     actor: String,
+    isolated: bool,
     session: StreamId,
     wake: Mutex<Option<String>>,
 }
@@ -33,13 +36,28 @@ pub(super) enum Tool {
     Claim,
     Submit,
     Review,
+    Create,
+    Launch,
+    Advance,
+    Finish,
+    Preflight,
+    Recommend,
+    Apply,
+    Search,
 }
 
 impl ToolRegistry {
+    pub(crate) fn isolated_assignment(&self) -> bool {
+        self.command_map
+            .as_ref()
+            .is_some_and(|binding| binding.isolated)
+    }
+
     pub(crate) fn with_command_map(
         mut self,
         port: Option<NonZeroU16>,
         session: &StreamId,
+        isolated: bool,
     ) -> Result<Self, String> {
         let Some(port) = port else { return Ok(self) };
         let Some(MemoryScope::Agent { agent_id }) = &self.memory_scope else {
@@ -47,7 +65,17 @@ impl ToolRegistry {
         };
         let actor = agent_id.as_str();
         let controls: &[Tool] = if actor == "commander" {
-            &[Tool::Review]
+            &[
+                Tool::Create,
+                Tool::Launch,
+                Tool::Review,
+                Tool::Advance,
+                Tool::Finish,
+                Tool::Preflight,
+                Tool::Recommend,
+                Tool::Apply,
+                Tool::Search,
+            ]
         } else {
             &[Tool::Claim, Tool::Submit]
         };
@@ -70,6 +98,7 @@ impl ToolRegistry {
                 .map_err(|error| error.to_string())?,
             url: format!("http://127.0.0.1:{port}/api/missions/command"),
             actor: actor.to_owned(),
+            isolated,
             session: session.clone(),
             wake: Mutex::new(None),
         });
@@ -105,6 +134,51 @@ struct Submit {
     checks: Vec<Check>,
     artifacts: Vec<String>,
     limitations: Vec<String>,
+    knowledge: Option<Vec<Contribution>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Contribution {
+    kind: KnowledgeKind,
+    subject: String,
+    statement: String,
+    criterion: String,
+    version: Option<String>,
+    supersedes: Option<String>,
+    condition: Option<String>,
+    relation: Option<Relation>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Relation {
+    kind: RelationKind,
+    target: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RelationKind {
+    Supports,
+    Refutes,
+    Invalidates,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Search {
+    mission: String,
+    query: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum KnowledgeKind {
+    Observation,
+    Fact,
+    Hypothesis,
+    Question,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -144,6 +218,14 @@ impl Tool {
             Self::Claim => "task_claim",
             Self::Submit => REPORT_SUBMIT,
             Self::Review => "report_review",
+            Self::Create => "worker_create",
+            Self::Launch => "task_launch",
+            Self::Advance => "task_advance",
+            Self::Finish => MISSION_FINISH,
+            Self::Preflight => "model_preflight",
+            Self::Recommend => "model_recommend",
+            Self::Apply => "model_apply",
+            Self::Search => "knowledge_search",
         }
     }
 
@@ -152,12 +234,25 @@ impl Tool {
         let strings = json!({"type":"array","items":text});
         let decision = json!({"type":"string","enum":["accepted","returned"]});
         let (guide, input, output) = match self {
+            Self::Search => (
+                description(
+                    "looking for relevant reviewed project material beyond this mission",
+                    "the assignment needs a fresh independent judgment or the local evidence is sufficient",
+                    "the current mission ID and a short query about the subject or source",
+                    "up to six reviewed entries with IDs and cited originals for knowledge_refs. Check conditions and disputes",
+                    false,
+                ),
+                json!({"type":"object","properties":{"mission":text,"query":text},"required":["mission","query"],"additionalProperties":false}),
+                json!({"type":"object","properties":{"entries":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"id":text,"kind":text,"subject":text,"statement":text,"evidence":strings},"required":["id","kind","subject","statement","evidence"]}}},"required":["entries"]}),
+            ),
+            Self::Preflight | Self::Recommend | Self::Apply => models::schemas(self),
+            Self::Create | Self::Launch | Self::Advance | Self::Finish => planning::schemas(self),
             Self::Claim => (
                 description(
                     "a Command Map graph wake arrives. Call this FIRST with no arguments. The driver binds the current wake",
                     "an assignment already has an attempt or this wake has already been claimed",
                     "one direct call without reading files, help or the graph first. Work only on claimed:true. End on claimed:false",
-                    "the reserved task, attempt, Session, source project and any returned review, or a refusal reason",
+                    "the reserved task, mission contract, attempt, Session, source project and any returned review, or a refusal reason",
                     false,
                 ),
                 json!({"type":"object","properties":{},"required":[],"additionalProperties":false}),
@@ -165,8 +260,9 @@ impl Tool {
                     {"type":"object","properties":{"claimed":{"const":false},"reason":text},"required":["claimed","reason"]},
                     {"type":"object","properties":{"claimed":{"const":true},"attempt":text,"session":text,
                         "sourceProject":text,"controlContext":text,"correction":text,
+                        "missionContract":{"type":"object","properties":{"goal":text,"limits":text,"criteria":strings},"required":["goal","criteria"]},
                         "task":{"type":"object","properties":{"id":text,"mission":text,"worker":text,
-                            "title":text,"objective":text,"inputs":strings,"acceptance":strings,
+                            "title":text,"objective":text,"inputs":strings,"subjects":strings,"acceptance":strings,
                             "dependencies":strings,"resources":strings,"state":{"const":"running"}},
                             "required":["id","mission","worker","title","objective","inputs","acceptance","dependencies","resources","state"]}},
                      "required":["claimed","attempt","session","task","sourceProject","controlContext"]}
@@ -181,6 +277,15 @@ impl Tool {
                     false,
                 ),
                 json!({"type":"object","properties":{"attempt":text,"summary":text,"artifacts":strings,
+                    "knowledge":{"type":"array","maxItems":8,"description":"Optional reusable findings for review. Cite an exact check criterion. Facts require an artifact. Keep subject within 128 UTF-8 bytes and statement within 480.",
+                        "items":{"type":"object","properties":{"kind":{"enum":["observation","fact","hypothesis","question"],"type":"string"},
+                        "subject":text,"statement":text,"criterion":text,"version":{"type":"string","description":"Applicable version, up to 64 UTF-8 bytes."},
+                        "condition":{"type":"string","description":"Applicability condition, up to 128 UTF-8 bytes."},
+                        "relation":{"type":["object","null"],"properties":{"kind":{"type":"string","enum":["supports","refutes","invalidates"]},"target":text},
+                            "description":"Link to a reviewed entry in this mission with a file-backed check. Refutation keeps both. Only a fact can invalidate the same subject and version.",
+                            "required":["kind","target"],"additionalProperties":false},
+                        "supersedes":{"type":"string","description":"Instead of relation, correct a current reviewed ID of the same kind, subject and version in this mission."}},
+                        "required":["kind","subject","statement","criterion"],"additionalProperties":false}},
                     "limitations":strings,"checks":{"type":"array","minItems":1,"items":{"type":"object",
                         "properties":{"criterion":text,"result":{"type":"string","enum":["passed","failed","not_run"]},
                             "evidence":{"type":"array","minItems":1,"items":text}},
@@ -211,7 +316,10 @@ impl Tool {
             output,
             ToolParallelism::Serial,
             None,
-            ToolEffect::ExternalMutation,
+            match self {
+                Self::Preflight | Self::Recommend | Self::Search => ToolEffect::ReadOnly,
+                _ => ToolEffect::ExternalMutation,
+            },
             ToolRetryPolicy::NeverAutoRetry,
             ToolDeterminism::Nondeterministic,
             60_000,
@@ -245,8 +353,44 @@ impl Tool {
                 })?;
                 serde_json::to_value(wake)
             }
-            Self::Submit => serde_json::to_value(decode_arguments::<Submit>(self.name(), value)?),
+            Self::Submit => {
+                // Serde also accepts structs as tuples and unit enums as tagged
+                // objects. Each report object has a required string tag on the wire.
+                if value["checks"]
+                    .as_array()
+                    .is_some_and(|checks| checks.iter().any(|check| !check["result"].is_string()))
+                {
+                    return Err(invalid_arguments(
+                        self.name(),
+                        "Expected a check object with a string result.",
+                    ));
+                }
+                if value["knowledge"].as_array().is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        !entry["kind"].is_string()
+                            || !entry["relation"].is_null()
+                                && !entry["relation"]["kind"].is_string()
+                    })
+                }) {
+                    return Err(invalid_arguments(
+                        self.name(),
+                        "Expected knowledge and relation objects with a string kind.",
+                    ));
+                }
+                // The terminal checkpoint verifies the exact call in History.
+                // Validate it without collapsing explicit nulls into absent fields.
+                Submit::deserialize(&value)
+                    .map_err(|error| invalid_arguments(self.name(), error.to_string()))?;
+                return Ok((value, Vec::new()));
+            }
+            Self::Search => serde_json::to_value(decode_arguments::<Search>(self.name(), value)?),
             Self::Review => serde_json::to_value(decode_arguments::<Review>(self.name(), value)?),
+            Self::Create | Self::Launch | Self::Advance | Self::Finish => {
+                return Ok((planning::arguments(self, value)?, Vec::new()));
+            }
+            Self::Preflight | Self::Recommend | Self::Apply => {
+                return Ok((models::arguments(self, value)?, Vec::new()));
+            }
         };
         Ok((
             normalized.expect("Command arguments serialize as JSON"),
@@ -268,6 +412,14 @@ impl Tool {
             Self::Claim => "task.claim",
             Self::Submit => "report.submit",
             Self::Review => "report.review",
+            Self::Create => "worker.create",
+            Self::Launch => "task.launch",
+            Self::Advance => "task.advance",
+            Self::Finish => "mission.finish",
+            Self::Preflight => "model.preflight",
+            Self::Recommend => "model.recommend",
+            Self::Apply => "model.apply",
+            Self::Search => "knowledge.search",
         });
         command["actor"] = json!(binding.actor);
         command["native_session"] = json!(binding.session.as_str());
@@ -317,12 +469,41 @@ impl Tool {
                 Some(false) => result["reason"].is_string(),
                 None => false,
             },
-            Self::Submit => {
-                result["attempt"] == command["attempt"]
-                    && nonempty_id(&result["id"])
-                    && result["decision"] == "pending"
-            }
+            Self::Submit => crate::domain::tools::confirmed_report_submit(&command, &result),
             Self::Review => result["decision"] == command["decision"],
+            Self::Search => result["entries"].as_array().is_some_and(|rows| {
+                rows.len() <= 6
+                    && rows.iter().all(|row| {
+                        nonempty_id(&row["id"])
+                            && row["kind"].is_string()
+                            && row["subject"].is_string()
+                            && row["statement"].is_string()
+                            && row["evidence"].is_array()
+                    })
+            }),
+            Self::Create => nonempty_id(&result["id"]) && result["id"] == command["id"],
+            Self::Advance if command["stop"].is_string() => {
+                result["stop"] == command["stop"]
+                    && result["reports"] == command["reports"]
+                    && result["items"].as_array().is_some_and(|ids| {
+                        !ids.is_empty()
+                            && ids.iter().all(nonempty_id)
+                            && command["reports"]
+                                .as_array()
+                                .is_some_and(|reports| reports.len() == ids.len())
+                    })
+            }
+            Self::Launch | Self::Advance => result["published"].as_array().is_some_and(|ids| {
+                !ids.is_empty()
+                    && ids.iter().all(nonempty_id)
+                    && command["tasks"]
+                        .as_array()
+                        .is_some_and(|tasks| tasks.len() == ids.len())
+            }),
+            Self::Finish => crate::domain::tools::confirmed_mission_finish(&command, &result),
+            Self::Preflight | Self::Recommend | Self::Apply => {
+                models::confirmed(self, &command, &result)
+            }
         };
         if !matches {
             return Err(unknown(format!("unexpected result {result}")));

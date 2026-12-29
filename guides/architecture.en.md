@@ -39,6 +39,34 @@ request budgets, and recovery remain locally controlled. When configured, a seco
 provider follows a scoped auxiliary path within the same agent lifecycle. The runtime keeps
 one agent loop and one session authority.
 
+## Shared workbench knowledge
+
+The capability catalog describes models and tools. Projects retain reusable
+reviewed material and source versions. A mission owns its goals, permissions,
+criteria, questions and plan. Tasks submit checks and findings. Each Session
+owns its conversation and terminal processes. Reusing a worker in another
+mission starts a different work Session. The commander can cite project
+material explicitly. Reusable methods stay with the worker's identity and
+reviewed lessons.
+
+In Command Map, use **Task graph** for dependencies, **Knowledge graph**
+for evidence and **Reasoning map** for recorded changes of direction. The
+last view follows submitted reports, decisions and verification records.
+It does not collect private model reasoning.
+
+The task graph describes the work. The knowledge graph derives evidence,
+findings and open questions from the same project's reports, decisions
+and retained files. The workbench MissionStore owns provenance and
+revisions. Native task selection and context compilation reuse a limited
+set of cards for the current input. Only cards reach the selector. The
+executor can request an excerpt through `context_read`. Index maintenance
+requires no additional model process.
+
+Plans and findings can change. The user goal, permissions and formal
+criteria stay independent of optional cards. An alternative interpretation
+can start a new task with the rationale recorded separately from actual
+dependencies. [Using knowledge and revisiting a plan](runtime.en.md#using-project-knowledge-and-revisiting-a-plan)
+
 ## Design direction
 
 **Models propose methods. Tools execute them. Original records preserve the basis for review.**
