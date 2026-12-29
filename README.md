@@ -1,175 +1,178 @@
-<p align="center">
-  <a href="assets/readme-banner-still.png"><picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme-banner-still.png">
-    <img src="assets/readme-banner.gif" alt="Echidna — a configurable local Agent Harness. Shape the work. Keep the trail." width="100%">
-  </picture></a>
-</p>
+# Echidna Agent
 
-<p align="right"><sub>原创流程示意 · <a href="assets/readme-banner-still.png">静态封面</a> · <a href="assets/readme-visuals.md">图片来源与重建</a></sub></p>
+[English](README.en.md) · [快速开始](#快速开始) · [命令回执](#命令回执与终端) · [指南](#指南) · [更新日志](CHANGELOG.md)
 
-<p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
+Echidna 是用 Rust 编写的本地 Agent 运行时。你可以在终端里让 Agent 读项目、执行命令、调试程序，退出后再从保存的会话继续。用 Markdown 定义它的工作方法，用 TOML 选择模型和工具。CLI 可以独立运行，也可以接入 [Echidna Web](https://github.com/F0und-icu/echidna-web) 管理多条会话。
 
-<p align="center">
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#系统图">系统图</a> ·
-  <a href="#任务上下文">任务上下文</a> ·
-  <a href="#命令回执与终端">命令回执与终端</a> ·
-  <a href="CHANGELOG.md">更新日志</a> ·
-  <a href="#指南">指南</a>
-</p>
-
----
-
-Echidna 是面向个人使用的本地优先 Agent Harness，以 Rust 编写。内置漏洞研究定义，
-也支持用本地文件配置人格、工作范围和方法，适用于技术写作等任务。CLI 独立运行；
-可选 Web 工作台在 Harness 之外协调多个独立 Session。每个 Native Session 只有一个 AgentLoop。
-
-<a href="assets/capabilities.svg"><picture>
-  <source media="(max-width: 680px)" srcset="assets/capabilities-mobile.svg">
-  <img src="assets/capabilities.svg" width="100%" alt="能力图解：可编辑 Agent、工具、任务上下文、会话恢复、图像输入与可查记录。">
+<a href="assets/cli-receipt.png"><picture>
+  <source media="(max-width: 680px)" srcset="assets/cli-receipt-mobile.png">
+  <img src="assets/cli-receipt.png" width="100%" alt="终端中复查超时换算脚本，读取 Agent 已保存的命令回执。退出码为 0，输出采集完整。">
 </picture></a>
 
-项目文件、工具执行和会话记录保存在本地；若配置远端模型，所选请求内容会发送给该 Provider。
-工具按当前用户权限执行，Harness 不内置沙箱或执行确认层。
-
-| 想做什么 | 从哪里开始 |
-| --- | --- |
-| 选一个能看图或处理长文档的模型 | 用 [能力画像](guides/capabilities.md) 区分配置声明、服务观测和同条件下的核验结果。 |
-| 让多个会话排查同一个问题 | 在 [Command Map](#系统图) 里给出目标和验收条件，主控根据证据继续拆解或改换路线。 |
-| 复查一次命令，或继续上次的交互 | 在 [命令回执与终端](#命令回执与终端) 中区分已保存的结果与当前进程。 |
+同一份配置里的 `5`，旧版按秒解释，新版按毫秒解释。上图先在 Shell 里复核示例脚本，再查 Agent 之前那次执行的回执。两次执行有各自的结果。[截图与样例说明](assets/readme-visuals.md) · [在 Web 中查看这个问题的排查过程](https://github.com/F0und-icu/echidna-web#command-map)
 
 ## 快速开始
 
-### CLI + Web 工作台
+### 选一种安装方式
 
-在 macOS 或 Linux 上运行统一安装入口。它从公开源码构建并安装 `echidna` 与 `echidna-web`；
-首次安装需要 curl、Bash、Git、Rust/rustup、C 编译工具链、Node.js 22.16+ 和 npm。
-安装器不会安装系统依赖；macOS 使用 Command Line Tools，Linux 需要发行版的构建工具。
+**想先看看效果**，可以在 macOS 或 Linux 上安装 CLI 和 Web，启动无需账号的本地演示。准备好 curl、Bash、Git、Rust 和 rustup、C 编译工具、Node.js 22.16+ 及 npm。安装器从两个仓库的 `main` 构建，首次运行需要联网。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/F0und-icu/echidna-web/main/scripts/install.sh -o install-echidna.sh && bash install-echidna.sh
-```
-
-默认安装到 `~/.local/share/echidna-workbench`（遵循 `XDG_DATA_HOME`），命令位于 `~/.local/bin`。
-重跑安装器更新 CLI 和 Web。目录选项与版本固定见 [Web 安装指南](https://github.com/F0und-icu/echidna-web/blob/main/docs/guide.md#installation)。
-
-**离线演示**
-
-```sh
+curl -fsSL https://raw.githubusercontent.com/F0und-icu/echidna-web/main/scripts/install.sh -o install-echidna.sh
+bash install-echidna.sh
 "$HOME/.local/bin/echidna-web" --demo
 ```
 
-启动后打开[本地工作台](http://127.0.0.1:8765)。
+打开 [127.0.0.1:8765](http://127.0.0.1:8765)。CLI 会读取临时项目里的笔记，本机测试服务提供模型回复。按 `Ctrl+C` 退出并清理演示。安装目录、更新和固定版本见 [工作台安装指南](https://github.com/F0und-icu/echidna-web/blob/main/docs/guide.md#installation)。
 
-**连接项目**
-
-在新项目根目录先运行一次 `"$HOME/.local/bin/echidna" init`。已有项目沿用原目录和配置。
+**只用 CLI**，准备 Git、rustup 和系统编译工具，按下面的步骤从源码构建。仓库指定 Rust 1.93.1。以下命令在同一个终端中执行。
 
 ```sh
-"$HOME/.local/bin/echidna-web" --project /path/to/project --config /path/to/provider.toml
+git clone https://github.com/F0und-icu/echidna-agent.git
+cd echidna-agent
+cargo build --locked --release
+export PATH="$PWD/target/release:$PATH"
+echidna --version
 ```
 
-### 只用 CLI：v0.0.3 Release
+已用工作台安装器的用户可直接执行 `export PATH="$HOME/.local/bin:$PATH"`，从[配置模板](examples/README.md)下载需要的 TOML，跳过源码构建。
 
-以下为历史版本的预编译包。使用本文的能力画像、Agent 终端和任务图联动功能时，请从两个仓库的 `main` 一起构建。新版保存的会话可能需要新版 CLI 才能继续。
+### 连接模型
 
-从[最新 Release](https://github.com/F0und-icu/echidna-agent/releases/latest)下载；解压前校验
-[SHA256SUMS](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/SHA256SUMS)。
-
-| 平台 | 架构 | CLI 压缩包 |
-| --- | --- | --- |
-| macOS | arm64 | [下载](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/echidna-0.0.3-aarch64-apple-darwin.tar.gz) |
-| Linux | x86_64（glibc） | [下载](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/echidna-0.0.3-x86_64-unknown-linux-gnu.tar.gz) |
-| Windows | x86_64 | [下载](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/echidna-0.0.3-x86_64-pc-windows-msvc.tar.gz) |
-
-压缩包仅含 CLI。Windows 不支持订阅凭据存储、stdio MCP、Session 删除或 RSI 脚本发布；
-目录项同步也不可用，因此意外关机后的持久性尚未验证。Windows 也不支持上方 Web 安装器。
-Linux 构建于 Ubuntu 24.04，旧系统兼容性尚未验证。各平台启动冒烟不等于全部功能已验收。
-
-安装配置后，将 `ECHIDNA_BIN` 指向 CLI（例如安装器默认的 `~/.local/bin/echidna`，
-或 Release 解压出的文件）。`doctor` 只检查本地配置；提交 Chat 输入后才请求模型。
-示例配置使用 Responses。支持 API Key 的连接还可设置 `wire_api = "chat_completions"`，使用流式 Chat Completions。参见[接入指南](guides/setup.md)。
+从源码目录复制一份文本模型配置。如果已经下载模板或有现成配置，可跳过复制，直接将 `CONFIG` 设为该文件的绝对路径。配置存放在仓库外，启动时通过 `--config` 指定。
 
 ```sh
-ECHIDNA_BIN="$HOME/.local/bin/echidna"
-"$ECHIDNA_BIN" init
-"$ECHIDNA_BIN" --config /path/to/provider.toml doctor
-"$ECHIDNA_BIN" --config /path/to/provider.toml chat
+CONFIG="$HOME/.config/echidna/provider.toml"
+mkdir -p "$HOME/.config/echidna"
+cp -n examples/provider.toml "$CONFIG"
+chmod 600 "$CONFIG"
 ```
 
-## 图片与音频
+编辑 `"$CONFIG"`，填写服务的 `base_url`、`model` 和实际能力。按[密钥说明](guides/setup.md#环境变量与密钥)在当前终端导出模板引用的 `CYBER_AGENT_PRIMARY_API_KEY`。使用订阅时改用 [Codex](guides/setup.md#codex-兼容订阅登录) 或 [ChatGPT](guides/setup.md#chatgpt-订阅登录) 的模板和登录步骤。
 
-本源码版本支持在 Chat 中使用 `/image <路径>` 和 `/audio <路径>` 添加本地文件，
-并通过显式配置的 Provider 生成、编辑图片，合成语音或转写音频。Web 工作台可展示
-持久化的图片和音频；重新打开 Session 时继续使用原有 Artifact。
-
-使用 [Codex 订阅](guides/setup.md#codex-兼容订阅登录)时，在主连接的能力映射中设置
-`hosted_image_generation = true` 即可直接在 Chat 请求生图。订阅图片工具使用
-`gpt-image-2` 和当前订阅额度，无需另填 API Key 或 `hosted_image_model`。
-同时声明 `image_input = true` 可编辑已有图片。专用图片连接优先。
-
-媒体操作不会从模型名称自动推断。下面是在现有配置中添加的选择项示例；各 mapping
-须先按[配置模板](examples/README.md)定义完整字段，并仅声明对应模型实际支持的能力：
-
-```toml
-[agent_profiles.default.media]
-hosted_image_model = "your-hosted-image-model"  # primary mapping: hosted_image_generation = true
-hosted_image_quality = "low"                    # optional: auto, low, medium, high
-image_provider = "primary"
-image_model = "your-image-model"
-image_capability_mapping = "image-mapping"      # image_generation and/or image_edit
-speech_provider = "primary"
-speech_model = "your-speech-model"
-speech_capability_mapping = "speech-mapping"    # speech_generation = true
-transcription_provider = "primary"
-transcription_model = "your-transcription-model"
-transcription_capability_mapping = "audio-mapping" # audio_transcription = true
+```sh
+echidna --config "$CONFIG" doctor
 ```
 
-可只填写需要的操作。独立图片、语音和转写端点使用所选 Provider 的 API Key，
-订阅连接不自动获得这些端点能力；实际模型、格式与权限以服务方支持为准。
-专用图片输出支持 PNG/JPEG，语音支持 MP3、WAV、Opus、AAC 和 FLAC。请求记录显示
-实际返回的用量；服务方未返回时不会当作零。生成图片单文件限 32 MiB，本地音频
-输入限 25 MiB，音频格式需与扩展名相符。以上能力以本源码版本为准，已发布的
-v0.0.3 二进制不包含本次更改。
-旧版程序无法读取新的媒体事件；包含这些事件的 Session 不应使用旧版恢复。
+看到 `"status": "ready"` 表示本地配置通过检查。`doctor` 不读取环境变量里的密钥，也不向模型或 MCP 服务发请求。首次提交任务时再核对服务响应。
 
-## 系统图
+### 让 Agent 写一条迁移说明
 
-独立 CLI 从一个 Session 开始。需要时，Web 可在进程外用共享任务图协调多个子 Session；
-Provider 配置可复用，而每个 Session 单独绑定 Agent 定义、上下文和历史。
+下面用新目录试跑。`init` 创建项目记录，`agent init` 从技术写作模板生成可编辑的 Agent。`agent check` 在本地检查定义、工具和静态上下文预算。
 
-例如排查月末账差，主控可以让一个会话独立核账，另一个会话实现对账工具。
-如果去重后仍有差异，主控可以沿用已验收的结果检查退款，也可以让新会话从原始流水重新判断。
-改换路线时，用户给定的目标、权限和验收条件始终保留。
+```sh
+PROJECT=$(mktemp -d)
+cd "$PROJECT"
+echidna init
+printf '%s\n' 'SDK 1: timeout is in seconds.' 'SDK 2: timeout is in milliseconds.' > notes.txt
+echidna agent init ./my-agent --id my-writer --from technical-writing
+echidna --config "$CONFIG" agent check ./my-agent
+echidna --config "$CONFIG" chat --agent ./my-agent
+```
 
-| 阶段 | Command Map 的原生工具 |
-| --- | --- |
-| 选模 | 主控通过 `model_preflight`、`model_recommend` 比较输入类型、上下文和渠道状态，用 `model_apply` 为子会话应用并回读配置。 |
-| 派工 | 主控用 `worker_create` 和 `task_launch` 建立首批任务。子会话用无参数的 `task_claim` 原子认领当前任务。 |
-| 复核 | 子会话用 `report_submit` 提交检查与证据。主控用 `report_review` 通过或退回，用 `task_advance` 继续、转向或结束分支。 |
-| 验收 | 主控用 `mission_finish` 将每项验收条件关联到已接受的报告。单独提交报告或最终答复并收到匹配的成功回执后，当前回合直接结束。 |
+在 `you>` 提示符后输入下面这段话。这里会使用你配置的模型。
 
-这些工具由 Web 通过本机协调端口提供给相应角色。普通 Chat 可使用 `/capabilities` 离线查看项目画像。画像会区分模型声明、最近观测和未知项。选模时可以查询服务目录，实际推理结果仍需单独核实。
+> 读取 notes.txt，给维护者写一条 SDK 升级提示。原先的超时设置是 5 秒，请写出新版的等价值，注明单位，并列出还没有实际验证的部分。
 
-[![Echidna 架构：可选 Web 协调器连接独立 Native Sessions，每个 Session 各有一个 AgentLoop。](assets/architecture-overview.svg)](assets/architecture-overview.svg)
+可以核对回答是否写明 **5000 毫秒**。这一步只要求读文档和换算。要证明某个 SDK 的实际行为，还需要运行对应版本的程序。
 
-## 任务上下文
+输入 `/exit` 回到 Shell。在同一项目目录中列出会话，再打开最近一条。
 
-Chat 输入框旁的 **Context** 控制是否额外请求模型挑选历史，默认开启。关闭后由本地逻辑保留当前输入、相关历史和约束，同一会话仍可继续工作。CLI 可在配置的 `[runtime]` 中设置 `task_selection`。
+```sh
+echidna session list
+echidna --config "$CONFIG" chat --resume latest
+```
 
-Command Map 默认按任务关联提供材料。主控可为单条指令开启 `task_selection`，并单独选择共享上下文、仅看原件、独立判断或综合比较。每个 Mission 保留自己的问题和判断。跨 Mission 引用须从项目库明确选取已审核材料。详见[项目知识与重新规划](guides/runtime.md#使用项目知识和重新规划)。
-
-[![自动任务上下文：本地检索、有界选择与纠正、上下文编译和完整 Session 历史。](assets/task-context-flow.svg)](assets/task-context-flow.svg)
+临时项目路径保存在当前 Shell 的 `$PROJECT` 中。长期使用时，在自己的项目根目录初始化一次即可。新项目使用 `.echidna/`。工具以当前系统账号运行，运行时没有内置沙箱或逐次执行确认。使用远程模型时，选入请求的内容会发送给相应服务。
 
 ## 命令回执与终端
 
-在项目目录执行 `echidna session commands SESSION_ID --json`，可分别核对调用结束原因、直接进程结果、输出是否截断和原始记录时间。批量命令逐项展示，缺失的结果保留为未知。
+**复查已经执行的命令。** 在使用过 `run_command` 或 `run_commands` 的项目中，从 `echidna session list` 复制会话 ID，替换下面的 `SESSION_ID`。上面的写作模板默认只需要文件工具，读笔记不会产生 Shell 回执。
 
-需要跨回合保留解释器或调试进程时，Agent 可用 `list_ptys` 找到当前会话持有的终端。Unix 脚本可在启用 `script_terminal` 后请求一个配套终端。Web 只展示所选会话的终端，切换页面不会结束进程。原运行时退出后，查看历史或 `/resume` 都无法恢复进程内存。详见[持续交互](guides/runtime.md#在同一会话继续调试)。
+```sh
+echidna session commands SESSION_ID
+echidna session commands SESSION_ID --json
+```
+
+| 想知道什么 | 看哪些字段 |
+| --- | --- |
+| 调用怎么结束，结果存下来了没有？ | `call_end` 与 `receipt_state` 分别描述调用和保存结果。 |
+| 直接进程怎么退出？ | `direct_process`、`exit_code`、`signal`。信号终止可以没有数字退出码，缺失记录保持未知。 |
+| 输出完整吗？ | `capture` 记录采集情况。退出码为 `0` 时，输出仍可能截断。`preview_truncated` 只描述预览。 |
+| 这条记录对应哪一次执行？ | 用 `call_id`、`child_index` 和 `evidence_ref` 定位原始记录。`observed_at` 保留当时的时间。 |
+
+批次按原顺序逐项显示。停止当前回合会中断直接持有的命令，已写的文件不会自动撤销，后台进程需要另行确认。查看历史或恢复会话都不会重跑这些命令。[回执字段与中断行为](guides/runtime.md#查看命令回执)
+
+**继续仍在运行的程序。** 需要保留解释器变量或调试断点时，Agent 可以用 `list_ptys` 找回当前会话持有的终端，沿用原句柄读写。启用 `script_terminal` 的 Unix 脚本还可以请求一个配套终端。Web 只读显示这两个窗口。切换页面不会结束进程，原运行时退出后，`/resume` 无法恢复进程内存。[持续交互与分屏](guides/runtime.md#在同一会话继续调试)
+
+## 任务上下文
+
+一条会话可以先写迁移说明，再讨论测试，最后回到原文。Echidna 保留会话历史，每次为当前输入选择相关材料和必要约束。
+
+- **继续旧任务** 时，默认由本地检索找候选，再由主模型单独判断哪些历史相关。将 `[runtime]` 下的 `task_selection` 设为 `false` 可关闭额外请求。Web 的 **Context** 开关按 Chat 保存。
+- **接近窗口上限** 时，用 `/context` 查看本地预算估算。`/compact` 会请求模型生成交接摘要，消耗模型额度。
+- **遇到可恢复的停止** 时，在当前 Chat 输入 `/resume` 重建模型会话。已经退出 CLI 时用 `chat --resume latest`，也可指定会话 ID。
+
+[上下文选择过程](guides/task-context.md) · [压缩与请求预算](guides/runtime.md#压缩与请求预算) · [导出会话](guides/runtime.md#导出与诊断)
+
+## 接入模型和工具
+
+| 需要什么 | 做法 |
+| --- | --- |
+| 更换 Agent 的工作方式 | 修改 `persona.md`、`work.md` 和 `methods/`，在 `agent.toml` 中声明工具和记忆范围。未指定外部定义时使用内置研究 Agent。[Agent 定义](guides/agents.md) |
+| 接入第三方模型 | API Key 连接支持 Responses 和流式 Chat Completions。按服务实际支持填写工具调用、输入类型与上下文窗口。[配置说明](guides/setup.md#2-配置模型) |
+| 查模型是否适合任务 | 在 Chat 输入 `/capabilities`，或运行 `echidna --config "$CONFIG" capabilities`。配置声明、目录信息和有时效的服务观测分别展示。查询本身不发起试推理。[能力画像](guides/capabilities.md) |
+| 添加 MCP 工具 | 在 Chat 里让 Agent 注册、测试、热重载并列出工具。`session` 只在当前会话生效，`project` 在项目内共享。[HTTP 和本地 stdio MCP](guides/setup.md#项目内管理-mcp) |
+
+### 图片与音频
+
+在 Chat 中用 `/image PATH` 和 `/audio PATH` 为下一轮附加文件。图片可交给[主模型](examples/provider-multimodal.toml)或[独立视觉模型](examples/provider-text-vision.toml)。生成、编辑、语音合成和转写各自需要相应的服务能力。
+
+使用 Codex 订阅时，在主连接的能力映射中声明 `hosted_image_generation = true`，可按订阅额度使用内置的 `gpt-image-2`。编辑原图还需 `image_input = true`。已配置的专用图片连接优先。
+
+<details>
+<summary>配置专用媒体连接</summary>
+
+从[完整模板](examples/README.md)开始，先定义所用的 Provider 和能力映射，再按需填写下面的选择项。专用端点使用对应服务的 API Key。将示例名称替换为配置中的实际值。
+
+```toml
+[agent_profiles.default.media]
+image_provider = "primary"
+image_model = "your-image-model"
+image_capability_mapping = "image-mapping"
+speech_provider = "primary"
+speech_model = "your-speech-model"
+speech_capability_mapping = "speech-mapping"
+transcription_provider = "primary"
+transcription_model = "your-transcription-model"
+transcription_capability_mapping = "audio-mapping"
+```
+
+专用映射分别声明 `image_generation` 或 `image_edit`、`speech_generation`、`audio_transcription`。支持托管生图的 API Key 连接可设置 `hosted_image_model` 和 `hosted_image_quality`。生成图片单文件上限 32 MiB，本地音频输入上限 25 MiB。
+
+</details>
+
+## 系统图
+
+一个原生会话绑定一个 Agent 定义，运行一个 AgentLoop。模型请求、工具调用、执行回执和检查点由该会话管理。需要多条会话协作时，[Web 工作台](https://github.com/F0und-icu/echidna-web) 在运行时之外维护任务图。
+
+[![Web 协调主控和子会话。每个原生会话有独立的 Agent 定义、上下文、工具和检查点。](assets/architecture-overview.svg)](assets/architecture-overview.svg)
+
+在 **Command Map** 中，主控可以先用 `model_preflight`、`model_recommend`、`model_apply` 检查和设置子会话模型。应用成功只确认配置生效。子会话通过 `task_claim` 原子认领任务，以 `report_submit` 交回证据。主控审核后可以用 `task_advance` 追加验证或重新判断问题，最终用 `mission_finish` 将每条验收条件关联到已接受的报告。
+
+同一 Mission 的子任务共享知识图。主控可以沿用已有结果、只提供原件、安排独立判断或对照冲突证据。跨 Mission 复用需明确选择已审核资料。改变路线时保留用户目标、权限和正式验收条件。[项目知识与重新规划](guides/runtime.md#使用项目知识和重新规划)
 
 ## 指南
 
-[配置与接入](guides/setup.md) · [Agent 定义](guides/agents.md) · [任务上下文](guides/task-context.md) ·
-[日常使用](guides/runtime.md) · [架构与开发](guides/architecture.md) ·
-[能力画像与选模](guides/capabilities.md) · [配置模板](examples/README.md) · [更新日志](CHANGELOG.md)
+[接入与登录](guides/setup.md) · [Agent 定义](guides/agents.md) · [日常操作](guides/runtime.md) · [JSONL 客户端示例](guides/chat-events.md) · [架构与开发](guides/architecture.md) · [反馈问题](https://github.com/F0und-icu/echidna-agent/issues)
+
+<details>
+<summary>历史 CLI 下载与兼容性</summary>
+
+[v0.0.3](https://github.com/F0und-icu/echidna-agent/releases/tag/v0.0.3) 预编译包只包含当时的 CLI。本文介绍的新版能力、媒体记录和会话终端需要当前源码。升级时配套更新 CLI 与 Web。不要用旧版恢复包含新事件的会话。
+
+[macOS arm64](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/echidna-0.0.3-aarch64-apple-darwin.tar.gz) · [Linux x86_64](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/echidna-0.0.3-x86_64-unknown-linux-gnu.tar.gz) · [Windows x86_64](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/echidna-0.0.3-x86_64-pc-windows-msvc.tar.gz) · [SHA256SUMS](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/SHA256SUMS)
+
+Linux 包在 Ubuntu 24.04 上构建，更早的系统尚未验证。Windows 版缺少订阅凭据存储、stdio MCP、会话删除、RSI 脚本发布和目录项同步，意外断电后的持久性尚未验证。工作台安装器支持 macOS 和 Linux。
+
+</details>
