@@ -65,7 +65,10 @@ impl TaskContextRuntime<'_> {
         self
     }
     fn current_memory(&self) -> Result<Vec<crate::domain::session::TaskMemoryDocument>, ChatError> {
-        Ok(super::context::load_task_memory(
+        if self.session.isolation().is_some() {
+            return Ok(self.session.knowledge()?.cards().collect());
+        }
+        let mut documents = super::context::load_task_memory(
             &self.session.project,
             &self.session.binding,
             &mut *self
@@ -73,7 +76,9 @@ impl TaskContextRuntime<'_> {
                 .memory_cache
                 .lock()
                 .map_err(|_| std::io::Error::other("Memory cache lock poisoned"))?,
-        )?)
+        )?;
+        documents.extend(self.session.knowledge()?.cards());
+        Ok(documents)
     }
     pub(super) fn restore_after_resume<Provider: crate::ports::model::ModelProvider + ?Sized>(
         &self,
@@ -783,6 +788,7 @@ impl TaskContextStage for TaskContextRuntime<'_> {
                     expansion: cached.capture.expansion.clone(),
                 };
                 self.verify_source(&prepared, store)?;
+                let measure = self.diagnostic && selection.refresh_of.is_none();
                 let sequence = store.next_sequence()?;
                 let event = SessionEvent::TaskContextSelected { selection }.into_envelope(
                     event_id(
@@ -798,6 +804,40 @@ impl TaskContextStage for TaskContextRuntime<'_> {
                 projection
                     .append(store, event)
                     .map_err(ChatError::from_session_append)?;
+                if measure && let Some(stream) = crate::chat_display::JsonLines::current() {
+                    let (_, adopted) = projection
+                        .state()
+                        .latest_task_context_selection()
+                        .ok_or(AgentLoopError::ContextStateMismatch)?;
+                    let mut offered = 0;
+                    let mut offered_bytes = 0;
+                    let mut selected = 0;
+                    let mut selected_bytes = 0;
+                    for row in &cached.capture.memory {
+                        if let crate::domain::session::TaskMemoryDocument::Knowledge {
+                            content,
+                            ..
+                        } = row
+                        {
+                            offered += 1;
+                            offered_bytes += content.len();
+                            if adopted.selected_memory.contains(&row.reference()) {
+                                selected += 1;
+                                selected_bytes += content.len();
+                            }
+                        }
+                    }
+                    if offered > 0 {
+                        // The selection is already durable. Report measurements
+                        // through the counted diagnostic channel, outside its result.
+                        stream.preview(crate::chat_display::Event::KnowledgeSelection {
+                            offered,
+                            selected,
+                            offered_bytes,
+                            selected_bytes,
+                        });
+                    }
+                }
                 Ok(())
             })
             .map_err(stage_error)

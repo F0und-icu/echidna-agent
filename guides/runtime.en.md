@@ -111,6 +111,63 @@ input and byte offsets. The lease lasts through the last exit. The reserved
 `list_ptys` or poll the exact handle. The launch grant expires on use or when
 the script exits. It cannot attach to an existing desktop terminal.
 
+`input_pty` reports the bytes written to the terminal. On macOS it paces
+long input against the pending queue so the line editor can catch up.
+An interruption or timeout can leave a prefix in the program. Inspect
+`poll_pty` before doing anything else. Echidna never resends the tail.
+
+## Using project knowledge and revisiting a plan
+
+The paired workbench builds **Knowledge** from Command Map reports, reviews
+and retained originals. A child can add observations, facts, hypotheses or
+questions to a normal `report_submit`. Each entry cites an exact check.
+Facts require an artifact cited by that check. Hypotheses remain unverified
+after review. Sharing stays within the project.
+
+For each task in `task_launch` or `task_advance` the commander chooses
+`context_mode`. The default `shared` follows links in this mission.
+`evidence_only` starts a fresh Session with original sources. Use
+`independent` to start fresh with the assignment and the user's contract
+without earlier findings. Both modes keep continuations of the same attempt.
+Live processes stay in the Session that started them. Use `synthesis` to
+compare conflicting accounts, their conditions and their sources.
+The separate `task_selection` switch controls semantic selection.
+
+To reuse material across missions, the commander can call `knowledge_search`
+with the current `mission` and a `query`, then supply selected IDs in the
+task's `knowledge_refs`. Use only original IDs for `evidence_only` and no
+references for `independent`. Both sides of a dispute count toward the same
+six cards in synthesis. Working hypotheses stay in their original mission.
+
+Add `condition` to describe applicability. A file-backed claim can cite a
+current entry in this mission via `relation` with a `target` ID and a `kind`
+of `supports`, `refutes` or `invalidates`. A refutation preserves both accounts.
+Invalidation requires a fact for the same subject and version. For a revision
+of the same kind, subject and version use `supersedes` instead. The review
+rechecks the target before applying the change. History remains available.
+
+The workbench offers at most six cards per input. Chat looks them up when
+**Context** is on. Command Map starts with explicit links and lets the
+commander request semantic selection for an individual assignment. Cards
+carry status, version and references. Use `context_read` with operation
+`read` and a supplied `knowledge:E-…` to check the original text. The
+excerpt covers up to 8 KiB. Open the retained original in the workbench
+for binary data or the rest of a long file. Selection establishes neither
+truth nor authority. A source can be checked repeatedly during that turn.
+The next input gets its own shortlist. The call and its source result stay
+in Session history and leave the automatic selection pool together.
+Resuming a Session does not reissue its read grants.
+
+The commander can extend the previous plan or publish an independent
+route using `task_advance` with `reframe: true` and a reason. In this case
+`reports` may be empty. Cited reports explain the change of judgment only.
+The original user goal, permissions and formal acceptance criteria still
+apply. Resolve outstanding work explicitly. The completion path follows
+the reports cited by `mission_finish` for each criterion and their actual
+dependencies. When a client fills every field of the native `task_advance`
+tool, send `stop: null` to publish tasks or `tasks: null` to close a branch.
+Two simultaneous actions are rejected before dispatch.
+
 ## Compaction and request budgets
 
 `[runtime].task_selection` controls Chat's extra model request to select history.

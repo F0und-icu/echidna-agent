@@ -18,11 +18,14 @@ pub(crate) fn terminal_report(batch: &[ContentItem]) -> Option<(&ToolCall, &Tool
     let (ContentItem::ToolResult { result }, output) = batch.split_last()? else {
         return None;
     };
-    if !matches!(result.tool_name.as_str(), REPORT_SUBMIT | MISSION_FINISH)
-        || result.status != ToolResultStatus::Succeeded
-    {
+    if result.status != ToolResultStatus::Succeeded {
         return None;
     }
+    let confirm = match result.tool_name.as_str() {
+        REPORT_SUBMIT => super::tools::confirmed_report_submit,
+        MISSION_FINISH => super::tools::confirmed_mission_finish,
+        _ => return None,
+    };
     let mut calls = output.iter().filter_map(|item| match item {
         ContentItem::ToolCall { call } => Some(call),
         _ => None,
@@ -31,12 +34,7 @@ pub(crate) fn terminal_report(batch: &[ContentItem]) -> Option<(&ToolCall, &Tool
     if call.name != result.tool_name || call.call_id != result.call_id || calls.next().is_some() {
         return None;
     }
-    if call.name.as_str() == MISSION_FINISH
-        && !super::tools::confirmed_mission_finish(&call.arguments, &result.output)
-    {
-        return None;
-    }
-    Some((call, result))
+    confirm(&call.arguments, &result.output).then_some((call, result))
 }
 
 pub(crate) fn report_submission_spec<'a>(

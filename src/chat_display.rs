@@ -151,6 +151,12 @@ pub(crate) enum Event<'a> {
         stage_ms: u128,
         turn_ms: u128,
     },
+    KnowledgeSelection {
+        offered: usize,
+        selected: usize,
+        offered_bytes: usize,
+        selected_bytes: usize,
+    },
     Error {
         text: &'a str,
     },

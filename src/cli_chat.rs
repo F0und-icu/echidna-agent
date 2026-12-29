@@ -27,6 +27,7 @@ mod definition;
 mod evolution;
 mod improvement;
 mod input;
+mod knowledge;
 mod memory;
 mod persistence;
 mod recovery;
@@ -80,12 +81,26 @@ use crate::provider_composition::ProviderComposition;
 
 static NEXT_CHAT_SESSION: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub(crate) enum MapIsolation {
+    Independent,
+    EvidenceOnly,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CommandMap {
+    pub(crate) port: std::num::NonZeroU16,
+    pub(crate) isolation: Option<MapIsolation>,
+}
+
 pub(crate) struct Launch {
     pub(crate) agent: Option<PathBuf>,
     pub(crate) session: Option<String>,
     pub(crate) domain: Option<DomainProfile>,
     pub(crate) phase: Option<ResearchPhase>,
-    pub(crate) command_map_port: Option<std::num::NonZeroU16>,
+    pub(crate) command_map: Option<CommandMap>,
 }
 
 /// Runs the fixed line-oriented CLI path. The caller has already loaded the
@@ -102,7 +117,7 @@ pub(crate) async fn run(
         session: requested_session,
         domain: mut requested_domain,
         phase: mut requested_phase,
-        command_map_port,
+        command_map,
     } = launch;
     let debug = active_composition.diagnostic_output_enabled();
     let startup_timing = timing::TurnTiming::new(active_composition.diagnostic_output_enabled());
@@ -159,12 +174,8 @@ pub(crate) async fn run(
                 "--domain/--phase require a research-enabled Agent definition",
             ));
         }
-        let mut session = DurableChatSession::new(
-            project.clone(),
-            session_id.clone(),
-            binding,
-            command_map_port,
-        )?;
+        let mut session =
+            DurableChatSession::new(project.clone(), session_id.clone(), binding, command_map)?;
         session.driver = shared.then(std::sync::OnceLock::new);
         session.new_generic_sampling = !explicit_resume && !research_enabled;
         session.projection = Arc::new(std::sync::Mutex::new(projection));
@@ -335,6 +346,7 @@ pub(crate) async fn run(
             recovery::RecoveryState::Ready
         };
         let mut completed_turn_boundary = true;
+        let mut next_knowledge = knowledge::KnowledgeGrant::default();
         let committed_step = std::cell::RefCell::new(
             None::<(String, EventId, crate::domain::context::ProviderSessionRef)>,
         );
@@ -384,9 +396,8 @@ pub(crate) async fn run(
             let line = received.text;
             // The coordinator frames one instruction. Its choice never changes
             // Session settings or a later input, including after cancellation.
-            let select_for_instruction = command_map_port.is_some()
-                && display.is_some()
-                && line == "/paste --task-selection";
+            let select_for_instruction =
+                command_map.is_some() && display.is_some() && line == "/paste --task-selection";
             let paste = line == "/paste" || select_for_instruction;
             if paste && recovery_state != recovery::RecoveryState::Ready {
                 console_println!("Task input not accepted or saved while recovery is required.");
@@ -491,78 +502,86 @@ pub(crate) async fn run(
                 continue;
             }
             if line == "/host context" || line.starts_with("/host context ") {
+                // Rejecting a replacement must not leave its predecessor queued.
+                next_knowledge = knowledge::KnowledgeGrant::default();
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct HostContextInput {
                     text: String,
+                    #[serde(default)]
+                    knowledge: knowledge::KnowledgeGrant,
                 }
                 let input = line
                     .strip_prefix("/host context ")
                     .and_then(|value| serde_json::from_str::<HostContextInput>(value).ok())
-                    .filter(|value| !value.text.trim().is_empty());
-                let (status, message, revision) =
-                    if recovery_state != recovery::RecoveryState::Ready {
-                        (
-                            "rejected",
-                            "Host context requires resolving the stopped state first.",
-                            None,
-                        )
-                    } else if let Some(input) = input {
-                        let revision = blake3::hash(input.text.as_bytes()).to_hex().to_string();
-                        let result = session.with_projection(|projection, store, stream_id| {
-                            if projection
-                                .state()
-                                .host_context()
-                                .is_some_and(|(_, text)| text == input.text)
-                            {
-                                return Ok(Ok(None));
-                            }
-                            if !completed_turn_boundary {
-                                return Ok(Err("Host context changes require a completed Turn."));
-                            }
-                            let sequence = store.next_sequence()?;
-                            let event = SessionEvent::HostContextApplied { text: input.text }
-                                .into_envelope(
-                                    event_id(
-                                        session.project.project_id(),
-                                        &session_id,
-                                        sequence.get(),
-                                        "host-context",
-                                    ),
-                                    stream_id,
-                                    sequence,
-                                    occurred_at(),
-                                )?;
-                            projection
-                                .append(store, event)
-                                .map_err(ChatError::from_session_append)?;
-                            Ok(Ok(Some(projection.state().clone())))
-                        })?;
-                        match result {
-                            Ok(state) => {
-                                if let Some(state) = state {
-                                    agent.queue_prompt_composition(definition::prompt_for_state(
-                                        &session.project,
-                                        &session.binding,
-                                        &state,
-                                        session_id.as_str(),
-                                    )?);
-                                }
-                                (
-                                    "applied",
-                                    "Host context is applied for future Turns.",
-                                    Some(revision),
-                                )
-                            }
-                            Err(message) => ("rejected", message, None),
+                    .filter(|value| {
+                        !value.text.trim().is_empty() && value.knowledge.valid(session.isolation())
+                    });
+                let (status, message, revision) = if recovery_state
+                    != recovery::RecoveryState::Ready
+                {
+                    (
+                        "rejected",
+                        "Host context requires resolving the stopped state first.",
+                        None,
+                    )
+                } else if let Some(input) = input {
+                    let revision = blake3::hash(input.text.as_bytes()).to_hex().to_string();
+                    let result = session.with_projection(|projection, store, stream_id| {
+                        if projection
+                            .state()
+                            .host_context()
+                            .is_some_and(|(_, text)| text == input.text)
+                        {
+                            return Ok(Ok(None));
                         }
-                    } else {
-                        (
-                            "rejected",
-                            "Host context requires a JSON object with non-empty text.",
-                            None,
-                        )
-                    };
+                        if !completed_turn_boundary {
+                            return Ok(Err("Host context changes require a completed Turn."));
+                        }
+                        let sequence = store.next_sequence()?;
+                        let event = SessionEvent::HostContextApplied { text: input.text }
+                            .into_envelope(
+                                event_id(
+                                    session.project.project_id(),
+                                    &session_id,
+                                    sequence.get(),
+                                    "host-context",
+                                ),
+                                stream_id,
+                                sequence,
+                                occurred_at(),
+                            )?;
+                        projection
+                            .append(store, event)
+                            .map_err(ChatError::from_session_append)?;
+                        Ok(Ok(Some(projection.state().clone())))
+                    })?;
+                    match result {
+                        Ok(state) => {
+                            next_knowledge = input.knowledge;
+                            if let Some(state) = state {
+                                agent.queue_prompt_composition(definition::prompt_for_state(
+                                    &session.project,
+                                    &session.binding,
+                                    &state,
+                                    session_id.as_str(),
+                                )?);
+                            }
+                            (
+                                "applied",
+                                "Host guidance applied. Knowledge is scoped to the next input.",
+                                Some(revision),
+                            )
+                        }
+                        Err(message) => ("rejected", message, None),
+                    }
+                } else {
+                    (
+                        "rejected",
+                        "Host context requires non-empty text and valid bounded knowledge entries.",
+                        None,
+                    )
+                };
                 if let Some(display) = &display {
                     display.send(DisplayEvent::HostContext {
                         session_id: session_id.as_str(),
@@ -826,7 +845,9 @@ pub(crate) async fn run(
                         "session_id": session_id.as_str(),
                         "session_release": true,
                         "host_context": true,
-                        "map_task_selection": command_map_port.is_some(),
+                        "shared_knowledge": true,
+                        "map_task_selection": command_map.is_some(),
+                        "map_isolation": session.isolation(),
                     })
                 );
                 continue;
@@ -948,7 +969,7 @@ pub(crate) async fn run(
                         session.project.clone(),
                         next_id.clone(),
                         candidate.clone(),
-                        command_map_port,
+                        command_map,
                     )?;
                     if let Err(error) = preview.preflight_binding(
                         &SessionState::default(),
@@ -1008,7 +1029,7 @@ pub(crate) async fn run(
                     session.project.clone(),
                     session_id.clone(),
                     candidate,
-                    command_map_port,
+                    command_map,
                 )?;
                 let state = candidate_session.durable_state()?;
                 if let Err(error) =
@@ -1260,6 +1281,8 @@ pub(crate) async fn run(
 
             // Show local preparation immediately; a follow-up is only accepted
             // after its current sources and durable Session have been checked.
+            // Consume once, even if media preparation or selection is cancelled.
+            let grant = std::mem::take(&mut next_knowledge);
             completed_turn_boundary = false;
             lines.prompt(
                 crate::terminal_console::InputMode::Processing,
@@ -1617,6 +1640,7 @@ pub(crate) async fn run(
                 binding: session.binding.clone(),
                 batches: 0,
             };
+            *session.knowledge()? = grant;
             let outcome = {
                 tools.bind_command_map_input(&line);
                 let mut task_context = task_context::TaskContextRuntime::new(&session)
@@ -1655,6 +1679,7 @@ pub(crate) async fn run(
                 .await?
             };
 
+            *session.knowledge()? = knowledge::KnowledgeGrant::default();
             let tool_batch_compaction_deferred = tool_batch.deferred;
             let effective_binding = tool_batch.binding.clone();
             drop(tool_batch);
@@ -1847,7 +1872,7 @@ struct DurableChatSession {
     /// Only the outer JSONL driver owns this lease. Reload previews run
     /// under that driver and /resume keeps its original descriptor.
     driver: Option<std::sync::OnceLock<std::fs::File>>,
-    command_map_port: Option<std::num::NonZeroU16>,
+    command_map: Option<CommandMap>,
     session_id: StreamId,
     artifacts: LocalArtifactStore,
     binding: AgentDefinitionBinding,
@@ -1857,6 +1882,7 @@ struct DurableChatSession {
     receipt_cache:
         Arc<std::sync::Mutex<crate::adapters::research_projection::SessionReceiptCatalogCache>>,
     memory_cache: std::sync::Mutex<crate::adapters::project_memory::MemoryReadCache>,
+    knowledge: Arc<std::sync::Mutex<knowledge::KnowledgeGrant>>,
     context_source_index: Arc<std::sync::Mutex<Option<Arc<context_read::index::ColdIndex>>>>,
     task_index: std::sync::Mutex<Option<task_index::TaskIndex>>,
 }
@@ -1867,8 +1893,18 @@ struct ModelReplacement {
 }
 
 impl DurableChatSession {
+    fn knowledge(&self) -> std::io::Result<std::sync::MutexGuard<'_, knowledge::KnowledgeGrant>> {
+        self.knowledge
+            .lock()
+            .map_err(|_| std::io::Error::other("Knowledge grant lock poisoned"))
+    }
+
     fn task_selection_enabled(&self, composition: &ProviderComposition) -> bool {
-        self.command_map_port.is_none() && composition.runtime().task_selection.unwrap_or(true)
+        self.command_map.is_none() && composition.runtime().task_selection.unwrap_or(true)
+    }
+
+    fn isolation(&self) -> Option<MapIsolation> {
+        self.command_map.and_then(|map| map.isolation)
     }
 
     fn replace_provider_session<Provider, Tools>(
@@ -1955,13 +1991,13 @@ impl DurableChatSession {
         project: Project,
         session_id: StreamId,
         binding: AgentDefinitionBinding,
-        command_map_port: Option<std::num::NonZeroU16>,
+        command_map: Option<CommandMap>,
     ) -> Result<Self, ChatError> {
         let artifacts = LocalArtifactStore::for_project(&project);
         Ok(Self {
             project,
             driver: None,
-            command_map_port,
+            command_map,
             session_id,
             artifacts,
             current_binding: Arc::new(std::sync::RwLock::new(binding.clone())),
@@ -1972,6 +2008,7 @@ impl DurableChatSession {
                 crate::adapters::research_projection::SessionReceiptCatalogCache::default(),
             )),
             memory_cache: std::sync::Mutex::new(Default::default()),
+            knowledge: Arc::default(),
             context_source_index: Arc::new(std::sync::Mutex::new(None)),
             task_index: std::sync::Mutex::new(None),
         })

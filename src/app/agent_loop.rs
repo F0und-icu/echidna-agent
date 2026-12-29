@@ -17,8 +17,10 @@ pub(crate) use improvement::{
 mod output_capture;
 mod recovery;
 mod request_audit;
+mod selection_refs;
 mod task_context_sample;
 mod task_delivery_replay;
+pub(crate) use selection_refs::parse_selection;
 pub(crate) use task_context_sample::{
     TaskSelectionSampleOutput, compile_captured_task_context, compile_following_task_context,
     compile_selection, fit_core_preview, verify_task_compaction_capture,

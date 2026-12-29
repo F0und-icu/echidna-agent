@@ -2,8 +2,8 @@
 use std::collections::BTreeMap;
 
 use super::task_context::{
-    ScriptedResponse, continue_selection_response, definition, new_selection_response,
-    selector_candidates, spawn_scripted_responses_server,
+    ScriptedResponse, captured_candidates, continue_selection_response, definition,
+    new_selection_response, selector_candidates, spawn_scripted_responses_server,
 };
 use super::*;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -339,6 +339,7 @@ fn pending_selector_accepts_terminal_correction_and_ctrl_c() {
         let address = listener.local_addr().unwrap();
         let (sent, requests) = mpsc::channel();
         let (release, released) = mpsc::channel();
+        let project = root.path().to_owned();
         let server = thread::spawn(move || {
             let mut pending = None;
             let mut cancelled_input = String::new();
@@ -356,7 +357,8 @@ fn pending_selector_accepts_terminal_correction_and_ctrl_c() {
                     0 => new_selection_response(&wire, "first-selection"),
                     1 => text_response("FIRST_DONE", "first-main"),
                     2 => {
-                        cancelled_input = selector_candidates(&wire)["input"]["ref"]
+                        assert_eq!(selector_candidates(&wire)["input"]["ref"], "input");
+                        cancelled_input = captured_candidates(&project)["input"]["ref"]
                             .as_str()
                             .unwrap()
                             .to_owned();
@@ -364,7 +366,7 @@ fn pending_selector_accepts_terminal_correction_and_ctrl_c() {
                         continue;
                     }
                     3 => {
-                        task = selector_candidates(&wire)["tasks"][0]["ref"]
+                        task = captured_candidates(&project)["tasks"][0]["ref"]
                             .as_str()
                             .unwrap()
                             .to_owned();

@@ -1,5 +1,8 @@
 //! Poll, input, resize and stop controls for a live PTY session.
 
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -203,12 +206,13 @@ fn terminal_captures(
 pub(in crate::adapters::tools) async fn execute_input(
     sessions: &PtySessions,
     plan: ToolExecutionPlan,
+    cancellation: ToolCancellation,
 ) -> ToolExecutionOutcome {
     let arguments: InputPtyArgs = match decode_arguments("input_pty", plan.call.arguments.clone()) {
         Ok(arguments) => arguments,
         Err(error) => return invalid_plan(plan, error),
     };
-    let writer = {
+    let handles = {
         let table = lock_table(&sessions.sessions);
         let Some(session) = table.entries.get(&arguments.pty_session_id) else {
             return unknown_session(plan, &arguments.pty_session_id);
@@ -216,34 +220,64 @@ pub(in crate::adapters::tools) async fn execute_input(
         if session.status != PtySessionStatus::Running {
             return not_running(plan, &arguments.pty_session_id, session.status);
         }
-        session.writer.clone()
+        session.writer.clone().zip(session.master.clone())
     };
-    let Some(writer) = writer else {
+    let Some((writer, _master)) = handles else {
         return ToolExecutionOutcome::failed(
             plan,
             "pty_input_closed",
             json!({"pty_session_id": arguments.pty_session_id, "error": "PTY input is closed"}),
         );
     };
-    let input = arguments.input.clone();
+    let input = arguments.input;
+    let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
     let write_result = tokio::task::spawn_blocking(move || {
         let mut writer = lock_writer(&writer);
-        std::io::Write::write_all(&mut *writer, input.as_bytes())?;
-        std::io::Write::flush(&mut *writer)
+        let mut written = 0;
+        while written < input.len() {
+            // Dropping the async wait does not stop a blocking writer.
+            if cancellation.is_cancelled() || Instant::now() >= deadline {
+                return Err((written, io::Error::other("PTY input interrupted")));
+            }
+            let next = &input.as_bytes()[written..];
+            #[cfg(target_os = "macos")]
+            let next = {
+                let chunk = &next[..next.len().min(256)];
+                if !(input.len() == 1 && chunk[0].is_ascii_control())
+                    && pending_input(&**lock_master(&_master)).map_err(|error| (written, error))?
+                        + chunk.len()
+                        > 512
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                chunk
+            };
+            match writer.write(next) {
+                Ok(0) => return Err((written, io::ErrorKind::WriteZero.into())),
+                Ok(count) => written += count,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err((written, e)),
+            }
+        }
+        writer
+            .flush()
+            .map(|()| written)
+            .map_err(|error| (written, error))
     })
     .await;
     match write_result {
-        Ok(Ok(())) => ToolExecutionOutcome::succeeded(
+        Ok(Ok(written)) => ToolExecutionOutcome::succeeded(
             plan,
             json!({
                 "pty_session_id": arguments.pty_session_id,
-                "bytes_written": arguments.input.len(),
+                "bytes_written": written,
             }),
         ),
-        Ok(Err(error)) => ToolExecutionOutcome::failed(
+        Ok(Err((written, error))) => ToolExecutionOutcome::failed(
             plan,
             "pty_input_failed",
-            json!({"pty_session_id": arguments.pty_session_id, "error": error.to_string()}),
+            json!({"pty_session_id": arguments.pty_session_id, "bytes_written": written, "error": error.to_string()}),
         ),
         Err(error) => ToolExecutionOutcome::failed(
             plan,
@@ -251,6 +285,22 @@ pub(in crate::adapters::tools) async fn execute_input(
             json!({"pty_session_id": arguments.pty_session_id, "error": error.to_string()}),
         ),
     }
+}
+
+// Darwin reports queued slave input on the master. A burst that fills its
+// 1024-byte queue can corrupt typeahead as a line editor switches modes.
+// Keep half free for edits and control input. Other kernels report output.
+#[cfg(target_os = "macos")]
+fn pending_input(master: &dyn portable_pty::MasterPty) -> io::Result<usize> {
+    let fd = master
+        .as_raw_fd()
+        .expect("native macOS PTY has a master fd");
+    let mut pending: libc::c_int = 0;
+    // SAFETY: the borrowed master owns fd and FIONREAD writes one C int.
+    if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut pending) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pending as usize)
 }
 
 pub(in crate::adapters::tools) async fn execute_resize(

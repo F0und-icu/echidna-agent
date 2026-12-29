@@ -215,10 +215,11 @@ impl ContextReadRuntime {
             session.project.clone(),
             session.session_id.clone(),
             session.binding.clone(),
-            session.command_map_port,
+            session.command_map,
         )?;
         reader_session.projection = std::sync::Arc::clone(&session.projection);
         reader_session.current_binding = std::sync::Arc::clone(&session.current_binding);
+        reader_session.knowledge = std::sync::Arc::clone(&session.knowledge);
         reader_session.context_source_index = std::sync::Arc::clone(&session.context_source_index);
         Ok(Self {
             session: reader_session,
@@ -849,6 +850,66 @@ impl ContextReadRuntime {
 
 impl ContextReadPort for ContextReadRuntime {
     fn read(&self, request: ContextReadRequest) -> Result<ContextReadResponse, ContextReadError> {
+        if self.session.isolation().is_some() {
+            // Cold search includes peers, project memory and project artifacts.
+            // Keep local history, task progress and the current grant readable.
+            let outside = match &request {
+                ContextReadRequest::Search { .. } => true,
+                ContextReadRequest::Read { reference, .. } => [
+                    "session:",
+                    "session-revision:",
+                    "memory:",
+                    "artifact:",
+                    "artifact-metadata:",
+                ]
+                .iter()
+                .any(|prefix| reference.starts_with(prefix)),
+                ContextReadRequest::Progress { .. } => false,
+            };
+            if outside {
+                return Err(ContextReadError {message:"This assignment only provides current Session entries, progress and granted originals.".into()});
+            }
+        }
+        if let ContextReadRequest::Read { reference, .. } = &request
+            && let Some(key) = reference.strip_prefix("knowledge:")
+        {
+            let grant = self.session.knowledge().map_err(|error| ContextReadError {
+                message: error.to_string(),
+            })?;
+            let (text, revision) = match grant.read(key) {
+                Ok(entry) => entry,
+                Err(status) => {
+                    return Ok(ContextReadResponse {
+                        status,
+                        entries: Vec::new(),
+                        truncated: false,
+                        next_cursor: None,
+                    });
+                }
+            };
+            let source = ContextSource {
+                reference: reference.clone(),
+                scope: "knowledge",
+                revision,
+                role: None,
+                semantics: MEMORY_SEMANTICS,
+                observed_at: None,
+                text: text.to_owned(),
+                searchable: false,
+                available_offset: 0,
+                total_bytes: text.len(),
+            };
+            return crate::app::context_read::read(
+                request,
+                ContextSources {
+                    history: vec![source],
+                    memory: None,
+                    progress: None,
+                    more: false,
+                    ambiguous_time: false,
+                },
+            );
+        }
         if let ContextReadRequest::Read {
             reference,
             offset,

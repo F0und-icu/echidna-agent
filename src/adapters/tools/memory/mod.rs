@@ -639,6 +639,12 @@ impl Tool {
         registry: &ToolRegistry,
         arguments: Value,
     ) -> Result<(Value, Vec<ResourceKey>), ToolExecutorError> {
+        if registry.isolated_assignment() {
+            return Err(super::invalid_arguments(
+                self.name(),
+                "Agent memory is outside this isolated assignment.",
+            ));
+        }
         let project_root = &registry.project_root;
         let control = registry.control_directory_name;
         let memory_scope = registry.memory_scope.as_ref();

@@ -74,6 +74,12 @@ pub(crate) fn is_pty_tool(name: &str) -> bool {
 pub(crate) const REPORT_SUBMIT: &str = "report_submit";
 pub(crate) const MISSION_FINISH: &str = "mission_finish";
 
+pub(crate) fn confirmed_report_submit(command: &Value, result: &Value) -> bool {
+    result["attempt"] == command["attempt"]
+        && result["id"].as_str().is_some_and(|id| !id.is_empty())
+        && result["decision"] == "pending"
+}
+
 pub(crate) fn confirmed_mission_finish(command: &Value, result: &Value) -> bool {
     result["ok"] == true
         && result["state"] == "completed"

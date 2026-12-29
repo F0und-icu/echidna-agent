@@ -28,6 +28,57 @@ fn selection_config(root: &std::path::Path, url: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn isolated_map_turns_exclude_core_and_note_memory_from_selector_and_primary() {
+    for mode in ["independent", "evidence_only"] {
+        let root = TemporaryDirectory::new("map-isolation");
+        let agent = agent(root.path(), "reader");
+        let memory = root.path().join(".echidna/memory/agents/reader");
+        fs::create_dir_all(memory.join("notes")).unwrap();
+        fs::write(
+            memory.join("core.md"),
+            "PriorCoreVerdict: legacy arithmetic.",
+        )
+        .unwrap();
+        fs::write(
+            memory.join("notes/units.md"),
+            "OlderNoteVerdict: units changed.",
+        )
+        .unwrap();
+        let server = spawn_scripted_responses_server(vec![
+            InitialSelection,
+            Response(200, text_response("Reviewed the assignment.", "done")),
+        ]);
+        let config = selection_config(root.path(), &server.base_url);
+        let output = run_chat(
+            root.path(),
+            &config,
+            "/paste --task-selection\nCheck the units and arithmetic from the source.\n/end\n/exit\n",
+            &[
+                "--agent",
+                agent.to_str().unwrap(),
+                "--output-format",
+                "jsonl",
+                "--command-map-port",
+                "1",
+                "--command-map-isolation",
+                mode,
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for label in ["selector", "primary"] {
+            let request = f2a_request_body(&server.requests, label).to_string();
+            assert!(request.contains("units and arithmetic"));
+            assert!(!request.contains("PriorCoreVerdict") && !request.contains("OlderNoteVerdict"));
+        }
+        server.join();
+    }
+}
+
+#[test]
 fn map_selection_is_bound_to_one_instruction_even_with_chat_selection_on() {
     let root = TemporaryDirectory::new("map-instruction-selection");
     let agent = agent(root.path(), "editor");
@@ -192,6 +243,92 @@ fn a_report_without_an_id_cannot_finish_the_turn() {
 }
 
 #[test]
+fn a_branch_stop_must_confirm_the_cited_reports() {
+    check_unconfirmed(
+        "commander",
+        "task_advance",
+        json!({"mission":"m","reason":"The original rows are intact.","reports":["first"],"stop":"excluded"}),
+        spawn_responses_server(vec![(
+            200,
+            json!({"items":["import"],"reports":["other"],"stop":"excluded"}).to_string(),
+        )]),
+    );
+}
+
+#[test]
+fn a_fully_populated_advance_can_publish_or_stop_but_never_both() {
+    let root = TemporaryDirectory::new("command-map-advance");
+    let agent = agent(root.path(), "commander");
+    let host = spawn_responses_server(vec![
+        (200, json!({"published":["next"]}).to_string()),
+        (
+            200,
+            json!({"items":["old"],"reports":["r"],"stop":"excluded"}).to_string(),
+        ),
+    ]);
+    let port = reqwest::Url::parse(&host.base_url)
+        .unwrap()
+        .port()
+        .unwrap()
+        .to_string();
+    let tasks = json!([{"workers":["reader"],"title":"Compare","objective":"Check the batch count",
+        "inputs":[],"resources":[],"acceptance":["Counts match"],"task_selection":true}]);
+    let advance = |tasks: Value, stop: Value| {
+        json!({"mission":"m","reports":["r"],"reason":"Check the source rows.",
+            "reframe":false,"tasks":tasks,"stop":stop})
+    };
+    let call =
+        |id: &str, args| Response(200, tool_calls_response(&[(id, "task_advance", args)], id));
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        call("conflict", advance(tasks.clone(), json!("resolved"))),
+        call("publish", advance(tasks.clone(), Value::Null)),
+        call("close", advance(Value::Null, json!("excluded"))),
+        Response(200, text_response("Checked.", "end")),
+    ]);
+    let config = selection_config(root.path(), &server.base_url);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "/paste --task-selection\nCompare.\n/end\n/exit\n",
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+            "--command-map-port",
+            &port,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let published = f2a_request_body(&host.requests, "publish");
+    let closed = f2a_request_body(&host.requests, "close");
+    host.join();
+    server.join();
+    assert_eq!(published["tasks"], tasks);
+    assert!(published.get("stop").is_none());
+    assert_eq!(closed["stop"], "excluded");
+    assert!(closed.get("tasks").is_none());
+    let events = session_events(root.path(), &session_id(root.path()));
+    let failure = events
+        .iter()
+        .map(|e| &e["payload"]["item"]["result"])
+        .find(|r| r["call_id"] == "conflict")
+        .unwrap();
+    assert_eq!(failure["output"]["failure"]["stage"], "pre_execution");
+    assert!(
+        failure["output"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("stop=null")
+    );
+}
+
+#[test]
 fn an_applied_reply_without_a_working_image_route_is_not_a_receipt() {
     check_unconfirmed(
         "commander",
@@ -259,9 +396,13 @@ fn check_unconfirmed(actor: &str, name: &str, args: Value, host: LoopbackServer)
 }
 
 #[test]
-fn a_bound_claim_accepts_only_an_empty_object() {
+fn invalid_claim_and_report_shapes_never_reach_the_host() {
     let root = TemporaryDirectory::new("command-map-identity");
     let agent = agent(root.path(), "editor");
+    let report = |checks: Value, knowledge: Value| {
+        json!({"attempt":"a1","summary":"Done","artifacts":[],"limitations":[],
+            "checks":checks,"knowledge":knowledge})
+    };
     let server = spawn_scripted_responses_server(vec![
         InitialSelection,
         Response(
@@ -279,6 +420,31 @@ fn a_bound_claim_accepts_only_an_empty_object() {
                         "rerun",
                         "task_claim",
                         json!({"execution":{"rerun_reason":"again"}}),
+                    ),
+                    (
+                        "tuple",
+                        "report_submit",
+                        report(
+                            json!([["Checked", "passed", ["session:fixture"]]]),
+                            json!([]),
+                        ),
+                    ),
+                    (
+                        "tagged",
+                        "report_submit",
+                        report(
+                            json!([{"criterion":"Checked","result":{"passed":null},"evidence":[]}]),
+                            json!([]),
+                        ),
+                    ),
+                    (
+                        "link",
+                        "report_submit",
+                        report(
+                            json!([]),
+                            json!([{"kind":"fact","subject":"x","statement":"y","criterion":"Checked",
+                                "relation":["supports","K-x"]}]),
+                        ),
                     ),
                 ],
                 "bad",
@@ -307,7 +473,9 @@ fn a_bound_claim_accepts_only_an_empty_object() {
     );
     server.join();
     let events = session_events(root.path(), &session_id(root.path()));
-    for id in ["forged", "copied", "array", "rerun"] {
+    for id in [
+        "forged", "copied", "array", "rerun", "tuple", "tagged", "link",
+    ] {
         let failure = events
             .iter()
             .find_map(|event| {
@@ -348,6 +516,8 @@ fn a_confirmed_report_finishes_after_the_paired_result_without_another_sample() 
                 "report_submit",
                 json!({
                     "attempt":"a1","summary":"Verified the fixture","artifacts":[],"limitations":[],
+                    "knowledge":[{"kind":"observation","subject":"receipt.totals","criterion":criterion,
+                        "statement":"Checked the totals.","version":"v1","supersedes":"","condition":null,"relation":null}],
                     "checks":[{"criterion":criterion,"result":"passed","evidence":["session:fixture"]}]
                 }),
             )],
@@ -382,6 +552,7 @@ fn a_confirmed_report_finishes_after_the_paired_result_without_another_sample() 
     for criterion in ["Old criterion", "Checked"] {
         let request = f2a_request_body(&host.requests, "report submission");
         assert_eq!(request["checks"][0]["criterion"], criterion);
+        assert_eq!(request["knowledge"][0].get("relation"), Some(&Value::Null));
     }
     host.join();
     server.join();
@@ -432,6 +603,18 @@ fn a_confirmed_report_finishes_after_the_paired_result_without_another_sample() 
         assert!(
             SessionReducer.reduce(parsed).is_err(),
             "accepted changed {field}"
+        );
+    }
+    for (field, value) in [("id", ""), ("attempt", "other"), ("decision", "accepted")] {
+        let mut changed = events[..=boundary].to_vec();
+        changed[execution]["payload"]["result"]["output"][field] = json!(value);
+        changed[boundary - 1]["payload"]["item"]["result"]["output"][field] = json!(value);
+        let parsed = changed
+            .into_iter()
+            .map(|e| serde_json::from_value::<EventEnvelope<Value>>(e).unwrap());
+        assert!(
+            SessionReducer.reduce(parsed).is_err(),
+            "accepted invalid report {field} in both records"
         );
     }
     let path = root
@@ -674,9 +857,37 @@ fn only_explicit_command_map_launch_offers_the_commander_review_tool() {
             if let Some(tool) = tool {
                 let task = &tool["parameters"]["properties"]["tasks"]["items"];
                 assert_eq!(task["properties"]["task_selection"]["type"], "boolean");
+                assert_eq!(task["properties"]["subjects"]["type"], "array");
+                assert_eq!(
+                    task["properties"]["context_mode"]["enum"],
+                    json!(["shared", "evidence_only", "independent", "synthesis"])
+                );
+                assert_eq!(task["properties"]["knowledge_refs"]["maxItems"], 6);
+                let fields = &tool["parameters"]["properties"];
+                if name == "task_advance" {
+                    assert_eq!(fields["tasks"]["type"], json!(["array", "null"]));
+                    assert_eq!(fields["stop"]["type"], json!(["string", "null"]));
+                    assert_eq!(
+                        fields["stop"]["enum"],
+                        json!(["excluded", "resolved", "blocked", null])
+                    );
+                } else {
+                    assert_eq!(fields["tasks"]["type"], "array");
+                }
+                for field in ["reframe", "stop"] {
+                    assert_eq!(
+                        tool["parameters"]["properties"].get(field).is_some(),
+                        name == "task_advance"
+                    );
+                }
             }
         }
-        for name in ["model_preflight", "model_recommend", "model_apply"] {
+        for name in [
+            "model_preflight",
+            "model_recommend",
+            "model_apply",
+            "knowledge_search",
+        ] {
             assert_eq!(tools.iter().any(|tool| tool["name"] == name), bound);
         }
         if let Some(review) = review {

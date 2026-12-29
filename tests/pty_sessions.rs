@@ -348,6 +348,102 @@ async fn live_utf8_crosses_the_capture_ceiling_and_the_rolling_window() {
 }
 
 #[tokio::test]
+async fn multiline_input_preserves_every_byte_through_a_slow_raw_reader() {
+    let project = TestProject::new("pty-paste");
+    let tools = ToolRegistry::for_project(&project.root);
+    let input = format!(
+        "{}界\n{}",
+        "a".repeat(255),
+        "second line\n第三行\n".repeat(70)
+    );
+    let script = format!(
+        "stty raw -echo; printf READY; dd bs=1 count={} of=received 2>/dev/null",
+        input.len()
+    );
+    let opened = tools
+        .execute(plan(
+            &tools,
+            "start",
+            "start_pty",
+            json!({"argv":["sh","-c",script]}),
+        ))
+        .await
+        .unwrap();
+    let id = &opened.result.output["pty_session_id"];
+    let ready = tools
+        .execute(plan(
+            &tools,
+            "sync",
+            "poll_pty",
+            json!({"pty_session_id":id,"wait_ms":3000}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ready.result.output["output"]["data"], "READY");
+    let sent = tools
+        .execute(plan(
+            &tools,
+            "send",
+            "input_pty",
+            json!({"pty_session_id":id,"input":input}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sent.result.status, ToolResultStatus::Succeeded);
+    assert_eq!(sent.result.output["bytes_written"], input.len());
+    let done = poll_until_terminal(&tools, id.as_str().unwrap(), 5).await;
+    assert_eq!(done.result.output["completion"]["exit_code"], 0);
+    assert_eq!(
+        fs::read(project.root.join("received")).unwrap(),
+        input.as_bytes()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn stalled_paste_stops_at_the_deadline_and_does_not_replay_the_tail() {
+    let project = TestProject::new("pty-backpressure");
+    let tools = ToolRegistry::for_project(&project.root);
+    let start = tools.execute(plan(&tools, "open", "start_pty", json!({
+        "argv":["sh","-c","stty raw -echo; printf READY; while [ ! -f resume ]; do sleep 0.01; done; IFS= read -r line; printf '%s' \"$line\""]
+    }))).await.unwrap();
+    let id = &start.result.output["pty_session_id"];
+    let ready = tools
+        .execute(plan(
+            &tools,
+            "sync",
+            "poll_pty",
+            json!({"pty_session_id":id,"wait_ms":3000}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ready.result.output["output"]["data"], "READY");
+    let mut send = plan(
+        &tools,
+        "paste",
+        "input_pty",
+        json!({"pty_session_id":id,"input":"x".repeat(900)}),
+    );
+    send.timeout_ms = 200;
+    let result = tools.execute(send).await.unwrap();
+    assert_ne!(result.result.status, ToolResultStatus::Succeeded);
+    // A control key can still be delivered to the same paused terminal.
+    let end = tools
+        .execute(plan(
+            &tools,
+            "newline",
+            "input_pty",
+            json!({"pty_session_id":id,"input":"\n"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(end.result.output["bytes_written"], 1);
+    fs::write(project.root.join("resume"), "").unwrap();
+    let done = poll_until_terminal(&tools, id.as_str().unwrap(), 5).await;
+    assert_eq!(done.result.output["output"]["data"], "x".repeat(512));
+}
+
+#[tokio::test]
 async fn interactive_echo_uses_caller_offsets_and_stable_completion_linkage() {
     let project = TestProject::new("interactive-echo");
     let tools = ToolRegistry::for_project(&project.root);
@@ -850,6 +946,7 @@ fn pty_schemas_and_control_ids_are_exact_and_model_facing() {
         json!(["pty_session_id", "input"])
     );
     assert!(input.input_schema["properties"].get("close").is_none());
+    assert_eq!(input.retry_policy, ToolRetryPolicy::NeverAutoRetry);
     let poll = specs
         .iter()
         .find(|spec| spec.name.as_str() == "poll_pty")

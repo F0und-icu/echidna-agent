@@ -653,17 +653,19 @@ pub(super) fn selected_memory_fragments(
         RetentionClass, SemanticClass,
     };
     selection.selected_memory.iter().map(|reference| {
-        let document = documents.iter().find(|document| {
-            *reference == format!("memory:{}:{}", document.path, document.revision)
-        }).ok_or(AgentLoopError::ContextStateMismatch)?;
-        if document.revision != blake3::hash(document.content.as_bytes()).to_hex().to_string() {
-            return Err(AgentLoopError::ContextStateMismatch);
-        }
-        let text = serde_json::json!({"kind":"task_memory", "reference":reference, "scope":document.scope, "content":document.content}).to_string();
+        use crate::domain::session::TaskMemoryDocument;
+        let document = documents.iter().find(|document| *reference == document.reference())
+            .ok_or(AgentLoopError::ContextStateMismatch)?;
+        let (content, revision) = document.verified_text().map_err(|_|AgentLoopError::ContextStateMismatch)?;
+        let (text,producer) = match document {
+            TaskMemoryDocument::Note {scope,..} => (serde_json::json!({"kind":"task_memory", "reference":reference, "scope":scope, "content":content}),"task-memory:1"),
+            TaskMemoryDocument::Knowledge {..} => (serde_json::json!({"kind":"shared_knowledge", "reference":reference, "content":content}),"shared-knowledge:1"),
+        };
+        let text = text.to_string();
         let provenance = ContextProvenance::new(
             ContextSlot::RetrievedContext, ContextOrigin::ProjectMemory, SemanticClass::DerivedProjection,
             AuthorityLevel::DerivedNonEvidence, RetentionClass::Stable,
-            FreshnessIdentity::new(&document.revision)?.with_producer_version("task-memory:1"),
+            FreshnessIdentity::new(revision)?.with_producer_version(producer),
             ContextReferences::new(Vec::new(), Vec::new(), Vec::new(), vec![selection.capture_event_id.clone()])?,
         )?;
         Ok(ContextFragment::new(

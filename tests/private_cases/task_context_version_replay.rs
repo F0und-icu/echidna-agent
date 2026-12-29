@@ -224,6 +224,27 @@ fn selector_long_history_presentation_measurement() {
     let (baseline_bytes, _) = render(3, &candidates);
     let (compact_bytes, compact_text) = render(4, &candidates);
     assert!(baseline_bytes > 700_000 && compact_bytes < baseline_bytes * 3 / 4);
+    let (latest_bytes, latest_text) = render(5, &candidates);
+    assert!(latest_bytes < compact_bytes);
+    let latest: Value = serde_json::from_str(
+        latest_text
+            .strip_prefix(crate::domain::task_context::SELECTION_INPUT_MARKER)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(latest["input"]["ref"], "input");
+    assert_eq!(latest["tasks"][3]["ref"], "t3");
+    assert_eq!(latest["tasks"][3]["source_ref"], "h3");
+    assert_eq!(latest["context"][3]["excerpt_from_task_ref"], "t3");
+    assert_eq!(
+        latest["context"][0]["constraint_range"]["source_event_id"],
+        "h0"
+    );
+    assert_eq!(latest["context"][1]["source_event_ref"], "distinct-source");
+    assert_eq!(
+        latest["context"][2]["excerpt"],
+        candidates.context[2].excerpt
+    );
     let mut compact: Value = serde_json::from_str(
         compact_text
             .strip_prefix(crate::domain::task_context::SELECTION_INPUT_MARKER)
@@ -267,6 +288,49 @@ fn selector_long_history_presentation_measurement() {
     let (sparse_baseline, _) = render(3, &sparse);
     let (sparse_compact, _) = render(4, &sparse);
     assert!(sparse_compact < sparse_baseline);
+}
+
+#[test]
+fn selector_short_refs_restore_only_typed_fields_and_keep_unknown_ids_invalid() {
+    use crate::app::agent_loop::parse_selection;
+    let (capture, _, _) = selector_fixture();
+    let candidates = capture.candidates;
+    let index = candidates
+        .context
+        .iter()
+        .position(|entry| entry.source_event_ref.as_ref() == Some(&entry.reference))
+        .unwrap();
+    let short = format!("h{index}");
+    let proposal=serde_json::json!({"relation":"new","focus":{"kind":"new_from_input","input_ref":"input"},
+        "related_task_refs":[],"required_context_refs":[short],"unresolved_references":[short,"input"]}).to_string();
+    let decoded = parse_selection(&proposal, &candidates, Some(5)).unwrap();
+    assert_eq!(
+        serde_json::to_value(&decoded).unwrap()["focus"]["input_ref"],
+        candidates.input.reference
+    );
+    assert_eq!(
+        decoded.required_context_refs,
+        [candidates.context[index].reference.clone()]
+    );
+    assert_eq!(
+        decoded.unresolved_references,
+        [short.clone(), "input".to_owned()]
+    );
+    assert!(candidates.validate_decision(&decoded).is_ok());
+    let unrecognized = proposal.replace(&short, "h999999");
+    assert!(
+        candidates
+            .validate_decision(&parse_selection(&unrecognized, &candidates, Some(5)).unwrap())
+            .is_err()
+    );
+    let duplicate = proposal.replacen('{', r#"{"relation":"new","#, 1);
+    assert!(parse_selection(&duplicate, &candidates, Some(5)).is_err());
+    assert_eq!(
+        parse_selection(&proposal, &candidates, Some(4))
+            .unwrap()
+            .required_context_refs,
+        [short]
+    );
 }
 
 #[test]

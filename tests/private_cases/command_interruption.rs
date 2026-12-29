@@ -194,3 +194,71 @@ async fn command_cancellation_waits_for_checkpoint_past_execution_deadline() {
         assert!(!root.path().join("forbidden").exists());
     }
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn cancelled_pty_paste_releases_the_writer_without_sending_its_tail() {
+    let root = TemporaryDirectory::new("cancelled-pty-paste");
+    let tools = ToolRegistry::for_project(root.path());
+    let plan = |id: &str, name: &str, args| {
+        tools
+            .plan(
+                ExecutionId::new(id),
+                ToolCall::new(ToolCallId::new(id), ToolName::new(name), args),
+            )
+            .unwrap()
+    };
+    let opened=tools.execute(plan("open","start_pty",json!({"argv":["sh","-c",
+        "stty raw -echo; printf READY; while [ ! -f resume ]; do sleep 0.01; done; IFS= read -r line; printf '%s' \"$line\""]
+    }))).await.unwrap();
+    let id = &opened.result.output["pty_session_id"];
+    let ready = tools
+        .execute(plan(
+            "ready",
+            "poll_pty",
+            json!({"pty_session_id":id,"wait_ms":3000}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ready.result.output["output"]["data"], "READY");
+    let (sender, cancellation) = cancellation_channel();
+    let paste = tools.execute_interruptible(
+        plan(
+            "paste",
+            "input_pty",
+            json!({"pty_session_id":id,"input":"x".repeat(1300)}),
+        ),
+        None,
+        cancellation,
+    );
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sender.send_replace(true);
+    };
+    let (outcome, ()) = tokio::join!(paste, stop);
+    assert!(matches!(
+        outcome,
+        Err(crate::ports::tool::ToolExecutionError::Interrupted)
+    ));
+    let end = tools
+        .execute(plan(
+            "end",
+            "input_pty",
+            json!({"pty_session_id":id,"input":"\n"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(end.result.output["bytes_written"], 1);
+    std::fs::write(root.path().join("resume"), "").unwrap();
+    let checked = tools
+        .execute(plan(
+            "read",
+            "poll_pty",
+            json!({"pty_session_id":id,"offset":5,"wait_ms":3000}),
+        ))
+        .await
+        .unwrap();
+    let delivered = checked.result.output["output"]["data"].as_str().unwrap();
+    assert!(delivered.len() <= 512);
+    assert_eq!(delivered, "x".repeat(delivered.len()));
+}

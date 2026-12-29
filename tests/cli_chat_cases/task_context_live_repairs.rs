@@ -16,6 +16,84 @@ fn decision(candidates: &Value) -> Value {
 }
 
 #[test]
+fn a_new_interpretation_can_keep_the_user_contract_without_selecting_the_old_plan() {
+    const CONTRACT: &str = "Reconcile the counts. Read only the sample. Verify each distinct ID.";
+    let root = TemporaryDirectory::new("task-new-interpretation");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let server = paged_server(|step, wire| match step {
+        0 => {
+            let candidates = selector_candidates(wire);
+            let mut selected = decision(&candidates);
+            selected["constraint_updates"] = json!([{"source_ref":candidates["input"]["ref"],
+                "start_byte":0,"end_byte":CONTRACT.len(),"scope":{"kind":"current_task"},"supersedes":null}]);
+            (text_response(&selected.to_string(), "terms"), false)
+        }
+        1 => (
+            text_response("I suspect repeated exports.", "first-plan"),
+            false,
+        ),
+        2 => {
+            let candidates = selector_candidates(wire);
+            let mut selected = decision(&candidates);
+            selected["related_task_refs"] = json!([candidates["tasks"][0]["ref"]]);
+            (text_response(&selected.to_string(), "new-focus"), false)
+        }
+        3 => (
+            text_response("I will compare batch membership.", "new-plan"),
+            true,
+        ),
+        _ => unreachable!(),
+    });
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!("{CONTRACT}\nReconsider the explanation from scratch.\n/exit\n"),
+        &["--agent", agent.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let wires = (0..4)
+        .map(|_| f2a_request_body(&server.requests, "new interpretation"))
+        .collect::<Vec<_>>();
+    server.join();
+    assert!(
+        wires[2]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Prior task structure is optional")
+    );
+    assert!(json_contains_text(&wires[3]["input"], CONTRACT));
+    let id = session_id(root.path());
+    let events = session_events(root.path(), &id);
+    let selections = events
+        .iter()
+        .filter(|e| e["event_type"] == "session.task_context_selected")
+        .map(|e| &e["payload"])
+        .collect::<Vec<_>>();
+    let next = selections[1];
+    assert_eq!(next["decision"]["relation"], "new");
+    assert_ne!(
+        next["task_revisions"][0]["task_id"],
+        selections[0]["task_revisions"][0]["task_id"]
+    );
+    assert_eq!(
+        next["decision"]["related_task_refs"][0],
+        selections[0]["task_revisions"][0]["task_id"]
+    );
+    assert_eq!(next["selected_history"], json!([]));
+    assert_eq!(next["selected_constraints"].as_array().unwrap().len(), 1);
+    assert_audits_reconstruct(
+        root.path(),
+        &reduced_session(&Project::discover(root.path()).unwrap(), &id),
+    );
+}
+
+#[test]
 fn explicitly_selected_foreign_constraint_survives_source_refresh_and_resume() {
     const RULE: &str = "DEPENDENCY-RULE";
     const OTHER: &str = "UNSELECTED-RULE";
@@ -277,7 +355,7 @@ fn repeated_active_constraints_keep_exact_scope_range_and_single_revision() {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(capture["compile"]["selection_prompt_version"], 4);
+        assert_eq!(capture["compile"]["selection_prompt_version"], 5);
         if valid {
             let revisions = selections[1]["constraint_revisions"].as_array().unwrap();
             assert_eq!(revisions.len(), usize::from(mode == "partial"));
@@ -1314,11 +1392,11 @@ fn context_read_accepts_flat_advertised_fields_for_each_operation() {
     let root = TemporaryDirectory::new("context-read-flat-operations");
     initialize_project(root.path());
     let agent = definition(root.path(), None);
-    let mut original_ref = String::new();
+    let project = root.path().to_owned();
     let server = paged_server(move |step, wire| match step {
         0 => {
             let candidates = selector_candidates(wire);
-            original_ref = candidates["input"]["ref"].as_str().unwrap().to_owned();
+            assert_eq!(candidates["input"]["ref"], "input");
             (
                 text_response(&decision(&candidates).to_string(), "flat-first-select"),
                 false,
@@ -1336,6 +1414,7 @@ fn context_read_accepts_flat_advertised_fields_for_each_operation() {
             )
         }
         3 => {
+            let original_ref = super::task_context::first_input_ref(&project);
             let task = format!("task:{original_ref}");
             let args = |operation: &str| {
                 json!({

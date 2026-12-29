@@ -425,7 +425,7 @@ impl Tool {
                 .await
             }
             Self::Poll => execute_poll(&registry.ptys, plan, cancellation).await,
-            Self::Input => execute_input(&registry.ptys, plan).await,
+            Self::Input => execute_input(&registry.ptys, plan, cancellation).await,
             Self::Resize => execute_resize(&registry.ptys, plan).await,
             Self::Stop => execute_stop(&registry.ptys, plan).await,
         }

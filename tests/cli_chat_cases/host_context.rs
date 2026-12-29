@@ -370,7 +370,10 @@ fn host_context_cancelled_turn_accepts_only_unchanged_context() {
                 .unwrap()
                 .success()
         );
-        stdin.write_all(b"/host context {\"text\":\"HOST_A\"}\n/host context {\"text\":\"HOST_B\"}\n/exit\n").unwrap();
+        let replacement = json!({"text":"HOST_A","knowledge":{"cards":[
+            {"id":"Q-222222222222222222222222","content":"A different question"}
+        ],"sources":[]}});
+        writeln!(stdin, "/host context {replacement}\n/host context {{\"text\":\"HOST_A\"}}\n/host context {{\"text\":\"HOST_B\"}}\n/exit").unwrap();
         drop(stdin);
         let output =
             wait_child_before_deadline(child, "cancelled host context", Duration::from_secs(30));
@@ -387,7 +390,7 @@ fn host_context_cancelled_turn_accepts_only_unchanged_context() {
             .filter(|row| row["type"] == "host_context")
             .map(|row| row["status"].as_str().unwrap())
             .collect();
-        assert_eq!(statuses, ["applied", "applied", "rejected"]);
+        assert_eq!(statuses, ["applied", "applied", "applied", "rejected"]);
         assert_eq!(
             session_events(root.path(), &session_id(root.path()))
                 .iter()
@@ -494,5 +497,242 @@ fn host_context_survives_agent_reload() {
         shown.status.success(),
         "{}",
         String::from_utf8_lossy(&shown.stderr)
+    );
+}
+
+#[test]
+fn shared_knowledge_is_selected_as_data_and_the_host_alone_grants_source_reads() {
+    let root = TemporaryDirectory::new("shared-knowledge");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let key = "knowledge:E-111111111111111111111111";
+    let card = "K-222222222222222222222222";
+    let read = |id| {
+        ScriptedResponse::Response(
+            200,
+            m4_long_flow_tool_response(
+                id,
+                "context_read",
+                json!({"operation":"read","reference":key,"max_bytes":512}),
+                id,
+            ),
+        )
+    };
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::InitialSelection,
+        read("read-current"),
+        ScriptedResponse::Response(200, text_response("SOURCE-READ", "first-result")),
+        ScriptedResponse::ContinueSelection { usage: None },
+        read("read-revoked"),
+        ScriptedResponse::Response(
+            200,
+            text_response("SOURCE-NO-LONGER-GRANTED", "second-result"),
+        ),
+        ScriptedResponse::ContinueSelection { usage: None },
+        read("read-restored"),
+        ScriptedResponse::Response(200, text_response("SOURCE-AGAIN", "third-result")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let grant = json!({"text":"HOST-ONE","knowledge":{"cards":[{"id":card,"content":format!("Verified SDK timeout. Evidence: {key}")}],
+        "sources":[{"id":&key[10..],"content":"ONLY-IN-ORIGINAL: timeout 4000ms"}]}});
+    let invalid = json!({"text":"HOST-REJECTED","knowledge":{"cards":[{"id":card,"content":"one"},{"id":card,"content":"duplicate"}],"sources":[]}});
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!(
+            "/host context {invalid}\n/host context {grant}\nCheck the SDK timeout\n/tmp/source.py reconsider from the goal\n/host context {grant}\nReview the original again\n/exit\n"
+        ),
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let replies: Vec<_> = records(&output.stdout)
+        .into_iter()
+        .filter(|row| row["type"] == "host_context")
+        .map(|row| row["status"].clone())
+        .collect();
+    assert_eq!(replies, ["rejected", "applied", "applied"]);
+    let wires: Vec<_> = (0..9)
+        .map(|_| f2a_request_body(&server.requests, "shared knowledge"))
+        .collect();
+    assert!(server.requests.try_recv().is_err());
+    server.join();
+    let candidates = super::task_context::selector_candidates(&wires[0]);
+    let row = candidates["context"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["ref"].as_str().unwrap().starts_with("knowledge:"))
+        .unwrap();
+    assert_eq!(row["source_authority"], "derived_non_evidence");
+    assert!(row["excerpt"].as_str().unwrap().contains(key));
+    assert!(!wires[0].to_string().contains("ONLY-IN-ORIGINAL"));
+    assert!(wires[1].to_string().contains("shared_knowledge"));
+    assert!(!wires[1].to_string().contains("ONLY-IN-ORIGINAL"));
+    assert!(wires[2].to_string().contains("ONLY-IN-ORIGINAL"));
+    assert!(!wires[3].to_string().contains("ONLY-IN-ORIGINAL"));
+    assert!(
+        super::task_context::selector_candidates(&wires[3])["context"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| !item["ref"].as_str().unwrap().starts_with("knowledge:"))
+    );
+    assert!(!wires[4].to_string().contains("Verified SDK timeout"));
+    assert!(wires[5].to_string().contains("not_found"));
+    for wire in &wires[3..8] {
+        assert!(!wire.to_string().contains("ONLY-IN-ORIGINAL"));
+        assert!(!wire.to_string().contains("read-current"));
+    }
+    assert!(wires[8].to_string().contains("ONLY-IN-ORIGINAL"));
+    let id = session_id(root.path());
+    let events = session_events(root.path(), &id);
+    let hosts: Vec<_> = events
+        .iter()
+        .filter(|e| e["event_type"] == "session.host_context_applied")
+        .collect();
+    assert_eq!(hosts.len(), 1);
+    assert!(!hosts[0].to_string().contains("timeout"));
+    let session = reduced_session(&Project::discover(root.path()).unwrap(), &id);
+    assert_audits_reconstruct(root.path(), &session);
+    let resumed = run_chat(root.path(), &config, "/exit\n", &["--resume", "latest"]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+}
+
+#[test]
+fn evidence_card_and_original_resolve_their_own_pinned_revisions() {
+    let root = TemporaryDirectory::new("knowledge-source-revisions");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let id = "E-222222222222222222222222";
+    let card = "Retained reference";
+    let source = "Reference text from the retained file";
+    let grant = json!({"text":"HOST-REVISIONS","knowledge":{
+        "cards":[{"id":id,"content":card}], "sources":[{"id":id,"content":source}]}});
+    let read = |call, content: &str| {
+        let revision = blake3::hash(content.as_bytes()).to_hex();
+        ScriptedResponse::Response(
+            200,
+            m4_long_flow_tool_response(
+                call,
+                "context_read",
+                json!({"operation":"read","reference":format!("knowledge:{id}:{revision}"),"max_bytes":512}),
+                call,
+            ),
+        )
+    };
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::InitialSelection,
+        read("read-source", source),
+        read("read-card", card),
+        read("read-other", "unavailable revision"),
+        ScriptedResponse::Response(200, text_response("Checked", "checked-revisions")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!("/host context {grant}\nVerify the source\n/exit\n"),
+        &["--agent", agent.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let wires: Vec<_> = (0..5)
+        .map(|_| f2a_request_body(&server.requests, "knowledge revision"))
+        .collect();
+    server.join();
+    for (wire, expected) in wires[2..].iter().zip([source, card, "stale"]) {
+        let reply = wire["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|row| row["type"] == "function_call_output")
+            .unwrap();
+        assert!(
+            reply["output"].as_str().unwrap().contains(expected),
+            "{reply}"
+        );
+    }
+}
+
+#[test]
+fn local_continuation_uses_current_project_cards_without_a_selector_or_an_old_grant() {
+    let root = TemporaryDirectory::new("knowledge-local");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::Response(
+            200,
+            m4_long_flow_tool_response(
+                "local-source",
+                "context_read",
+                json!({"operation":"read","reference":"knowledge:E-ffffffffffffffffffffffff","max_bytes":512}),
+                "local-read",
+            ),
+        ),
+        ScriptedResponse::Response(200, text_response("Read question", "local-q")),
+        ScriptedResponse::Response(200, text_response("New route", "local-a")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    fs::write(
+        &config,
+        format!(
+            "{}\n[runtime]\ntask_selection = false\n",
+            fs::read_to_string(&config).unwrap()
+        ),
+    )
+    .unwrap();
+    let grant = json!({"text":"HOST-LOCAL","knowledge":{"cards":[{"id":"Q-ffffffffffffffffffffffff","content":"OPEN-QUESTION-317 · knowledge:E-ffffffffffffffffffffffff"}],
+        "sources":[{"id":"E-ffffffffffffffffffffffff","content":"LOCAL-EXCERPT-317"}]}});
+    let output = run_chat(
+        root.path(),
+        &config,
+        &format!(
+            "/host context {grant}\nWork on the question\n/host context {{\"text\":\"HOST-LOCAL\"}}\nContinue independently\n/exit\n"
+        ),
+        &["--agent", agent.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let first = f2a_request_body(&server.requests, "local knowledge");
+    let read = f2a_request_body(&server.requests, "current local excerpt");
+    let next = f2a_request_body(&server.requests, "changed knowledge");
+    server.join();
+    assert!(first.to_string().contains("OPEN-QUESTION-317"));
+    assert!(read.to_string().contains("LOCAL-EXCERPT-317"));
+    assert!(!next.to_string().contains("LOCAL-EXCERPT-317"));
+    assert!(!next.to_string().contains("OPEN-QUESTION-317"));
+    let events = session_events(root.path(), &session_id(root.path()));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event_type"] == "session.task_selection_sample_recorded")
+            .count(),
+        0
+    );
+    let resumed = run_chat(root.path(), &config, "/exit\n", &["--resume", "latest"]);
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
     );
 }

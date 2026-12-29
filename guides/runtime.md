@@ -80,6 +80,26 @@ JSON 视图版本为 `schema_revision: 2`。每行的 `call_end` 描述调用，
 
 在 Unix 上，用 `start_pty({"argv":["sh","debug.sh"],"script_terminal":true})` 启动脚本后，脚本可调用一次 `"$ECHIDNA_BIN" terminal -- python3 -m pdb example.py`。第二个进程使用原启动目录和同一组已声明资源。两个终端的句柄、输入和输出偏移各自独立，最后一个进程退出后释放资源。返回的 `companion_id` 仅为预留编号。用 `list_ptys` 或实际轮询确认启动。入口在使用后或脚本退出时失效，无法接管已有系统终端。
 
+`input_pty` 的 `bytes_written` 只记录终端收到的字节数。在 macOS 上，运行时根据待读字节数分段写入长文本，给交互式编辑器留出处理时间。中断或超时后，前缀可能已经到达程序。先用 `poll_pty` 查看原进程的反应，再决定下一步。运行时不会自动重发。
+
+## 使用项目知识和重新规划
+
+配套的 Web 工作台从 Command Map 的报告、审核和原件生成 **Knowledge**。子任务可以在正常的 `report_submit` 中附带观察、事实、假设或问题。每条关联一项完整的验收条件。事实还要引用该项已提交的文件。主控审核后，假设仍然标为待验证。共享范围限于当前项目。
+
+主控在 `task_launch` 或 `task_advance` 的每个任务上选择 `context_mode`。默认 `shared` 使用本 Mission 的相关材料。`evidence_only` 在新 Session 里只引入原件。`independent` 在新 Session 里从当前任务和原始约束出发，不引入旧判断。`synthesis` 比较相互冲突的说法、适用条件和证据。同一尝试的后续交互沿用该尝试的 Session。已有进程留在原 Session，不能随任务转移。
+
+要复用其他 Mission 的资料，主控可用 `knowledge_search` 提交当前 `mission` 和 `query`，再将选定的 ID 放入任务的 `knowledge_refs`。`evidence_only` 只接受原件 ID，`independent` 不接受旧资料。综合比较时，正反双方一起占用六张卡的额度。未共享的假设留在原 Mission。选择模式与 `task_selection` 开关互相独立。
+
+在同一 Mission 内，报告可以附加 `condition` 描述适用条件。使用 `relation` 关联当前有效条目，`kind` 可选 `supports`、`refutes` 或 `invalidates`，`target` 填目标 ID。反驳保留两方。只有同一主题和版本、有文件依据的事实可以使条目失效。修订同类型、同主题、同版本的条目可改用 `supersedes`。审核通过后生效，旧记录可查。
+
+工作台每次最多提供 6 张知识卡。Chat 开启 **Context** 时可以从中选择，关闭时不自动检索。Command Map 默认使用显式关联，主控也可为单次任务开启语义选择。卡片保留版本、状态和来源编号。要核对原文，可对给出的 `knowledge:E-…` 调用 `context_read` 的 `read` 操作。文本摘录限前 8 KiB，二进制文件和截断部分请打开工作台中的原件。选择卡片只决定本轮参考哪些信息，不能证明内容为真或授予操作权限。
+
+同一输入的工具续接可以反复核对来源。下次输入时工作台重新确定范围。读取原件的工具调用和结果保留在历史中，后续选择不会自动带入这对记录。恢复会话也不会恢复读取资格。
+
+主控可以沿现有任务推进，或用 `task_advance` 的 `reframe: true` 和 `reason` 发布独立路线。此时 `reports` 可为空，引用的旧报告只解释判断改变的原因。原始目标、权限和正式验收条件继续生效，未决工作仍需明确处理。最终路径由 `mission_finish` 的逐项引用和实际依赖决定。
+
+若客户端会填入原生 `task_advance` 的所有字段，发布任务时用 `stop: null`，结束分支时用 `tasks: null`。同时指定两个动作会在执行前被拒绝。
+
 ## 压缩与请求预算
 
 `[runtime].task_selection` 控制 Chat 是否额外请求模型选择历史，默认开启。通过输入框旁的 **Context** 开关或在正常输入边界使用 `/model reload` 应用改动，不会关闭活动终端。关闭后，由本地逻辑保留当前输入、相关历史与约束，预算校验和压缩策略不变。

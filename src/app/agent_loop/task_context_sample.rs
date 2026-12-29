@@ -81,7 +81,7 @@ fn selection_fragments(
             "{INSTRUCTIONS} A constraint update must cite a source whose recorded source_origin is operator_input and source_authority is operator_assertion. A user-role Vision or unclassified legacy item does not acquire operator authority."
         )
     };
-    let instructions = match prompt_version {
+    let mut instructions = match prompt_version {
         None => historical_instructions(),
         Some(1) => format!("{} {CONSTRAINT_GUIDANCE_V1}", historical_instructions()),
         Some(2) => format!(
@@ -89,7 +89,7 @@ fn selection_fragments(
             historical_instructions()
         ),
         Some(3) => include_str!("task_selection_v3.txt").trim_end().to_owned(),
-        Some(4) => format!(
+        Some(4 | selection_refs::VERSION) => format!(
             "{}\n\nIf a context candidate has excerpt_from_task_ref instead of excerpt, its exact excerpt is the goal of the task with that ref. Use the same UTF-8 byte offsets in that goal for source_ranges and constraint_updates.",
             include_str!("task_selection_v3.txt").trim_end()
         ),
@@ -99,13 +99,19 @@ fn selection_fragments(
             });
         }
     };
-    let text = if matches!(prompt_version, Some(2..=4)) {
+    if prompt_version == Some(selection_refs::VERSION) {
+        instructions.push_str("\nPrior task structure is optional. Reuse it or choose a fresh focus and a different interpretation. For a different approach to the same goal, keep its task ref in related_task_refs when switching focus. Preserve applicable operator goals, permissions, constraints and formal acceptance criteria. A change of approach alone never supersedes them.");
+        if candidates.context.iter().any(|row| row.is_knowledge()) {
+            instructions.push_str(" Select only relevant knowledge: references, including contrary evidence and open questions. Selection proves no claim. The executor can inspect cited sources with context_read.");
+        }
+    }
+    let text = if matches!(prompt_version, Some(2..=selection_refs::VERSION)) {
         let mut candidate_payload = serde_json::to_value(candidates).map_err(|error| {
             AgentLoopError::TaskSelectionRejected {
                 reason: error.to_string(),
             }
         })?;
-        if matches!(prompt_version, Some(3 | 4)) {
+        if matches!(prompt_version, Some(3..=selection_refs::VERSION)) {
             // Only omit exact aliases in the wire view. A null source remains
             // distinct from a History event; stored candidates keep both fields.
             for entry in candidate_payload["context"]
@@ -120,7 +126,7 @@ fn selection_fragments(
                 }
             }
         }
-        if prompt_version == Some(4) {
+        if matches!(prompt_version, Some(4 | selection_refs::VERSION)) {
             let mut task_excerpts = BTreeMap::new();
             for task in &candidates.tasks {
                 task_excerpts
@@ -153,6 +159,9 @@ fn selection_fragments(
                 "previous_proposal": previous,
                 "validation_error": candidates.validate_decision(previous).err().map(|e| e.to_string()),
             });
+        }
+        if prompt_version == Some(selection_refs::VERSION) {
+            selection_refs::compact(candidates, &mut candidate_payload);
         }
         format!("{SELECTION_INPUT_MARKER}{candidate_payload}")
     } else {
@@ -1030,7 +1039,7 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
                 hosted_image_default: self.provider.hosted_image_default(),
                 hosted_image_model: self.provider.hosted_image_model().map(str::to_owned),
                 hosted_image_quality: self.provider.hosted_image_quality().map(str::to_owned),
-                selection_prompt_version: Some(4),
+                selection_prompt_version: Some(selection_refs::VERSION),
                 selection_reasoning_effort: actual_selection_capabilities.as_ref().and_then(
                     |capabilities| {
                         capabilities
@@ -1157,7 +1166,7 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
                 });
             }
             let output = completed.assistant_text();
-            let parsed = serde_json::from_str::<TaskSelectionDecision>(&output);
+            let parsed = parse_selection(&output, &prepared.candidates, selection_prompt_version);
             let (decision, rejection) = match parsed {
                 Ok(decision) => {
                     let rejection = prepared

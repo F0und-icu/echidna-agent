@@ -1239,6 +1239,13 @@ where
             &rejected_capture,
             blobs,
         )?;
+        let parse = |output: &str| {
+            crate::app::agent_loop::parse_selection(
+                output,
+                &rejected_capture.candidates,
+                rejected_capture.compile.selection_prompt_version,
+            )
+        };
         match (&rejected.decision, &rejected.rejection) {
             (Some(decision), rejection) => {
                 let reason = rejected_capture
@@ -1248,10 +1255,9 @@ where
                     .ok_or_else(|| invalid("fallback sample contains a valid decision".to_owned()))?
                     .to_string();
                 if let Some(rejection) = rejection {
-                    let parsed: crate::domain::task_context::TaskSelectionDecision =
-                        serde_json::from_str(&rejection.output).map_err(|error| {
-                            invalid(format!("fallback decision output is invalid: {error}"))
-                        })?;
+                    let parsed = parse(&rejection.output).map_err(|error| {
+                        invalid(format!("fallback decision output is invalid: {error}"))
+                    })?;
                     if &parsed != decision || rejection.reason != reason {
                         return Err(invalid(
                             "fallback rejection differs from its decision output".to_owned(),
@@ -1260,11 +1266,9 @@ where
                 }
             }
             (None, Some(rejection)) => {
-                let error = serde_json::from_str::<
-                    crate::domain::task_context::TaskSelectionDecision,
-                >(&rejection.output)
-                .err()
-                .ok_or_else(|| invalid("fallback rejected output is valid".to_owned()))?;
+                let error = parse(&rejection.output)
+                    .err()
+                    .ok_or_else(|| invalid("fallback rejected output is valid".to_owned()))?;
                 if rejection.reason != format!("invalid selection JSON ({:?})", error.classify()) {
                     return Err(invalid("fallback JSON rejection reason differs".to_owned()));
                 }

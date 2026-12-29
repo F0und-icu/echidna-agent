@@ -74,6 +74,9 @@ enum CliCommand {
         /// Bind this JSONL driver to the local Command Map coordinator.
         #[arg(long, value_name = "PORT")]
         command_map_port: Option<std::num::NonZeroU16>,
+        /// Restrict an assigned Session to fresh work or cited originals.
+        #[arg(long, value_enum, requires = "command_map_port")]
+        command_map_isolation: Option<cli_chat::MapIsolation>,
         /// Save diagnostic snapshots of failed Provider requests to this directory.
         #[arg(long, value_name = "DIR")]
         debug_failures: Option<PathBuf>,
@@ -538,6 +541,7 @@ where
             debug_failures,
             output_format,
             command_map_port,
+            command_map_isolation,
             debug,
         }) => {
             if command_map_port.is_some() && matches!(output_format, ChatOutputFormat::Text) {
@@ -553,7 +557,10 @@ where
                         session,
                         domain: domain.map(DomainProfile::from),
                         phase: phase.map(ResearchPhase::from),
-                        command_map_port,
+                        command_map: command_map_port.map(|port| cli_chat::CommandMap {
+                            port,
+                            isolation: command_map_isolation,
+                        }),
                     },
                     debug_failures,
                     debug,

@@ -517,6 +517,32 @@ pub(super) fn selector_candidates(wire: &Value) -> Value {
     value
 }
 
+// A selector label is valid only inside that particular request. For
+// cross-request checks and primary tool calls use the recorded identities.
+pub(super) fn captured_candidates(project: &std::path::Path) -> Value {
+    let events = session_events(project, &session_id(project));
+    let blob = events
+        .iter()
+        .rfind(|event| event["event_type"] == "session.task_context_captured")
+        .unwrap()["payload"]["blob_id"]
+        .as_str()
+        .unwrap();
+    let path = project.join(".echidna/artifacts/blobs/sha256").join(blob);
+    let mut capture: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    capture["candidates"].take()
+}
+
+// Primary context_read uses durable identifiers, never the isolated
+// selector's wire labels.
+pub(super) fn first_input_ref(project: &std::path::Path) -> String {
+    let events = session_events(project, &session_id(project));
+    let first = events
+        .iter()
+        .find(|e| e["event_type"] == "session.task_context_selected")
+        .unwrap();
+    first["payload"]["input_ref"].as_str().unwrap().to_owned()
+}
+
 fn task_reference(candidates: &Value, goal_marker: &str) -> String {
     let tasks = candidates["tasks"]
         .as_array()
@@ -2640,7 +2666,7 @@ fn task_context_reference_correction_preserves_rejected_proposal_and_resumes() {
         assert_eq!(samples[2]["payload"]["schema_version"], 1);
         assert_eq!(
             selector_candidates(&wires[3])["previous_selection"]["previous_proposal"],
-            samples[1]["payload"]["decision"]
+            invalid(&selector_candidates(&wires[2]))
         );
         let selected = events
             .iter()
@@ -2923,10 +2949,17 @@ fn task_context_partial_core_scope_expands_before_adoption_and_resumes() {
     assert_eq!(samples.len(), 4);
     assert_eq!(samples[2]["payload"]["schema_version"], 2);
     assert_eq!(samples[3]["payload"]["schema_version"], 1);
+    let expansion = selector_candidates(&wires[4]);
+    let mut prior = expansion["previous_selection"]["previous_proposal"].clone();
+    let task = json!(format!("task:{}", first_input_ref(root.path())));
+    assert_eq!(prior["focus"]["task_ref"], expansion["tasks"][0]["ref"]);
     assert_eq!(
-        samples[2]["payload"]["decision"],
-        selector_candidates(&wires[4])["previous_selection"]["previous_proposal"]
+        prior["scope_classifications"][0]["scope"]["task_ref"],
+        expansion["tasks"][0]["ref"]
     );
+    prior["focus"]["task_ref"] = task.clone();
+    prior["scope_classifications"][0]["scope"]["task_ref"] = task;
+    assert_eq!(samples[2]["payload"]["decision"], prior);
     let selected = events
         .iter()
         .rfind(|e| e["event_type"] == "session.task_context_selected")
@@ -6463,7 +6496,7 @@ fn task_context_progress_references_real_failures_results_and_never_replays_them
     let root = TemporaryDirectory::new("task-context-progress-sources");
     initialize_project(root.path());
     let agent = definition(root.path(), None);
-    let mut task = String::new();
+    let project = root.path().to_owned();
     let server = super::agent_evolution::server_with_wait(
         move |index, wire| {
             if index == 0 {
@@ -6485,7 +6518,7 @@ fn task_context_progress_references_real_failures_results_and_never_replays_them
                 2 => text_response("ALPHA-ATTEMPTS-RECORDED", "progress-a-final"),
                 3 => {
                     let candidates = selector_candidates(wire);
-                    task = task_reference(&candidates, "TASK-ALPHA");
+                    assert_eq!(task_reference(&candidates, "TASK-ALPHA"), "t0");
                     text_response(&json!({"relation":"new","focus":{"kind":"new_from_input","input_ref":candidates["input"]["ref"]},
                 "related_task_refs":[],"required_context_refs":[],"unresolved_references":[]}).to_string(),"progress-selection")
                 }
@@ -6494,7 +6527,7 @@ fn task_context_progress_references_real_failures_results_and_never_replays_them
                         (
                             "read-task-progress",
                             "context_read",
-                            json!({"operation":"progress","task_ref":task,"max_bytes":16384}),
+                            json!({"operation":"progress","task_ref":format!("task:{}", first_input_ref(&project)),"max_bytes":16384}),
                         ),
                         (
                             "read-missing-progress",
