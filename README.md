@@ -1,9 +1,11 @@
-<a href="assets/readme-banner-still.png"><picture>
-  <source media="(prefers-reduced-motion: reduce) and (max-width: 680px)" srcset="assets/readme-banner-mobile-still.png">
-  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme-banner-still.png">
-  <source media="(max-width: 680px)" srcset="assets/readme-banner-mobile.gif">
-  <img src="assets/readme-banner.gif" width="100%" alt="Echidna Agent · 本地 Rust 运行时。蝶翼周围的轨道连接上下文、模型、工具与检查点。">
-</picture></a>
+<p>
+  <a href="assets/readme-banner-still.png"><picture>
+    <source media="(prefers-reduced-motion: reduce) and (max-width: 680px)" srcset="assets/readme-banner-mobile-still.png">
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme-banner-still.png">
+    <source media="(max-width: 680px)" srcset="assets/readme-banner-mobile.gif">
+    <img src="assets/readme-banner.gif" width="100%" alt="Echidna Agent · 本地 Rust 运行时。蝶翼周围的轨道连接上下文、模型、工具与检查点。">
+  </picture></a>
+</p>
 
 <p align="center"><strong>在终端运行 Agent，随时查看执行记录。</strong></p>
 
@@ -70,10 +72,12 @@ echidna --config "$CONFIG" doctor
 
 </details>
 
-<a href="assets/capabilities.svg"><picture>
-  <source media="(max-width: 680px)" srcset="assets/capabilities-mobile.svg">
-  <img src="assets/capabilities.svg" width="100%" alt="用文件定义 Agent，按任务选择上下文，核对命令回执，保留会话终端。">
-</picture></a>
+<p>
+  <a href="assets/capabilities.svg"><picture>
+    <source media="(max-width: 680px)" srcset="assets/capabilities-mobile.svg">
+    <img src="assets/capabilities.svg" width="100%" alt="用文件定义 Agent，按任务选择上下文，核对命令回执，保留会话终端。">
+  </picture></a>
+</p>
 
 <a id="第一条任务"></a>
 
@@ -119,10 +123,12 @@ echidna --config "$CONFIG" chat --resume latest
 
 下面换到有命令工具的会话，用两个 Python 示例函数检查单位。终端上半段是手动复核，随后查询的是 **Agent 先前运行脚本时保存的回执**。两次执行各有自己的结果。
 
-<a href="assets/cli-receipt.png"><picture>
-  <source media="(max-width: 680px)" srcset="assets/cli-receipt-mobile.png">
-  <img src="assets/cli-receipt.png" width="100%" alt="终端中复查超时换算脚本，读取 Agent 已保存的命令回执。退出码为 0，输出采集完整。">
-</picture></a>
+<p>
+  <a href="assets/cli-receipt.png"><picture>
+    <source media="(max-width: 680px)" srcset="assets/cli-receipt-mobile.png">
+    <img src="assets/cli-receipt.png" width="100%" alt="终端中复查超时换算脚本，读取 Agent 已保存的命令回执。退出码为 0，输出采集完整。">
+  </picture></a>
+</p>
 
 <p align="right"><sub>本地 CLI 实录 · <a href="assets/readme-visuals.md">脚本与截图来源</a> · <a href="https://github.com/F0und-icu/echidna-web#command-map">在 Web 查看排查路径 ↗</a></sub></p>
 
@@ -155,12 +161,14 @@ echidna session commands SESSION_ID --json
 
 一个原生会话绑定一个 Agent 定义，运行一个 AgentLoop。模型决定调用工具后，运行时先保存模型回复，再执行命令。进入下一次模型请求前，还要把工具结果和对应的调用一起保存。
 
-<a href="assets/session-flow-still.png"><picture>
-  <source media="(prefers-reduced-motion: reduce) and (max-width: 680px)" srcset="assets/session-flow-mobile-still.png">
-  <source media="(prefers-reduced-motion: reduce)" srcset="assets/session-flow-still.png">
-  <source media="(max-width: 680px)" srcset="assets/session-flow-mobile.gif">
-  <img src="assets/session-flow.gif" width="100%" alt="一个会话的工具调用。上下文传给模型，模型回复写入检查点，命令执行后配对保存工具结果，再进入下一步。">
-</picture></a>
+<p>
+  <a href="assets/session-flow-still.png"><picture>
+    <source media="(prefers-reduced-motion: reduce) and (max-width: 680px)" srcset="assets/session-flow-mobile-still.png">
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/session-flow-still.png">
+    <source media="(max-width: 680px)" srcset="assets/session-flow-mobile.gif">
+    <img src="assets/session-flow.gif" width="100%" alt="一个会话的工具调用。上下文传给模型，模型回复写入检查点，命令执行后配对保存工具结果，再进入下一步。">
+  </picture></a>
+</p>
 
 <p align="right"><sub>执行顺序示意 · <a href="assets/session-flow-still.png">静态图</a> · <a href="assets/architecture-overview.svg">多会话架构</a> · <a href="guides/architecture.md">源码导览 ↗</a></sub></p>
 

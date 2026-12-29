@@ -1,9 +1,11 @@
-<a href="assets/readme-banner-still.png"><picture>
-  <source media="(prefers-reduced-motion: reduce) and (max-width: 680px)" srcset="assets/readme-banner-mobile-still.png">
-  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme-banner-still.png">
-  <source media="(max-width: 680px)" srcset="assets/readme-banner-mobile.gif">
-  <img src="assets/readme-banner.gif" width="100%" alt="Echidna Agent · A local Rust runtime. A butterfly orbits the context, model, tools and checkpoint of one session.">
-</picture></a>
+<p>
+  <a href="assets/readme-banner-still.png"><picture>
+    <source media="(prefers-reduced-motion: reduce) and (max-width: 680px)" srcset="assets/readme-banner-mobile-still.png">
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme-banner-still.png">
+    <source media="(max-width: 680px)" srcset="assets/readme-banner-mobile.gif">
+    <img src="assets/readme-banner.gif" width="100%" alt="Echidna Agent · A local Rust runtime. A butterfly orbits the context, model, tools and checkpoint of one session.">
+  </picture></a>
+</p>
 
 <p align="center"><strong>Run a local agent. Inspect its work.</strong></p>
 
@@ -70,10 +72,12 @@ A `"status": "ready"` result means the local configuration passed validation. `d
 
 </details>
 
-<a href="assets/capabilities.svg"><picture>
-  <source media="(max-width: 680px)" srcset="assets/capabilities-mobile.svg">
-  <img src="assets/capabilities.svg" width="100%" alt="Agent definitions, task context, command receipts and terminals that belong to a session.">
-</picture></a>
+<p>
+  <a href="assets/capabilities.svg"><picture>
+    <source media="(max-width: 680px)" srcset="assets/capabilities-mobile.svg">
+    <img src="assets/capabilities.svg" width="100%" alt="Agent definitions, task context, command receipts and terminals that belong to a session.">
+  </picture></a>
+</p>
 
 <a id="first-task"></a>
 
@@ -119,10 +123,12 @@ Your shell keeps the temporary path in `$PROJECT`. For ongoing work, run `init` 
 
 In a session with command tools, two small Python functions illustrate the unit change. The terminal starts with a manual check. The next command retrieves **the saved receipt for the agent’s earlier run**. Each execution has its own result.
 
-<a href="assets/cli-receipt.png"><picture>
-  <source media="(max-width: 680px)" srcset="assets/cli-receipt-mobile.png">
-  <img src="assets/cli-receipt.png" width="100%" alt="A shell check of timeout units followed by the saved receipt for an earlier agent command. The direct process exited with code zero and output capture was complete.">
-</picture></a>
+<p>
+  <a href="assets/cli-receipt.png"><picture>
+    <source media="(max-width: 680px)" srcset="assets/cli-receipt-mobile.png">
+    <img src="assets/cli-receipt.png" width="100%" alt="A shell check of timeout units followed by the saved receipt for an earlier agent command. The direct process exited with code zero and output capture was complete.">
+  </picture></a>
+</p>
 
 <p align="right"><sub>Local CLI capture · <a href="assets/readme-visuals.md">Script and sources</a> · <a href="https://github.com/F0und-icu/echidna-web#command-map">Follow the investigation in Web ↗</a></sub></p>
 
@@ -155,12 +161,14 @@ Batches list members in their original order. Stopping a turn interrupts the com
 
 Each session binds one agent definition and runs one AgentLoop. When the model requests a tool, the runtime saves the reply before executing the command. It then saves the result with its matching call before the next model request.
 
-<a href="assets/session-flow-still.png"><picture>
-  <source media="(prefers-reduced-motion: reduce) and (max-width: 680px)" srcset="assets/session-flow-mobile-still.png">
-  <source media="(prefers-reduced-motion: reduce)" srcset="assets/session-flow-still.png">
-  <source media="(max-width: 680px)" srcset="assets/session-flow-mobile.gif">
-  <img src="assets/session-flow.gif" width="100%" alt="The model receives context. The runtime checkpoints the reply, runs a command and checkpoints the paired result before the next step.">
-</picture></a>
+<p>
+  <a href="assets/session-flow-still.png"><picture>
+    <source media="(prefers-reduced-motion: reduce) and (max-width: 680px)" srcset="assets/session-flow-mobile-still.png">
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/session-flow-still.png">
+    <source media="(max-width: 680px)" srcset="assets/session-flow-mobile.gif">
+    <img src="assets/session-flow.gif" width="100%" alt="The model receives context. The runtime checkpoints the reply, runs a command and checkpoints the paired result before the next step.">
+  </picture></a>
+</p>
 
 <p align="right"><sub>Execution order · <a href="assets/session-flow-still.png">Still frame</a> · <a href="assets/architecture-overview.svg">Multiple sessions</a> · <a href="guides/architecture.en.md">Architecture guide ↗</a></sub></p>
 
