@@ -13,6 +13,8 @@
   <a href="#快速开始">快速开始</a> ·
   <a href="#系统图">系统图</a> ·
   <a href="#任务上下文">任务上下文</a> ·
+  <a href="#命令回执与终端">命令回执与终端</a> ·
+  <a href="CHANGELOG.md">更新日志</a> ·
   <a href="#指南">指南</a>
 </p>
 
@@ -30,11 +32,11 @@ Echidna 是面向个人使用的本地优先 Agent Harness，以 Rust 编写。�
 项目文件、工具执行和会话记录保存在本地；若配置远端模型，所选请求内容会发送给该 Provider。
 工具按当前用户权限执行，Harness 不内置沙箱或执行确认层。
 
-**分支试用 · [项目能力画像](guides/capabilities.md)**
-
-在项目内运行 `echidna --config provider.toml capabilities`，或在对话中输入
-`/capabilities`。离线查看模型配置、最近调用、原件核验、质量分母和快照差异。
-试用时请构建当前分支，下方默认安装器跟随主分支。
+| 想做什么 | 从哪里开始 |
+| --- | --- |
+| 选一个能看图或处理长文档的模型 | 用 [能力画像](guides/capabilities.md) 区分配置声明、服务观测和同条件下的核验结果。 |
+| 让多个会话排查同一个问题 | 在 [Command Map](#系统图) 里给出目标和验收条件，主控根据证据继续拆解或改换路线。 |
+| 复查一次命令，或继续上次的交互 | 在 [命令回执与终端](#命令回执与终端) 中区分已保存的结果与当前进程。 |
 
 ## 快速开始
 
@@ -61,11 +63,15 @@ curl -fsSL https://raw.githubusercontent.com/F0und-icu/echidna-web/main/scripts/
 
 **连接项目**
 
+在新项目根目录先运行一次 `"$HOME/.local/bin/echidna" init`。已有项目沿用原目录和配置。
+
 ```sh
 "$HOME/.local/bin/echidna-web" --project /path/to/project --config /path/to/provider.toml
 ```
 
 ### 只用 CLI：v0.0.3 Release
+
+以下为历史版本的预编译包。使用本文的能力画像、Agent 终端和任务图联动功能时，请从两个仓库的 `main` 一起构建。新版保存的会话可能需要新版 CLI 才能继续。
 
 从[最新 Release](https://github.com/F0und-icu/echidna-agent/releases/latest)下载；解压前校验
 [SHA256SUMS](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/SHA256SUMS)。
@@ -133,22 +139,37 @@ v0.0.3 二进制不包含本次更改。
 独立 CLI 从一个 Session 开始。需要时，Web 可在进程外用共享任务图协调多个子 Session；
 Provider 配置可复用，而每个 Session 单独绑定 Agent 定义、上下文和历史。
 
-Web 启动 Command Map 时会为 JSONL 进程指定本机协调端口。子会话调用无参数的
-`task_claim` 原子认领当前节点，驱动自动绑定本轮唤醒 ID。单独调用 `report_submit`
-提交检查和证据，成功回执和工具结果写入后即结束本轮，无需模型再回复一次。
-主控核对证据并用 `report_review` 通过或退回。普通 Chat 不加载这些工具。
+例如排查月末账差，主控可以让一个会话独立核账，另一个会话实现对账工具。
+如果去重后仍有差异，主控可以沿用已验收的结果检查退款，也可以让新会话从原始流水重新判断。
+改换路线时，用户给定的目标、权限和验收条件始终保留。
+
+| 阶段 | Command Map 的原生工具 |
+| --- | --- |
+| 选模 | 主控通过 `model_preflight`、`model_recommend` 比较输入类型、上下文和渠道状态，用 `model_apply` 为子会话应用并回读配置。 |
+| 派工 | 主控用 `worker_create` 和 `task_launch` 建立首批任务。子会话用无参数的 `task_claim` 原子认领当前任务。 |
+| 复核 | 子会话用 `report_submit` 提交检查与证据。主控用 `report_review` 通过或退回，用 `task_advance` 继续、转向或结束分支。 |
+| 验收 | 主控用 `mission_finish` 将每项验收条件关联到已接受的报告。单独提交报告或最终答复并收到匹配的成功回执后，当前回合直接结束。 |
+
+这些工具由 Web 通过本机协调端口提供给相应角色。普通 Chat 可使用 `/capabilities` 离线查看项目画像。画像会区分模型声明、最近观测和未知项。选模时可以查询服务目录，实际推理结果仍需单独核实。
 
 [![Echidna 架构：可选 Web 协调器连接独立 Native Sessions，每个 Session 各有一个 AgentLoop。](assets/architecture-overview.svg)](assets/architecture-overview.svg)
 
 ## 任务上下文
 
-在同一个 Chat 里继续、切换或返回任务。Echidna 从本地历史检索候选，再由有限的模型选择
-和纠正流程决定材料，最后编译本轮上下文。完整历史仍留在同一个 Session。
+Chat 输入框旁的 **Context** 控制是否额外请求模型挑选历史，默认开启。关闭后由本地逻辑保留当前输入、相关历史和约束，同一会话仍可继续工作。CLI 可在配置的 `[runtime]` 中设置 `task_selection`。
+
+Command Map 默认按任务关联提供材料。主控可为单条指令开启 `task_selection`，并单独选择共享上下文、仅看原件、独立判断或综合比较。每个 Mission 保留自己的问题和判断。跨 Mission 引用须从项目库明确选取已审核材料。详见[项目知识与重新规划](guides/runtime.md#使用项目知识和重新规划)。
 
 [![自动任务上下文：本地检索、有界选择与纠正、上下文编译和完整 Session 历史。](assets/task-context-flow.svg)](assets/task-context-flow.svg)
+
+## 命令回执与终端
+
+在项目目录执行 `echidna session commands SESSION_ID --json`，可分别核对调用结束原因、直接进程结果、输出是否截断和原始记录时间。批量命令逐项展示，缺失的结果保留为未知。
+
+需要跨回合保留解释器或调试进程时，Agent 可用 `list_ptys` 找到当前会话持有的终端。Unix 脚本可在启用 `script_terminal` 后请求一个配套终端。Web 只展示所选会话的终端，切换页面不会结束进程。原运行时退出后，查看历史或 `/resume` 都无法恢复进程内存。详见[持续交互](guides/runtime.md#在同一会话继续调试)。
 
 ## 指南
 
 [配置与接入](guides/setup.md) · [Agent 定义](guides/agents.md) · [任务上下文](guides/task-context.md) ·
 [日常使用](guides/runtime.md) · [架构与开发](guides/architecture.md) ·
-[配置模板](examples/README.md) · [更新记录](CHANGELOG.md)
+[能力画像与选模](guides/capabilities.md) · [配置模板](examples/README.md) · [更新日志](CHANGELOG.md)

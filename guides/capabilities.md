@@ -1,10 +1,10 @@
 # 项目能力画像
 
-这是一项独立分支实验。使用同一分支的原生程序和 Web，可以在断网、关闭会话后查看项目上次知道什么，哪些判断还需要新证据。查询只在本机刷新索引。它不会测试模型、登录账号、修改配置、恢复会话或发起评测。
+使用配套的原生程序和 Web，可以在断网、关闭会话后查看项目保存的观测，判断哪些结论还需要新证据。查询只在本机刷新索引。它不会测试模型、登录账号、修改配置、恢复会话或发起评测。
 
 ## 从配置开始
 
-先在本分支执行 `cargo build --locked`，再在已初始化的项目中运行下列命令。示例中的 `echidna` 指刚刚构建的二进制文件，`provider.toml` 是该项目的实际配置。
+使用[工作台安装器](../README.md#快速开始)安装当前源码，或在原生仓库执行 `cargo build --locked`。在已初始化的项目中运行下列命令，将 `echidna` 和 `provider.toml` 替换为本机的程序及配置路径。
 
 ```sh
 echidna --config provider.toml capabilities
@@ -28,7 +28,7 @@ echidna --config provider.toml capabilities --subject activity:amount --since 2
 
 ## Command Map 选模
 
-同一开发分支的 Web 启动 Command Map 后，主控在自己的回合中可为子会话调用以下原生工具。普通 Chat 和执行子会话不提供这些工具。
+Web 启动 Command Map 后，主控在自己的回合中可为子会话调用以下原生工具。普通 Chat 和执行子会话不提供这些工具。
 
 | 工具 | 用法 |
 | --- | --- |

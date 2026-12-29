@@ -5,6 +5,35 @@ changes remain available in Git history.
 
 ## Unreleased
 
+### Command Map, knowledge and Session continuity — 2026-12-29
+
+- Commanders can check model availability and task fit, compare local
+  evidence and apply a choice to an idle child. A successful configuration
+  readback is separate from a successful model request.
+- Native tools can create workers, publish tasks, advance from accepted
+  reports and finish a Mission against its original criteria. A commander
+  can open an independent route and retain the reason for the change.
+- Each task can use shared context, original evidence only, an independent
+  assessment or a synthesis. Explicit references make reviewed project
+  material available across Missions. The source grant is scoped to one input.
+- Chat can toggle the extra history selection request. Command Map can enable
+  it for one instruction. Local selection preserves constraints and is checked
+  on replay. Keep a compatible CLI for Sessions that use the new records.
+- Standalone report submission now preserves the original optional fields
+  when checking the call against its stored result. Confirmed reports and
+  final answers end the turn without an extra completion request.
+
+### Command history and Agent terminals — 2026-12-29
+
+- `echidna session commands SESSION_ID --json` exposes a version 2 read-only
+  view of calls and batch members. Direct process outcomes, output capture,
+  missing evidence and interrupted waits are recorded separately.
+- The Agent can find and continue live PTYs in the owning Session across
+  turns. An opted-in Unix script can launch one companion with its own
+  handle and output cursor. Reading old receipts cannot reattach a process.
+- An active terminal or background job keeps its Session during a pending
+  Agent update. Ordinary one-shot command execution remains unchanged.
+
 ### Offline capability profiles
 
 - Inspect project resources, supporting evidence and changes with

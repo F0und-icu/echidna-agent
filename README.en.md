@@ -13,6 +13,8 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#system-map">System map</a> ·
   <a href="#task-context">Task context</a> ·
+  <a href="#command-receipts-and-terminals">Commands and terminals</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
   <a href="#guides">Guides</a>
 </p>
 
@@ -33,11 +35,11 @@ Project files, tool execution and Session records stay local. If configured with
 a remote model, selected request content is sent to that Provider. Tools run with
 your user permissions; the Harness has no built-in sandbox or execution approval layer.
 
-**Branch preview · [Project capability profiles](guides/capabilities.md)**
-
-Build this checkout to try `echidna --config provider.toml capabilities` or
-`/capabilities` in Chat. Inspect the local catalog, service observations, checked
-fields, sample coverage and changes offline. The default installer follows main.
+| Goal | Start here |
+| --- | --- |
+| Choose a model for images or long documents | Compare configured capabilities, recent service observations and verified results in [project profiles](guides/capabilities.md) (Chinese). |
+| Investigate a problem across Sessions | Give [Command Map](#system-map) a goal and acceptance criteria. The commander can change direction as evidence comes in. |
+| Check the outcome of a command or return to an interpreter | Use [command receipts and terminals](#command-receipts-and-terminals) to distinguish past results from live processes. |
 
 ## Quick start
 
@@ -68,11 +70,18 @@ Then open [the local workbench](http://127.0.0.1:8765).
 
 **Connect a project**
 
+For a new project, run `"$HOME/.local/bin/echidna" init` once in its root.
+For an existing project, use its original directory and configuration.
+
 ```sh
 "$HOME/.local/bin/echidna-web" --project /path/to/project --config /path/to/provider.toml
 ```
 
 ### CLI only: v0.0.3 Release
+
+The downloads below are older CLI builds. Build both repositories from
+`main` for capability profiles, Agent terminals and the current Command Map.
+Sessions written by a newer CLI may require that version to resume.
 
 Download from the [latest Release](https://github.com/F0und-icu/echidna-agent/releases/latest).
 Check [SHA256SUMS](https://github.com/F0und-icu/echidna-agent/releases/download/v0.0.3/SHA256SUMS)
@@ -157,22 +166,55 @@ Harness to manage a shared task graph and separate child Sessions. Provider
 configuration can be shared; each Session keeps its own Agent binding, context
 and history.
 
-Command Map supplies a local coordinator port to its JSONL drivers. A child
-calls `task_claim` without arguments. The driver binds the current wake.
-A successful standalone `report_submit` closes the turn when the receipt and
-result are durable, saving a model request. The commander verifies the
-evidence and calls `report_review` to accept or return the report. Ordinary
-Chats do not load these tools.
+For a month-end discrepancy, one Session can check the totals independently
+while another builds a reconciliation tool. If removing duplicates leaves a
+gap, the commander can investigate refunds using accepted findings or ask a
+fresh Session to start from the original exports. The user's goal, permissions
+and acceptance criteria still apply when the plan changes.
+
+| Stage | Native Command Map tools |
+| --- | --- |
+| Model choice | The commander can check and compare routes with `model_preflight` and `model_recommend`, then use `model_apply` to configure a worker and read back its active settings. |
+| Dispatch | The commander calls `worker_create` and `task_launch`. A child calls `task_claim` with no arguments to claim its assignment atomically. |
+| Review | Children submit checks and evidence with `report_submit`. The commander uses `report_review` to accept or return a report and `task_advance` to continue, change direction or close a branch. |
+| Completion | The commander maps each criterion to accepted reports with `mission_finish`. A matching, successful standalone report or finish ends the turn once the result is durable. |
+
+Web exposes these tools to the appropriate roles through its local coordinator.
+In ordinary Chat, `/capabilities` shows local observations, declarations and
+unknowns offline. Model selection can query a catalog. Actual inference and
+task outcomes require separate evidence.
 
 [![Echidna architecture: optional Web coordination connects separate Native Sessions, each with one AgentLoop.](assets/architecture-overview.svg)](assets/architecture-overview.svg)
 
 ## Task context
 
-Continue, switch or return to work in the same Chat. Echidna retrieves local
-history candidates, uses bounded model selection and correction, then compiles
-the current context. Complete history remains in the Session.
+**Context** beside the Chat composer controls the extra model request for
+history selection. It defaults to on. With it off, local selection keeps the
+current input, relevant history and constraints. In the CLI, set
+`task_selection` under `[runtime]`.
+
+Command Map uses task links by default. The commander can enable
+`task_selection` for one instruction and separately choose shared context,
+original evidence only, an independent assessment or a synthesis. Each
+Mission keeps its own questions and conclusions. Reuse across Missions
+requires explicit references to reviewed project material. See
+[project knowledge and changes of plan](guides/runtime.en.md#using-project-knowledge-and-revisiting-a-plan).
 
 [![Automatic task context: local retrieval, bounded selection and correction, context compilation and complete Session history.](assets/task-context-flow.svg)](assets/task-context-flow.svg)
+
+## Command receipts and terminals
+
+Run `echidna session commands SESSION_ID --json` in the project to check
+how a call ended, what happened to its direct process, whether output was
+truncated and when it was observed. Batches show one row per member.
+Missing results remain unknown.
+
+To continue a debugger or interpreter across turns, the Agent can call
+`list_ptys` in the Session that owns the process. On Unix a script launched
+with `script_terminal` can request one companion terminal. Web shows only
+the selected Session's terminals. Changing tabs leaves the program running.
+After its runtime exits, history and `/resume` cannot recover process memory.
+See [interactive programs](guides/runtime.en.md#continue-an-interactive-program-in-the-same-session).
 
 ## Guides
 
