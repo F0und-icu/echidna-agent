@@ -32,13 +32,30 @@ echidna session commands "$session" --json |
 
 ## Architecture and artwork
 
-[Session architecture](architecture-overview.svg) and [task context](task-context-flow.svg) are original illustrations. The earlier [cover](readme-banner-still.png) and capability diagrams for [desktop](capabilities.svg) and [mobile](capabilities-mobile.svg) remain available as source artwork. The diagrams describe ownership and data flow. Their animation timing has no relation to request latency.
+The cover pairs Echidna’s flowing E and four-wing butterfly with the four parts of a session. The command diagram follows one tool request through both checkpoints. The moving dots show order and direction. They carry no timing data.
 
-To rebuild the original cover GIF and still frame, install Chromium and ffmpeg. In the Web checkout, run `npm ci` once to install the renderer’s dependencies, including `playwright-core`.
+| Artwork | Desktop | Phone |
+| --- | --- | --- |
+| Cover | [SVG](readme-banner.svg) · [Still](readme-banner-still.png) · [GIF](readme-banner.gif) | [SVG](readme-banner-mobile.svg) · [Still](readme-banner-mobile-still.png) · [GIF](readme-banner-mobile.gif) |
+| Features | [SVG](capabilities.svg) | [SVG](capabilities-mobile.svg) |
+| Command flow | [SVG](session-flow.svg) · [Still](session-flow-still.png) · [GIF](session-flow.gif) | [SVG](session-flow-mobile.svg) · [Still](session-flow-mobile-still.png) · [GIF](session-flow-mobile.gif) |
+
+Both README languages use the mobile layout at 680 CSS pixels and below. Readers who prefer reduced motion get a still frame at either width. The guides also include a [multi-session overview](architecture-overview.svg) and a [task context diagram](task-context-flow.svg).
+
+### Rebuild the illustrations
+
+Install Node.js 22.16+, npm, Chromium and ffmpeg. Use the [Web renderer](https://github.com/F0und-icu/echidna-web/blob/main/docs/readme/render.mjs) from a local Web checkout. The command below installs its dependencies, including `playwright-core`, and rebuilds both sizes from the SVGs. Each animation runs for eight seconds at twelve frames per second.
 
 ```sh
-cd /path/to/echidna-web
-npm ci
-node docs/readme/render.mjs --chrome /path/to/chrome \
-  --source /path/to/echidna-agent/assets/readme-banner.svg
+(
+  set -e
+  cd /path/to/echidna-web
+  npm ci
+  ART=/path/to/echidna-agent/assets
+  for name in readme-banner readme-banner-mobile session-flow session-flow-mobile
+  do
+    node docs/readme/render.mjs --chrome /path/to/chrome \
+      --source "$ART/$name.svg"
+  done
+)
 ```

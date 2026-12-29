@@ -1,31 +1,25 @@
-# Echidna Agent
-
-[简体中文](README.md) · [Quick start](#quick-start) · [Guides](#guides) · [Changelog](CHANGELOG.md)
-
-Echidna is a local agent runtime written in Rust. Ask an agent to read a project, run a check or keep a debugger open across turns. You can inspect what ran and pick up a saved conversation later. Markdown files describe how the agent works. TOML selects its models and tools. Use the CLI on its own or manage several sessions in [Echidna Web](https://github.com/F0und-icu/echidna-web).
-
-<a href="assets/cli-receipt.png"><picture>
-  <source media="(max-width: 680px)" srcset="assets/cli-receipt-mobile.png">
-  <img src="assets/cli-receipt.png" width="100%" alt="A shell check of timeout units followed by the saved receipt for an earlier agent command. The direct process exited with code zero and output capture was complete.">
+<a href="assets/readme-banner-still.png"><picture>
+  <source media="(prefers-reduced-motion: reduce) and (max-width: 680px)" srcset="assets/readme-banner-mobile-still.png">
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme-banner-still.png">
+  <source media="(max-width: 680px)" srcset="assets/readme-banner-mobile.gif">
+  <img src="assets/readme-banner.gif" width="100%" alt="Echidna Agent · A local Rust runtime. A butterfly orbits the context, model, tools and checkpoint of one session.">
 </picture></a>
 
-A timeout of `5` meant seconds in one version of a sample SDK and milliseconds in the next. The terminal shows a manual check, followed by a lookup of the agent’s earlier run. Each has its own result. [How we captured the example](assets/readme-visuals.md) · [Follow the investigation in Web](https://github.com/F0und-icu/echidna-web#command-map)
+<p align="center"><strong>Run a local agent. Inspect its work.</strong></p>
+
+<p align="center">
+  <a href="README.md">中文</a> ·
+  <a href="#quick-start">Start</a> ·
+  <a href="#command-receipts-and-terminals">Receipts</a> ·
+  <a href="#system-map">Flow</a> ·
+  <a href="#guides">Guides</a>
+</p>
 
 ## Quick start
 
-### Choose an installation
+**Echidna Agent** is a local runtime written in Rust. Write instructions in Markdown and choose models and tools in TOML. Run the CLI on its own or connect it to [Echidna Web](https://github.com/F0und-icu/echidna-web).
 
-**To explore without a model account**, install the CLI and Web together on macOS or Linux. The installer builds both repositories from `main`. You’ll need curl, Bash, Git, Rust with rustup, a C toolchain, Node.js 22.16+ and npm. The initial build needs network access.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/F0und-icu/echidna-web/main/scripts/install.sh -o install-echidna.sh
-bash install-echidna.sh
-"$HOME/.local/bin/echidna-web" --demo
-```
-
-Open [127.0.0.1:8765](http://127.0.0.1:8765). The CLI reads notes in a temporary project. A local test service supplies the model responses. Press `Ctrl+C` to exit and remove the demo. See [installation options](https://github.com/F0und-icu/echidna-web/blob/main/docs/guide.md#installation) for updates and version pinning.
-
-**For the CLI alone**, install Git, rustup and your system’s build tools. The repository pins Rust 1.93.1. Run the following commands in the same shell.
+To build from source, install Git, rustup and your system’s build tools. The repository pins Rust 1.93.1.
 
 ```sh
 git clone https://github.com/F0und-icu/echidna-agent.git
@@ -35,11 +29,29 @@ export PATH="$PWD/target/release:$PATH"
 echidna --version
 ```
 
-If you installed the workbench, run `export PATH="$HOME/.local/bin:$PATH"` and download a [configuration template](examples/README.md) directly. You can skip the source build.
+<details>
+<summary><strong>Try the CLI and Web together</strong>　Run a local demo without a model account</summary>
 
-### Connect a model
+On macOS or Linux, install curl, Bash, Git, Rust with rustup, a C toolchain, Node.js 22.16+ and npm. The installer builds both projects from `main` and needs network access the first time.
 
-From a source checkout, copy the text model template outside the repository. If you already have a configuration or downloaded a template separately, skip the copy and set `CONFIG` to its absolute path. This keeps `--config` working when you change directories.
+```sh
+curl -fsSL \
+  https://raw.githubusercontent.com/F0und-icu/echidna-web/main/scripts/install.sh \
+  -o install-echidna.sh
+bash install-echidna.sh
+"$HOME/.local/bin/echidna-web" --demo
+```
+
+Open [127.0.0.1:8765](http://127.0.0.1:8765). The CLI reads notes in a temporary project. A local script supplies the model replies. Press `Ctrl+C` to exit and remove the demo.
+
+If you used the installer, skip the source build. Run `export PATH="$HOME/.local/bin:$PATH"` and download a [configuration template](examples/README.md). [Installation paths, updates and version pinning](https://github.com/F0und-icu/echidna-web/blob/main/docs/guide.md#installation)
+
+</details>
+
+<details>
+<summary><strong>Connect a model</strong>　API key · Codex · ChatGPT</summary>
+
+From the source checkout, copy the text model template outside the repository. If you already have a configuration or downloaded a template separately, skip the copy and set `CONFIG` to the file’s absolute path. This keeps `--config` working when you change directories.
 
 ```sh
 CONFIG="$HOME/.config/echidna/provider.toml"
@@ -48,51 +60,81 @@ cp -n examples/provider.toml "$CONFIG"
 chmod 600 "$CONFIG"
 ```
 
-Edit `"$CONFIG"` to set `base_url`, `model` and the capabilities your service supports. Follow the [key setup instructions](guides/setup.en.md#environment-variables-and-keys) to export `CYBER_AGENT_PRIMARY_API_KEY` in this shell. For subscription access, use the template and sign-in steps for [Codex](guides/setup.en.md#codex-compatible-subscription-sign-in) or [ChatGPT](guides/setup.en.md#chatgpt-subscription-sign-in).
+Edit `"$CONFIG"` to set `base_url`, `model` and the capabilities your service supports. Follow the [key setup instructions](guides/setup.en.md#environment-variables-and-keys) to export `CYBER_AGENT_PRIMARY_API_KEY` in this shell. For a subscription, use the template and sign-in steps for [Codex](guides/setup.en.md#codex-compatible-subscription-sign-in) or [ChatGPT](guides/setup.en.md#chatgpt-subscription-sign-in).
 
 ```sh
 echidna --config "$CONFIG" doctor
 ```
 
-A `"status": "ready"` result means the local configuration passed validation. `doctor` does not read environment keys, call the model or connect to MCP servers. Check the actual service response when you submit your first task.
+A `"status": "ready"` result means the local configuration passed validation. `doctor` does not read environment keys, call the model or connect to MCP servers. Check the service response when you submit your first task.
 
-### Write a migration note
+</details>
 
-Try this in a fresh directory. `init` creates the project records. `agent init` gives you a local copy of the technical writing template, and `agent check` validates its files, tools and static context budget offline.
+<a href="assets/capabilities.svg"><picture>
+  <source media="(max-width: 680px)" srcset="assets/capabilities-mobile.svg">
+  <img src="assets/capabilities.svg" width="100%" alt="Agent definitions, task context, command receipts and terminals that belong to a session.">
+</picture></a>
+
+<a id="first-task"></a>
+
+## 01 / Write a migration note
+
+One version of a sample SDK treats `timeout = 5` as seconds. The next treats it as milliseconds. Start with two lines of documentation and ask the agent to write an upgrade note.
+
+<details>
+<summary><strong>Try it in a temporary project</strong>　Set up the agent, start a chat and resume it</summary>
+
+Set `CONFIG` as described under “Connect a model” above. Run these commands in the same shell. `init` creates project records, `agent init` copies the technical writing template and `agent check` validates its files, tools and static context budget locally.
 
 ```sh
 PROJECT=$(mktemp -d)
 cd "$PROJECT"
 echidna init
-printf '%s\n' 'SDK 1: timeout is in seconds.' 'SDK 2: timeout is in milliseconds.' > notes.txt
-echidna agent init ./my-agent --id my-writer --from technical-writing
+printf '%s\n' 'SDK 1: timeout is in seconds.' \
+  'SDK 2: timeout is in milliseconds.' > notes.txt
+echidna agent init ./my-agent --id my-writer \
+  --from technical-writing
 echidna --config "$CONFIG" agent check ./my-agent
 echidna --config "$CONFIG" chat --agent ./my-agent
 ```
 
-At the `you>` prompt, send the following task. This step uses your configured model.
-
-> Read notes.txt and write a short upgrade note for maintainers. The previous timeout was five seconds. Give the new value with its unit and say what still needs testing.
-
-Look for **5000 milliseconds**. The notes support the conversion. To verify an SDK’s behavior, you would also need to run that version.
-
-Enter `/exit` to return to the shell. From the same project directory, list saved sessions and reopen the latest one.
+Enter the task below at the `you>` prompt. This step uses your configured model. When it finishes, enter `/exit` to return to the shell. From the same project, reopen the latest session.
 
 ```sh
 echidna session list
 echidna --config "$CONFIG" chat --resume latest
 ```
 
-The temporary directory is available as `$PROJECT` in your current shell. For ongoing work, run `init` once in your own project root. New projects store records under `.echidna/`. Tools run with your operating system permissions. The runtime has no built-in sandbox or per-command approval prompt. When you use a remote model, your provider receives the content selected for each request.
+Your shell keeps the temporary path in `$PROJECT`. For ongoing work, run `init` once in your project root. New projects store records under `.echidna/`. Tools run with your operating system permissions. The runtime has no built-in sandbox or per-command approval prompt. A remote provider receives the content selected for each request.
 
-## Command receipts and terminals
+</details>
 
-**Check a past command.** Choose a session that used `run_command` or `run_commands` and replace `SESSION_ID` with its ID from `echidna session list`. Reading a file with the writing template above does not create a shell receipt.
+> Read notes.txt and write a short upgrade note for maintainers. The previous timeout was five seconds. Give the new value with its unit and say what still needs testing.
+
+**Five seconds equals 5000 milliseconds.** The notes support the conversion. To check how the SDK actually handles that input, run each version and compare the results.
+
+<a id="command-receipts-and-terminals"></a>
+
+## 02 / Receipts and terminals
+
+In a session with command tools, two small Python functions illustrate the unit change. The terminal starts with a manual check. The next command retrieves **the saved receipt for the agent’s earlier run**. Each execution has its own result.
+
+<a href="assets/cli-receipt.png"><picture>
+  <source media="(max-width: 680px)" srcset="assets/cli-receipt-mobile.png">
+  <img src="assets/cli-receipt.png" width="100%" alt="A shell check of timeout units followed by the saved receipt for an earlier agent command. The direct process exited with code zero and output capture was complete.">
+</picture></a>
+
+<p align="right"><sub>Local CLI capture · <a href="assets/readme-visuals.md">Script and sources</a> · <a href="https://github.com/F0und-icu/echidna-web#command-map">Follow the investigation in Web ↗</a></sub></p>
+
+**Look up a receipt.** In `echidna session list`, choose a session that used `run_command` or `run_commands`. Replace `SESSION_ID` below with its ID. Reading notes with the writing template above does not produce a shell receipt.
 
 ```sh
 echidna session commands SESSION_ID
 echidna session commands SESSION_ID --json
 ```
+
+<details>
+<summary>How can a command exit with code 0 and still have incomplete output?</summary>
 
 | Question | Fields to inspect |
 | --- | --- |
@@ -103,9 +145,28 @@ echidna session commands SESSION_ID --json
 
 Batches list members in their original order. Stopping a turn interrupts the commands the executor holds directly. File changes persist, and background processes need separate checks. Reading history or resuming a session never replays old commands. [Receipt fields and interruption](guides/runtime.en.md#inspect-command-receipts)
 
-**Continue a running program.** To keep an interpreter’s variables or a debugger’s breakpoints across turns, the agent can use `list_ptys` to find a terminal in the current session and continue with its existing handle. On Unix, a script launched with `script_terminal` can request one companion terminal. Web shows both panes read-only. Switching views leaves the processes alone. Once the runtime exits, `/resume` cannot restore process memory. [Interactive programs and linked terminals](guides/runtime.en.md#continue-an-interactive-program-in-the-same-session)
+</details>
 
-## Task context
+**Keep debugging.** The agent can use `list_ptys` to find an interpreter or debugger still running in this session and continue with its existing handle. On Unix, a script launched with `script_terminal` can request one companion terminal. [Web shows both panes](https://github.com/F0und-icu/echidna-web#terminal) read-only. Switching views leaves the processes running. Once the runtime exits, `/resume` cannot restore process memory. [Interactive programs and linked terminals](guides/runtime.en.md#continue-an-interactive-program-in-the-same-session)
+
+<a id="system-map"></a>
+
+## 03 / Follow a tool call
+
+Each session binds one agent definition and runs one AgentLoop. When the model requests a tool, the runtime saves the reply before executing the command. It then saves the result with its matching call before the next model request.
+
+<a href="assets/session-flow-still.png"><picture>
+  <source media="(prefers-reduced-motion: reduce) and (max-width: 680px)" srcset="assets/session-flow-mobile-still.png">
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/session-flow-still.png">
+  <source media="(max-width: 680px)" srcset="assets/session-flow-mobile.gif">
+  <img src="assets/session-flow.gif" width="100%" alt="The model receives context. The runtime checkpoints the reply, runs a command and checkpoints the paired result before the next step.">
+</picture></a>
+
+<p align="right"><sub>Execution order · <a href="assets/session-flow-still.png">Still frame</a> · <a href="assets/architecture-overview.svg">Multiple sessions</a> · <a href="guides/architecture.en.md">Architecture guide ↗</a></sub></p>
+
+<a id="task-context"></a>
+
+### Switch tasks in one conversation
 
 A single conversation can move from a migration note to test coverage and back to the original draft. Echidna keeps the session history and selects material for each input.
 
@@ -115,23 +176,33 @@ A single conversation can move from a migration note to test coverage and back t
 
 [How context is selected](guides/task-context.en.md) · [Compaction and budgets](guides/runtime.en.md#compaction-and-request-budgets) · [Session exports](guides/runtime.en.md#exports-and-diagnostics)
 
-## Models and tools
+<details>
+<summary>Coordinate multiple sessions in Command Map</summary>
 
-| Goal | Where to start |
-| --- | --- |
-| Change how an agent works | Edit `persona.md`, `work.md` and `methods/`. Set tools and memory scope in `agent.toml`. The built-in research agent is the default when no external definition is selected. [Agent definitions](guides/agents.en.md) |
-| Connect a third-party model | API key connections support Responses and streaming Chat Completions. Declare supported inputs, tool calling and context size. [Provider setup](guides/setup.en.md#2-configure-a-model) |
-| Check model fit | Enter `/capabilities` in Chat or run `echidna --config "$CONFIG" capabilities`. The offline view separates configuration, catalog metadata and time-limited service observations. [Capability profiles, in Chinese](guides/capabilities.md) |
-| Add MCP tools | Ask the agent to register a server, test it, reload it and list the tools. Use `session` for one conversation or `project` to share it within the project. [HTTP and local stdio MCP](guides/setup.en.md#manage-project-mcp-servers) |
+[Echidna Web](https://github.com/F0und-icu/echidna-web) coordinates the task graph outside the runtime. In **Command Map**, the commander can use `model_preflight`, `model_recommend` and `model_apply` to check and configure a worker’s model. A successful readback confirms the configuration. Workers claim tasks atomically with `task_claim` and submit evidence with `report_submit`. After review, the commander can schedule follow-up work or pursue a new explanation with `task_advance`. To finish, `mission_finish` links each acceptance criterion to accepted reports.
 
-### Images and audio
+Tasks in a mission share a knowledge graph. The commander can reuse findings, supply original evidence alone, ask for an independent assessment or compare competing claims. Reusing material across missions requires explicit selection of reviewed sources. A new approach keeps the user’s goals, permissions and acceptance criteria. [Project knowledge and replanning](guides/runtime.en.md#using-project-knowledge-and-revisiting-a-plan)
+
+</details>
+
+<a id="models-and-tools"></a>
+
+## 04 / Models and tools
+
+**[Define an agent](guides/agents.en.md)** by editing `persona.md`, `work.md` and `methods/`. Set tools and memory scope in `agent.toml`. The built-in research agent is the default when no external definition is selected.
+
+**[Connect a provider](guides/setup.en.md#2-configure-a-model)** using Responses or streaming Chat Completions with an API key. Declare supported inputs, tool calling and context size.
+
+**[Check model capabilities](guides/capabilities.md)** with `/capabilities` in Chat or `echidna --config "$CONFIG" capabilities` in the shell. The offline view separates configuration, catalog metadata and time-limited service observations. The linked guide is in Chinese.
+
+**[Add MCP tools](guides/setup.en.md#manage-project-mcp-servers)** by asking the agent to register an HTTP or local stdio server, test it, reload it and list the tools. Use `session` for one conversation or `project` to share it within the project.
+
+<details>
+<summary><strong>Images and audio</strong>　Multimodal inputs, hosted generation and dedicated services</summary>
 
 Queue files for the next turn with `/image PATH` and `/audio PATH`. Route images to a [multimodal primary](examples/provider-multimodal.toml) or a [separate vision model](examples/provider-text-vision.toml). Generation, editing, speech synthesis and transcription each require the corresponding provider capability.
 
 For a Codex subscription, set `hosted_image_generation = true` in the primary capability mapping to use the hosted `gpt-image-2` tool under your plan limits. Editing an existing image also requires `image_input = true`. A dedicated image connection takes precedence.
-
-<details>
-<summary>Configure dedicated media connections</summary>
 
 Start with a [complete template](examples/README.md). Define your providers and capability mappings, then set only the operations you need. Dedicated endpoints use the selected provider’s API key. Replace the sample names with your own.
 
@@ -152,16 +223,6 @@ Declare `image_generation` or `image_edit`, `speech_generation` and `audio_trans
 
 </details>
 
-## System map
-
-Each native session binds one agent definition and runs one AgentLoop. The session owns its model requests, tool calls, receipts and checkpoints. For work across sessions, [Echidna Web](https://github.com/F0und-icu/echidna-web) coordinates the task graph outside the runtime.
-
-[![Web coordinates a commander and separate child sessions. Each native session keeps its own definition, context, tools and checkpoints.](assets/architecture-overview.svg)](assets/architecture-overview.svg)
-
-In **Command Map**, the commander can use `model_preflight`, `model_recommend` and `model_apply` to check and configure a worker’s model. A successful readback confirms the configuration. Workers claim tasks atomically with `task_claim` and submit evidence with `report_submit`. After review, the commander can schedule follow-up work or pursue a new explanation with `task_advance`. To finish, `mission_finish` links each acceptance criterion to accepted reports.
-
-Tasks in a mission share a knowledge graph. The commander can reuse findings, supply original evidence alone, ask for an independent assessment or compare competing claims. Reusing material across missions requires explicit selection of reviewed sources. A new approach keeps the user’s goals, permissions and acceptance criteria. [Project knowledge and replanning](guides/runtime.en.md#using-project-knowledge-and-revisiting-a-plan)
-
 ## Guides
 
 [Setup and sign-in](guides/setup.en.md) · [Agent definitions](guides/agents.en.md) · [Everyday use](guides/runtime.en.md) · [JSONL client example](guides/chat-events.md) · [Architecture and development](guides/architecture.en.md) · [Report an issue](https://github.com/F0und-icu/echidna-agent/issues)
@@ -176,3 +237,7 @@ The [v0.0.3 archives](https://github.com/F0und-icu/echidna-agent/releases/tag/v0
 Linux archives were built on Ubuntu 24.04. Compatibility with older distributions is unverified. The Windows release lacks subscription credential storage, stdio MCP, session deletion, RSI script publication and directory entry syncing. Durability after a sudden shutdown remains unverified. The workbench installer supports macOS and Linux.
 
 </details>
+
+---
+
+<p align="center"><sub><a href="#quick-start">Top ↑</a> · <a href="assets/readme-banner-still.png">Still cover</a> · <a href="assets/readme-visuals.md">Visuals</a> · <a href="CHANGELOG.md">Changelog</a></sub></p>

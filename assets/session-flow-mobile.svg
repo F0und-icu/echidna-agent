@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="1004" viewBox="0 0 760 1004" fill="none" role="img" aria-labelledby="title description">
+  <title id="title">A command in one session</title>
+  <desc id="description">For a command, the model reply is checkpointed before running the tool. The paired result is checkpointed before the next model step.</desc>
+  <defs>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><circle cx="14" cy="14" r="1" fill="#9382b1" opacity=".22"/></pattern>
+    <marker id="end" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="8" markerHeight="8" orient="auto"><path d="M2 1L9 6 2 11" fill="none" stroke="#d4bffa" stroke-width="1.5"/></marker>
+  </defs>
+  <style>
+    .serif{font-family:Georgia,"Times New Roman",serif}
+    .sans{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+    .mono{font-family:Menlo,Consolas,monospace;letter-spacing:1.3px}
+    @media(prefers-reduced-motion:reduce){.motion{display:none}}
+  </style>
+  <rect width="100%" height="100%" fill="#181520" rx="24"/>
+  <rect width="100%" height="100%" fill="url(#grid)" rx="24"/>
+  <text x="52" y="59" font-size="20" fill="#d4bffa" class="mono" text-anchor="start" >RUST  /  ONE AGENTLOOP</text>
+  <text x="50" y="122" font-size="48" fill="#fbf4e8" class="serif" text-anchor="start" letter-spacing="-1.6">A command in one session</text>
+  <g transform="translate(667 85)">
+    <ellipse rx="60" ry="18" transform="rotate(-30)" stroke="#9382b1" stroke-width="1.2"/>
+    <ellipse rx="60" ry="18" transform="rotate(30)" stroke="#9382b1" stroke-width="1.2"/>
+    <path d="M0-14Q1-1 14 0Q1 1 0 14Q-1 1-14 0Q-1-1 0-14Z" fill="#f4ce87"/>
+    <circle cx="-37" cy="-6" r="3.6" fill="#d4bffa"/><circle cx="24" cy="-29" r="3.6" fill="#f4ce87"/>
+  </g>
+  <path d="M52 156H708" stroke-width="1.4" stroke="#4d415d" />
+  <path d="M540 900H631Q692 900 692 839V327Q692 266 631 266H540" stroke-width="2" stroke="#9382b1" marker-end="url(#end)" stroke-dasharray="5 7"/>
+  <g class="motion">
+    <animateMotion path="M540 900H631Q692 900 692 839V327Q692 266 631 266H540" dur="8s" begin="-0.9s" repeatCount="indefinite"/>
+    <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.09;.91;1" dur="8s" begin="-0.9s" repeatCount="indefinite"/>
+    <circle cx="0" cy="0" r="13" fill="#d4bffa" opacity=".14"/><circle cx="0" cy="0" r="5" fill="#d4bffa"/>
+  </g>
+  <g transform="translate(692 583) rotate(-90)">
+    <rect x="-146" y="-21" width="292" height="42" fill="#181520"/>
+    <text x="0" y="8" font-size="27" fill="#d4bffa" class="serif" text-anchor="middle" font-style="italic">Next model step</text>
+  </g>
+  <path d="M125 318v53" stroke-width="2.5" stroke="#9382b1" marker-end="url(#end)" />
+  <g class="motion">
+    <animateMotion path="M125 318v53" dur="4s" begin="-3.5s" repeatCount="indefinite"/>
+    <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.09;.91;1" dur="4s" begin="-3.5s" repeatCount="indefinite"/>
+    <circle cx="0" cy="0" r="13" fill="#f4ce87" opacity=".14"/><circle cx="0" cy="0" r="5" fill="#f4ce87"/>
+  </g>
+  <g transform="translate(125 266)">
+    <circle r="52" stroke="#d4bffa" stroke-width="1.5" opacity=".65" stroke-dasharray="1 8"/>
+    <circle r="42" stroke="#d4bffa" stroke-width="1.7" fill="#272036"/>
+    <circle r="35" fill="#d4bffa" opacity=".08"/>
+    <path d="M-25-9L0-21 25-9 0 3ZM-25 1L0 13 25 1M-25 11L0 23 25 11" stroke-width="3" stroke="#d4bffa" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+  <text x="217" y="262" font-size="39" fill="#fbf4e8" class="serif" text-anchor="start" >Context</text>
+  <text x="217" y="303" font-size="27" fill="#c3b6d5" class="sans" text-anchor="start" >Task + history</text>
+  <path d="M125 476v53" stroke-width="2.5" stroke="#9382b1" marker-end="url(#end)" />
+  <g class="motion">
+    <animateMotion path="M125 476v53" dur="4s" begin="-2.65s" repeatCount="indefinite"/>
+    <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.09;.91;1" dur="4s" begin="-2.65s" repeatCount="indefinite"/>
+    <circle cx="0" cy="0" r="13" fill="#f4ce87" opacity=".14"/><circle cx="0" cy="0" r="5" fill="#f4ce87"/>
+  </g>
+  <g transform="translate(125 424)">
+    <circle r="52" stroke="#d4bffa" stroke-width="1.5" opacity=".65" stroke-dasharray="1 8"/>
+    <circle r="42" stroke="#d4bffa" stroke-width="1.7" fill="#272036"/>
+    <circle r="35" fill="#d4bffa" opacity=".08"/>
+    <path d="M0-26Q2-2 22 0Q2 2 0 26Q-2 2-22 0Q-2-2 0-26ZM17-21V-11M12-16H22M-22 14V22M-26 18H-18" stroke-width="3" stroke="#d4bffa" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+  <text x="217" y="420" font-size="39" fill="#fbf4e8" class="serif" text-anchor="start" >Model</text>
+  <text x="217" y="461" font-size="27" fill="#c3b6d5" class="sans" text-anchor="start" >Request a tool</text>
+  <path d="M125 634v53" stroke-width="2.5" stroke="#9382b1" marker-end="url(#end)" />
+  <g class="motion">
+    <animateMotion path="M125 634v53" dur="4s" begin="-1.8s" repeatCount="indefinite"/>
+    <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.09;.91;1" dur="4s" begin="-1.8s" repeatCount="indefinite"/>
+    <circle cx="0" cy="0" r="13" fill="#f4ce87" opacity=".14"/><circle cx="0" cy="0" r="5" fill="#f4ce87"/>
+  </g>
+  <g transform="translate(125 582)">
+    <circle r="52" stroke="#f4ce87" stroke-width="1.5" opacity=".65" stroke-dasharray="1 8"/>
+    <circle r="42" stroke="#f4ce87" stroke-width="1.7" fill="#272036"/>
+    <circle r="35" fill="#f4ce87" opacity=".08"/>
+    <path d="M-20-13A20 8 0 1 0 20-13A20 8 0 1 0-20-13M-20-13V13A20 8 0 0 0 20 13V-13M-20 0A20 8 0 0 0 20 0" stroke-width="3" stroke="#f4ce87" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+  <text x="217" y="578" font-size="39" fill="#fbf4e8" class="serif" text-anchor="start" >Checkpoint</text>
+  <text x="217" y="619" font-size="27" fill="#c3b6d5" class="sans" text-anchor="start" >Save the model reply</text>
+  <path d="M125 792v53" stroke-width="2.5" stroke="#9382b1" marker-end="url(#end)" />
+  <g class="motion">
+    <animateMotion path="M125 792v53" dur="4s" begin="-0.9500000000000002s" repeatCount="indefinite"/>
+    <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.09;.91;1" dur="4s" begin="-0.9500000000000002s" repeatCount="indefinite"/>
+    <circle cx="0" cy="0" r="13" fill="#f4ce87" opacity=".14"/><circle cx="0" cy="0" r="5" fill="#f4ce87"/>
+  </g>
+  <g transform="translate(125 740)">
+    <circle r="52" stroke="#d4bffa" stroke-width="1.5" opacity=".65" stroke-dasharray="1 8"/>
+    <circle r="42" stroke="#d4bffa" stroke-width="1.7" fill="#272036"/>
+    <circle r="35" fill="#d4bffa" opacity=".08"/>
+    <path d="M-21-18H21Q25-18 25-14V15Q25 19 21 19H-21Q-25 19-25 15V-14Q-25-18-21-18ZM-13-7L-5 1-13 9M1 9H13" stroke-width="3" stroke="#d4bffa" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+  <text x="217" y="736" font-size="39" fill="#fbf4e8" class="serif" text-anchor="start" >Tool</text>
+  <text x="217" y="777" font-size="27" fill="#c3b6d5" class="sans" text-anchor="start" >Run the command</text>
+  <g transform="translate(125 898)">
+    <circle r="52" stroke="#f4ce87" stroke-width="1.5" opacity=".65" stroke-dasharray="1 8"/>
+    <circle r="42" stroke="#f4ce87" stroke-width="1.7" fill="#272036"/>
+    <circle r="35" fill="#f4ce87" opacity=".08"/>
+    <path d="M-20-13A20 8 0 1 0 20-13A20 8 0 1 0-20-13M-20-13V13A20 8 0 0 0 20 13V-13M-20 0A20 8 0 0 0 20 0" stroke-width="3" stroke="#f4ce87" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+  <text x="217" y="894" font-size="39" fill="#fbf4e8" class="serif" text-anchor="start" >Checkpoint</text>
+  <text x="217" y="935" font-size="27" fill="#c3b6d5" class="sans" text-anchor="start" >Save the paired result</text>
+</svg>
