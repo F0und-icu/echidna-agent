@@ -116,6 +116,10 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
+    pub(crate) fn audit_id(&self) -> &str {
+        &self.id
+    }
+
     pub fn begin() -> Option<Self> {
         CONTEXT
             .try_with(|ctx| ctx.borrow_mut().pending.take())

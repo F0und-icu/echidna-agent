@@ -100,6 +100,8 @@ pub(crate) enum Event<'a> {
     Sample {
         role: &'a str,
         request_id: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audit_id: Option<&'a str>,
         state: &'a str,
     },
     ModelRequest {

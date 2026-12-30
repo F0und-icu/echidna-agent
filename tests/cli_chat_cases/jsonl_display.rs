@@ -1,5 +1,5 @@
 use super::task_context::{
-    ScriptedResponse::{InitialSelection, Response, TruncatedResponse},
+    ScriptedResponse::{CloseBeforeHeaders, InitialSelection, Response, TruncatedResponse},
     selector_candidates, spawn_scripted_responses_server,
 };
 use super::*;
@@ -1318,6 +1318,48 @@ fn oversized_http_error_reports_why_the_body_is_omitted() {
 }
 
 #[test]
+fn exchange_records_header_failure_on_the_failed_attempt_only() {
+    let root = TemporaryDirectory::new("jsonl-header-retry");
+    initialize_project(root.path());
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        CloseBeforeHeaders,
+        Response(200, text_response("actual answer", "complete")),
+    ]);
+    let config = write_config(root.path(), &server.base_url);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Reply.\n/exit\n",
+        &["--output-format", "jsonl", "--debug"],
+    );
+    server.join();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = records(&output.stdout);
+    let requests: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "model_request" && e["role"] == "primary")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    let errors: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "model_response" && e["category"] == "transport_error")
+        .collect();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["request_id"], requests[0]["request_id"]);
+    let text = errors[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("phase=send_or_headers") && text.contains("http_cause=incomplete_message"),
+        "{text}"
+    );
+    assert!(!text.contains("HEADER_CANARY"));
+}
+
+#[test]
 fn exchange_keeps_retries_and_public_summary_with_their_own_attempts() {
     let root = TemporaryDirectory::new("jsonl-exchange-retry");
     initialize_project(root.path());
@@ -1357,6 +1399,23 @@ fn exchange_keeps_retries_and_public_summary_with_their_own_attempts() {
     assert_eq!(requests.len(), 2);
     assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
     assert_eq!(requests[0]["content"], requests[1]["content"]);
+    let transport: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "model_response" && e["category"] == "transport_error")
+        .collect();
+    assert_eq!(transport.len(), 1);
+    assert_eq!(transport[0]["request_id"], requests[0]["request_id"]);
+    assert!(
+        transport[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted: status=200")
+    );
+    let reported = events.iter().find(|e| e["type"] == "usage").unwrap();
+    assert!(events.iter().any(|e| e["type"] == "sample"
+        && e["state"] == "completed"
+        && e["request_id"] == requests[1]["request_id"]
+        && e["audit_id"] == reported["audit_id"]));
     // One selection and two attempts, without copying any of the responses
     // into the project capability index or claiming a checked delivery.
     let snapshot = Command::new(env!("CARGO_BIN_EXE_echidna"))

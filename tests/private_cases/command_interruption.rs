@@ -195,6 +195,69 @@ async fn command_cancellation_waits_for_checkpoint_past_execution_deadline() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_pty_observation_retains_the_completed_write_and_live_process() {
+    let root = TemporaryDirectory::new("cancelled-pty-observation");
+    let tools = ToolRegistry::for_project(root.path());
+    let plan = |id: &str, name: &str, args| {
+        tools
+            .plan(
+                ExecutionId::new(id),
+                ToolCall::new(ToolCallId::new(id), ToolName::new(name), args),
+            )
+            .unwrap()
+    };
+    let opened = tools.execute(plan("open","start_pty",json!({"argv":["sh","-c",
+        "stty raw -echo; printf READY; IFS= read -r first; printf 'ACK:%s' \"$first\"; IFS= read -r next; printf 'NEXT:%s' \"$next\""]
+    }))).await.unwrap();
+    let id = &opened.result.output["pty_session_id"];
+    let poll = |key: &str, offset| {
+        tools.execute(plan(
+            key,
+            "poll_pty",
+            json!({"pty_session_id":id,"offset":offset,"wait_ms":3000}),
+        ))
+    };
+    let ready = poll("ready", 0).await.unwrap();
+    assert_eq!(ready.result.output["output"]["data"], "READY");
+    let (sender, cancellation) = cancellation_channel();
+    let input = tools.execute_interruptible(
+        plan(
+            "write",
+            "input_pty",
+            json!({"pty_session_id":id,"input":"one\n","wait_ms":5000}),
+        ),
+        None,
+        cancellation,
+    );
+    let stop_after_ack = async {
+        let ack = poll("ack", 5).await.unwrap();
+        assert_eq!(ack.result.output["output"]["data"], "ACK:one");
+        sender.send_replace(true);
+    };
+    let (written, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(input, stop_after_ack)
+    })
+    .await
+    .unwrap();
+    let receipt = written.unwrap();
+    assert_eq!(receipt.receipt.status, ToolResultStatus::Succeeded);
+    assert_eq!(receipt.result.output["bytes_written"], 4);
+    assert_eq!(receipt.result.output["output"]["data"], "ACK:one");
+    assert_eq!(receipt.result.output["status"], "running");
+    let next = tools
+        .execute(plan(
+            "continue",
+            "input_pty",
+            json!({"pty_session_id":id,"input":"two\n","wait_ms":3000}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(next.result.output["output"]["data"], "NEXT:two");
+    assert_eq!(next.result.output["completion"]["exit_code"], 0);
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn cancelled_pty_paste_releases_the_writer_without_sending_its_tail() {

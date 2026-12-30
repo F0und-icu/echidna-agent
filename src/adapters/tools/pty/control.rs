@@ -13,7 +13,7 @@ use crate::domain::tools::{
     PtySessionCompletion, PtySessionId, PtySessionStatus, ResourceKey, ToolExecutionOutcome,
     ToolExecutionPlan,
 };
-use crate::ports::tool::{ToolCancellation, ToolExecutorError};
+use crate::ports::tool::{ToolCancellation, ToolExecutionError, ToolExecutorError};
 
 use super::super::output::{OffsetError, lock_captured_output};
 use super::super::{decode_arguments, invalid_arguments, invalid_plan};
@@ -40,6 +40,12 @@ struct PollPtyArgs {
 struct InputPtyArgs {
     pty_session_id: PtySessionId,
     input: String,
+    #[serde(default = "input_window")]
+    wait_ms: u64,
+}
+
+fn input_window() -> u64 {
+    200
 }
 
 #[derive(Deserialize, Serialize)]
@@ -55,12 +61,7 @@ pub(in crate::adapters::tools) fn normalize_poll(
 ) -> Result<(Value, Vec<ResourceKey>), ToolExecutorError> {
     let arguments: PollPtyArgs = decode_arguments("poll_pty", value)?;
     validate_session_id("poll_pty", &arguments.pty_session_id)?;
-    if arguments.wait_ms > 5000 {
-        return Err(invalid_arguments(
-            "poll_pty",
-            "wait_ms must be between 0 and 5000",
-        ));
-    }
+    validate_wait("poll_pty", arguments.wait_ms)?;
     let session_id = arguments.pty_session_id.clone();
     Ok((
         serde_json::to_value(arguments).expect("PollPtyArgs serialization cannot fail"),
@@ -68,11 +69,22 @@ pub(in crate::adapters::tools) fn normalize_poll(
     ))
 }
 
+fn validate_wait(name: &str, wait_ms: u64) -> Result<(), ToolExecutorError> {
+    if wait_ms > 5000 {
+        return Err(invalid_arguments(
+            name,
+            "wait_ms must be between 0 and 5000",
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::adapters::tools) fn normalize_input(
     value: Value,
 ) -> Result<(Value, Vec<ResourceKey>), ToolExecutorError> {
     let arguments: InputPtyArgs = decode_arguments("input_pty", value)?;
     validate_session_id("input_pty", &arguments.pty_session_id)?;
+    validate_wait("input_pty", arguments.wait_ms)?;
     let session_id = arguments.pty_session_id.clone();
     Ok((
         serde_json::to_value(arguments).expect("InputPtyArgs serialization cannot fail"),
@@ -114,6 +126,16 @@ pub(in crate::adapters::tools) async fn execute_poll(
         Ok(arguments) => arguments,
         Err(error) => return invalid_plan(plan, error),
     };
+    observe(sessions, plan, cancellation, arguments, None).await
+}
+
+async fn observe(
+    sessions: &PtySessions,
+    plan: ToolExecutionPlan,
+    cancellation: ToolCancellation,
+    arguments: PollPtyArgs,
+    written: Option<usize>,
+) -> ToolExecutionOutcome {
     let mut changes = sessions.changed.subscribe();
     let deadline =
         tokio::time::Instant::now() + std::time::Duration::from_millis(arguments.wait_ms);
@@ -129,15 +151,20 @@ pub(in crate::adapters::tools) async fn execute_poll(
                 session.completion.clone(),
             )
         };
-        let output = lock_captured_output(&snapshot.1)
-            .slice_after_offset(arguments.offset, plan.output_policy.max_bytes);
-        if arguments.wait_ms == 0
+        let finished = arguments.wait_ms == 0
             || cancellation.is_cancelled()
             || snapshot.2.is_some()
-            || !matches!(&output, Ok(data) if data.data.is_empty() && data.read_error.is_none())
-            || tokio::time::Instant::now() >= deadline
-        {
-            break (snapshot, output);
+            || tokio::time::Instant::now() >= deadline;
+        // A terminal can echo before the application answers. Collect the
+        // write window once, rather than copying output on every wake.
+        if finished || written.is_none() {
+            let output = lock_captured_output(&snapshot.1)
+                .slice_after_offset(arguments.offset, plan.output_policy.max_bytes);
+            if finished
+                || !matches!(&output, Ok(data) if data.data.is_empty() && data.read_error.is_none())
+            {
+                break (snapshot, output);
+            }
         }
         tokio::select! {
             // Stop only the wait. Take a final observation to pair the read.
@@ -146,7 +173,7 @@ pub(in crate::adapters::tools) async fn execute_poll(
             _ = changes.changed() => {},
         }
     };
-    match output {
+    let mut outcome = match output {
         Ok(output) => {
             let mut outcome = ToolExecutionOutcome::succeeded(
                 plan,
@@ -171,7 +198,11 @@ pub(in crate::adapters::tools) async fn execute_poll(
                 "output": offset_error_value(error),
             }),
         ),
+    };
+    if let Some(written) = written {
+        outcome.result.output["bytes_written"] = json!(written);
     }
+    outcome
 }
 
 // A script launch is asynchronous. Its parent receipt reserved the ID only.
@@ -207,36 +238,42 @@ pub(in crate::adapters::tools) async fn execute_input(
     sessions: &PtySessions,
     plan: ToolExecutionPlan,
     cancellation: ToolCancellation,
-) -> ToolExecutionOutcome {
+) -> Result<ToolExecutionOutcome, ToolExecutionError> {
     let arguments: InputPtyArgs = match decode_arguments("input_pty", plan.call.arguments.clone()) {
         Ok(arguments) => arguments,
-        Err(error) => return invalid_plan(plan, error),
+        Err(error) => return Ok(invalid_plan(plan, error)),
     };
     let handles = {
         let table = lock_table(&sessions.sessions);
         let Some(session) = table.entries.get(&arguments.pty_session_id) else {
-            return unknown_session(plan, &arguments.pty_session_id);
+            return Ok(unknown_session(plan, &arguments.pty_session_id));
         };
         if session.status != PtySessionStatus::Running {
-            return not_running(plan, &arguments.pty_session_id, session.status);
+            return Ok(not_running(plan, &arguments.pty_session_id, session.status));
         }
-        session.writer.clone().zip(session.master.clone())
+        session
+            .writer
+            .clone()
+            .zip(session.master.clone())
+            .map(|(writer, master)| (writer, master, session.output.clone()))
     };
-    let Some((writer, _master)) = handles else {
-        return ToolExecutionOutcome::failed(
+    let Some((writer, _master, output)) = handles else {
+        return Ok(ToolExecutionOutcome::failed(
             plan,
             "pty_input_closed",
             json!({"pty_session_id": arguments.pty_session_id, "error": "PTY input is closed"}),
-        );
+        ));
     };
     let input = arguments.input;
     let deadline = Instant::now() + Duration::from_millis(plan.timeout_ms);
-    let write_result = tokio::task::spawn_blocking(move || {
+    let write_cancel = cancellation.clone();
+    let write = tokio::task::spawn_blocking(move || {
         let mut writer = lock_writer(&writer);
+        let offset = lock_captured_output(&output).pty_cursor();
         let mut written = 0;
         while written < input.len() {
             // Dropping the async wait does not stop a blocking writer.
-            if cancellation.is_cancelled() || Instant::now() >= deadline {
+            if write_cancel.is_cancelled() || Instant::now() >= deadline {
                 return Err((written, io::Error::other("PTY input interrupted")));
             }
             let next = &input.as_bytes()[written..];
@@ -262,18 +299,34 @@ pub(in crate::adapters::tools) async fn execute_input(
         }
         writer
             .flush()
-            .map(|()| written)
+            .map(|()| (written, offset))
             .map_err(|error| (written, error))
-    })
-    .await;
-    match write_result {
-        Ok(Ok(written)) => ToolExecutionOutcome::succeeded(
-            plan,
-            json!({
-                "pty_session_id": arguments.pty_session_id,
-                "bytes_written": written,
-            }),
-        ),
+    });
+    // A blocked write has unknown effects. Once flush is confirmed, stopping
+    // only ends the observation window and must preserve the write receipt.
+    let write_result = tokio::select! {
+        biased;
+        result = write => result,
+        () = cancellation.wait() => return Err(ToolExecutionError::Interrupted),
+    };
+    Ok(match write_result {
+        Ok(Ok((written, offset))) => {
+            let wait = Duration::from_millis(arguments.wait_ms)
+                .min(deadline.saturating_duration_since(Instant::now()));
+            observe(
+                sessions,
+                plan,
+                cancellation,
+                PollPtyArgs {
+                    pty_session_id: arguments.pty_session_id,
+                    offset,
+                    wait_ms: wait.as_millis() as u64,
+                },
+                Some(written),
+            )
+            .await
+        }
+        Ok(Err(_)) if cancellation.is_cancelled() => return Err(ToolExecutionError::Interrupted),
         Ok(Err((written, error))) => ToolExecutionOutcome::failed(
             plan,
             "pty_input_failed",
@@ -284,7 +337,7 @@ pub(in crate::adapters::tools) async fn execute_input(
             "pty_input_failed",
             json!({"pty_session_id": arguments.pty_session_id, "error": error.to_string()}),
         ),
-    }
+    })
 }
 
 // Darwin reports queued slave input on the master. A burst that fills its

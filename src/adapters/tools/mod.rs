@@ -630,7 +630,7 @@ impl ToolExecutor for ToolRegistry {
                 .expect("tool catalog lock poisoned")
                 .get(&plan.call.name),
             Some(RegisteredTool::Builtin(
-                BuiltinTool::Command(_) | BuiltinTool::Pty(pty::Tool::Poll)
+                BuiltinTool::Command(_) | BuiltinTool::Pty(pty::Tool::Poll | pty::Tool::Input)
             ))
         );
         let execution = self.execute_with_observer(plan, observer, cancellation.clone());
@@ -844,7 +844,7 @@ impl BuiltinTool {
             }
             Self::CommandMap(tool) => return tool.execute(registry, plan).await,
             Self::Job(tool) => tool.execute(registry, plan).await,
-            Self::Pty(tool) => tool.execute(registry, plan, cancellation).await,
+            Self::Pty(tool) => return tool.execute(registry, plan, cancellation).await,
             Self::Memory(tool) => tool.execute(registry, plan).await,
             Self::McpManagement(tool) => tool.execute(registry, plan).await,
             Self::Research(tool) => tool.execute(registry, plan).await,
@@ -936,10 +936,9 @@ fn with_execution_control(mut schema: Value) -> Value {
         "execution".to_owned(),
         json!({
             "type": "object",
-            "description": "Omit on first execution. Only for deliberate reruns of completed actions.",
+            "description": "Omit on first execution. Deliberate reruns only.",
             "properties": {
-                "rerun_reason": {"type": "string", "minLength": 1,
-                    "description": "Why repeat a completed action; never an automatic retry."}
+                "rerun_reason": {"type": "string", "minLength": 1}
             },
             "required": ["rerun_reason"],
             "additionalProperties": false

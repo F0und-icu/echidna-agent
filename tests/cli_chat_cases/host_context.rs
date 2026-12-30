@@ -9,6 +9,123 @@ fn records(bytes: &[u8]) -> Vec<Value> {
 }
 
 #[test]
+fn automatic_chat_skips_only_a_vacant_first_selection_and_links_real_audits() {
+    let root = TemporaryDirectory::new("host-automatic-selection");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    let server = spawn_scripted_responses_server(vec![
+        ScriptedResponse::Response(200, text_response("First", "a1")),
+        ScriptedResponse::ContinueSelection {
+            usage: Some(json!({"input_tokens":30,"output_tokens":7})),
+        },
+        ScriptedResponse::Response(200, text_response("Second", "a2")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "/host context {\"text\":\"Current instructions\"}\n/paste --auto-context\nTask one.\n/end\n/paste --auto-context\nTask two.\n/end\n/exit\n",
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let first = f2a_request_body(&server.requests, "first");
+    assert!(first.to_string().contains("Task one."));
+    assert!(!first.to_string().contains("TASK_CONTEXT_CANDIDATES_V1"));
+    let selector = f2a_request_body(&server.requests, "selection with history");
+    assert!(selector.to_string().contains("TASK_CONTEXT_CANDIDATES_V1"));
+    f2a_request_body(&server.requests, "second");
+    server.join();
+    let rows = records(&output.stdout);
+    let samples = rows
+        .iter()
+        .filter(|r| r["type"] == "sample" && r["state"] == "completed")
+        .collect::<Vec<_>>();
+    assert_eq!(samples.len(), 3);
+    assert_eq!(samples[1]["role"], "task selection");
+    assert!(samples.iter().all(|s| s["audit_id"].is_string()));
+    let usage: Vec<_> = rows.iter().filter(|r| r["type"] == "usage").collect();
+    assert_eq!(usage.len(), 1, "only the selector returned usage");
+    assert_eq!(usage[0]["audit_id"], samples[1]["audit_id"]);
+    let id = session_id(root.path());
+    let resumed = run_chat(
+        root.path(),
+        &config,
+        "/exit\n",
+        &["--resume", &id, "--output-format", "jsonl"],
+    );
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stdout)
+    );
+}
+
+#[test]
+fn automatic_chat_preserves_current_image_and_replay_with_separate_selector_effort() {
+    let root = TemporaryDirectory::new("host-auto-image");
+    initialize_project(root.path());
+    let agent = definition(root.path(), None);
+    fs::write(root.path().join("screen.png"), png_bytes(4, 4)).unwrap();
+    let server = spawn_scripted_responses_server(vec![ScriptedResponse::Response(
+        200,
+        text_response("IMAGE RECEIVED", "image"),
+    )]);
+    let config = write_direct_config(root.path(), &server.base_url);
+    fs::write(
+        &config,
+        format!(
+            "{}\n[runtime]\ntask_selection_reasoning_effort = \"medium\"\n",
+            fs::read_to_string(&config).unwrap()
+        ),
+    )
+    .unwrap();
+    let output = run_chat(
+        root.path(),
+        &config,
+        "/host context {\"text\":\"Describe the recorded input\"}\n/image screen.png\n/paste --auto-context\nRead this.\n/end\n/exit\n",
+        &[
+            "--agent",
+            agent.to_str().unwrap(),
+            "--output-format",
+            "jsonl",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let wire = f2a_request_body(&server.requests, "direct image");
+    assert!(wire.to_string().contains("input_image"));
+    assert_ne!(wire["reasoning"]["effort"], "medium");
+    assert!(server.requests.try_recv().is_err());
+    server.join();
+    let id = session_id(root.path());
+    let resumed = run_chat(
+        root.path(),
+        &config,
+        "/exit\n",
+        &["--resume", &id, "--output-format", "jsonl"],
+    );
+    assert!(
+        resumed.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&resumed.stderr),
+        String::from_utf8_lossy(&resumed.stdout)
+    );
+}
+
+#[test]
 fn host_context_reused_text_keeps_the_current_event_provenance() {
     let root = TemporaryDirectory::new("host-context-a-b-a");
     initialize_project(root.path());
@@ -540,7 +657,7 @@ fn shared_knowledge_is_selected_as_data_and_the_host_alone_grants_source_reads()
         root.path(),
         &config,
         &format!(
-            "/host context {invalid}\n/host context {grant}\nCheck the SDK timeout\n/tmp/source.py reconsider from the goal\n/host context {grant}\nReview the original again\n/exit\n"
+            "/host context {invalid}\n/host context {grant}\n/paste --auto-context\nCheck the SDK timeout\n/end\n/tmp/source.py reconsider from the goal\n/host context {grant}\nReview the original again\n/exit\n"
         ),
         &[
             "--agent",

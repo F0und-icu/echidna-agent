@@ -629,7 +629,10 @@ impl PreparedModelRequest for PreparedResponsesRequest {
             let response = request_builder
                 .send()
                 .await
-                .map_err(|error| request_send_failure(&error, request_started.elapsed(), request_body_bytes))?;
+                .map_err(|error| request_send_failure(&error, request_started.elapsed(), request_body_bytes))
+                .inspect_err(|error| {
+                    if let Some(diagnostics) = &mut diagnostics { diagnostics.transport_error(error); }
+                })?;
 
             let status = response.status();
 
@@ -665,22 +668,22 @@ impl PreparedModelRequest for PreparedResponsesRequest {
             };
             let mut staged_opaque = BTreeMap::new();
             loop {
-                let event = response_events
-                    .next()
-                    .await
-                    .ok_or_else(|| ModelProviderError::ResponseInterrupted {
+                let event = match response_events.next().await {
+                    Some(Ok(event)) => Ok(event),
+                    None => Err(ModelProviderError::ResponseInterrupted {
                         status: status.as_u16(),
                         elapsed_ms: request_started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
                         timeout: false,
                         io_kind: "None".to_owned(),
-                    })?
-                    .map_err(|error| match error {
-                        EventStreamError::Transport(error) =>
-                            response_body_failure(error, status, request_started.elapsed()),
-                        error => ModelProviderError::ProtocolFailure {
-                            message: format!("invalid SSE stream: {error}"),
-                        },
-                    })?;
+                    }),
+                    Some(Err(EventStreamError::Transport(error))) =>
+                        Err(response_body_failure(error, status, request_started.elapsed())),
+                    Some(Err(error)) => Err(ModelProviderError::ProtocolFailure {
+                        message: format!("invalid SSE stream: {error}"),
+                    }),
+                }.inspect_err(|error| {
+                    if let Some(diagnostics) = &mut diagnostics { diagnostics.transport_error(error); }
+                })?;
 
                 if event.data.trim().is_empty() {
                     continue;

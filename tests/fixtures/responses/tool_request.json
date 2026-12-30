@@ -55,11 +55,10 @@
             "type": "string"
           },
           "execution": {
-            "description": "Omit on first execution. Only for deliberate reruns of completed actions.",
+            "description": "Omit on first execution. Deliberate reruns only.",
             "type": "object",
             "properties": {
               "rerun_reason": {
-                "description": "Why repeat a completed action; never an automatic retry.",
                 "type": "string",
                 "minLength": 1
               }

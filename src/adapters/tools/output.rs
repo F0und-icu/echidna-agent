@@ -119,6 +119,14 @@ impl CapturedOutput {
         (self.observed_bytes, self.read_error.as_deref())
     }
 
+    pub(super) fn pty_cursor(&self) -> u64 {
+        // A reader can be between two bytes of one UTF-8 character at write time.
+        let tail = &self.pty_tail.as_ref().expect("PTY capture").bytes;
+        let bytes = if tail.is_empty() { &self.bytes } else { tail };
+        self.observed_bytes
+            - valid_utf8_prefix(bytes).map_or(0, |text| (bytes.len() - text.len()) as u64)
+    }
+
     pub(super) fn pty_preview(&self) -> Vec<u8> {
         let tail = &self.pty_tail.as_ref().expect("PTY capture").bytes;
         if tail.len() >= PTY_WINDOW {

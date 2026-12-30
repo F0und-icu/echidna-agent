@@ -20,6 +20,7 @@ pub(super) struct TaskContextRuntime<'a> {
     session: &'a DurableChatSession,
     prepared: Option<PreparedSource>,
     diagnostic: bool,
+    automatic_context: bool,
     selection_provider: Option<(
         std::sync::Arc<dyn crate::ports::model::ModelProvider>,
         crate::domain::profile::AgentModelProfile,
@@ -47,6 +48,7 @@ impl TaskContextRuntime<'_> {
             session,
             prepared: None,
             diagnostic: false,
+            automatic_context: false,
             selection_provider: None,
         }
     }
@@ -60,8 +62,10 @@ impl TaskContextRuntime<'_> {
             std::sync::Arc<dyn crate::ports::model::ModelProvider>,
             crate::domain::profile::AgentModelProfile,
         ),
+        automatic_context: bool,
     ) -> Self {
         self.selection_provider = Some(provider);
+        self.automatic_context = automatic_context;
         self
     }
     fn current_memory(&self) -> Result<Vec<crate::domain::session::TaskMemoryDocument>, ChatError> {
@@ -522,6 +526,16 @@ impl TaskContextStage for TaskContextRuntime<'_> {
                             value as &dyn crate::domain::session::TaskNavigationAccess
                         }),
                     )?;
+                    // A new hosted Chat with no selectable sources already has a
+                    // unique focus. Current images stay attached to this input.
+                    let local = self.automatic_context
+                        && !source_refresh
+                        && expansion.is_none()
+                        && compile.turn_history_start == 0
+                        && candidates.tasks.is_empty()
+                        && candidates.context.is_empty()
+                        && candidates.gaps.is_empty();
+                    let source_refresh = source_refresh || local;
                     projection
                         .state()
                         .append_current_visual_candidates(input, &mut candidates)?;
@@ -613,6 +627,7 @@ impl TaskContextStage for TaskContextRuntime<'_> {
                     timing.checkpoint("task_source_ready");
                     Ok((
                         TaskContextPrepared {
+                            local,
                             source,
                             capture_event_id: id,
                             capture_blob: blob,
@@ -777,6 +792,7 @@ impl TaskContextStage for TaskContextRuntime<'_> {
                     .as_ref()
                     .ok_or(AgentLoopError::ContextStateMismatch)?;
                 let prepared = TaskContextPrepared {
+                    local: selection.continues_locally(),
                     source: selection.source.clone(),
                     capture_event_id: selection.capture_event_id.clone(),
                     capture_blob: selection.capture_blob.clone(),

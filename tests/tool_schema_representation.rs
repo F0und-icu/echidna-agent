@@ -108,7 +108,10 @@ fn complete_catalog_preserves_baseline_outside_explicit_tool_and_file_contract_a
             assert_eq!(spec.version, "4");
         } else if matches!(spec.name.as_str(), "inspect_project" | "stop_pty") {
             assert_eq!(spec.version, "3");
-        } else if matches!(spec.name.as_str(), "memory_read" | "memory_write") {
+        } else if matches!(
+            spec.name.as_str(),
+            "input_pty" | "memory_read" | "memory_write"
+        ) {
             assert_eq!(spec.version, "2");
         }
         let expanded = expanded(&schema, &schema, 0);
@@ -147,6 +150,18 @@ fn complete_catalog_preserves_baseline_outside_explicit_tool_and_file_contract_a
 
 fn historical_input_schema(name: &str, schema: &Value) -> Value {
     let mut baseline = schema.clone();
+    // The current catalog states the rerun rule once per tool. Restore only
+    // the two prose fields for the frozen size and expanded-schema checks.
+    let control = &mut baseline["properties"]["execution"];
+    assert_eq!(
+        control["description"],
+        "Omit on first execution. Deliberate reruns only."
+    );
+    let reason = &mut control["properties"]["rerun_reason"];
+    assert!(reason.get("description").is_none());
+    reason["description"] = json!("Why repeat a completed action; never an automatic retry.");
+    control["description"] =
+        json!("Omit on first execution. Only for deliberate reruns of completed actions.");
     if name == "start_pty" {
         let field = baseline["properties"]
             .as_object_mut()
@@ -154,7 +169,7 @@ fn historical_input_schema(name: &str, schema: &Value) -> Value {
             .remove("script_terminal");
         assert_eq!(field, Some(json!({"type":"boolean"})));
     }
-    if name == "poll_pty" {
+    if matches!(name, "poll_pty" | "input_pty") {
         let wait = baseline["properties"]
             .as_object_mut()
             .unwrap()

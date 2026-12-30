@@ -517,9 +517,12 @@ fn rsi2_reference_match_uses_actual_scoped_commands_and_only_adopts_a_local_gain
                 .iter_mut()
                 .find(|event| event["event_type"] == "session.compaction_created")
                 .unwrap();
-            compaction["payload"]["retained_from_normalized_history_index"] =
-                compaction["payload"]["source_history_item_count"].clone();
-            compaction["payload"]["retained_history"] = json!([]);
+            let payload = compaction["payload"].as_object_mut().unwrap();
+            payload["retained_from_normalized_history_index"] =
+                payload["source_history_item_count"].clone();
+            payload["retained_history"] = json!([]);
+            // The canonical empty suffix omits its parallel event ID list.
+            payload.remove("retained_event_ids");
             let parsed = compacted
                 .iter()
                 .map(|event| serde_json::from_value::<EventEnvelope<Value>>(event.clone()).unwrap())

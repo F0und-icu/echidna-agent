@@ -5,7 +5,7 @@ use crate::domain::tools::{
     ResourceKey, ToolDeterminism, ToolEffect, ToolExecutionOutcome, ToolExecutionPlan,
     ToolExposure, ToolParallelism, ToolRetryPolicy, ToolSpec,
 };
-use crate::ports::tool::{ToolCancellation, ToolExecutorError};
+use crate::ports::tool::{ToolCancellation, ToolExecutionError, ToolExecutorError};
 use serde_json::{Value, json};
 
 #[cfg(unix)]
@@ -284,12 +284,12 @@ impl Tool {
             ),
             Self::Input => super::spec(
                 self.name(),
-                "1",
+                "2",
                 super::description(
                     "sending input to a running PTY.",
                     "closed.",
-                    "newline to submit. Read via poll_pty.",
-                    "ID and bytes written.",
+                    "one complete submission with newline. Collect output for wait_ms (default 200, 0–5000) or until exit.",
+                    "bytes written, status and new output since just before writing. Echo or silence does not prove completion. Only poll from next_offset if more is needed. Do not resend.",
                     false,
                 ),
                 ToolExposure::Deferred,
@@ -297,7 +297,8 @@ impl Tool {
                     "type": "object",
                     "properties": {
                         "pty_session_id": {"type": "string", "minLength": 1},
-                        "input": {"type": "string"}
+                        "input": {"type": "string"},
+                        "wait_ms": {"type": "integer", "minimum": 0, "maximum": 5000}
                     },
                     "required": ["pty_session_id", "input"],
                     "additionalProperties": false
@@ -398,8 +399,8 @@ impl Tool {
         registry: &ToolRegistry,
         plan: ToolExecutionPlan,
         cancellation: ToolCancellation,
-    ) -> ToolExecutionOutcome {
-        match self {
+    ) -> Result<ToolExecutionOutcome, ToolExecutionError> {
+        Ok(match self {
             Self::List => {
                 let table = lock_table(&registry.ptys.sessions);
                 let terminals = table
@@ -425,10 +426,10 @@ impl Tool {
                 .await
             }
             Self::Poll => execute_poll(&registry.ptys, plan, cancellation).await,
-            Self::Input => execute_input(&registry.ptys, plan, cancellation).await,
+            Self::Input => return execute_input(&registry.ptys, plan, cancellation).await,
             Self::Resize => execute_resize(&registry.ptys, plan).await,
             Self::Stop => execute_stop(&registry.ptys, plan).await,
-        }
+        })
     }
 
     fn output_schema(self) -> Value {
@@ -458,13 +459,9 @@ impl Tool {
                     entry
                 }
             }
-            Self::Poll => json!({
+            Self::Poll | Self::Input => json!({
                 "type": "object", "properties": {"pty_session_id": json!({"type": "string", "minLength": 1}), "status": json!({"type": "string", "enum": ["running", "stopping", "completed", "failed", "cancelled"]}), "output": super::output::stream_schema(), "completion": {"oneOf": [pty_completion_schema(), {"type": "null"}]}},
                 "required": ["pty_session_id", "status", "output", "completion"], "additionalProperties": false
-            }),
-            Self::Input => json!({
-                "type": "object", "properties": {"pty_session_id": json!({"type": "string", "minLength": 1}), "bytes_written": json!({"type": "integer", "minimum": 0})},
-                "required": ["pty_session_id", "bytes_written"], "additionalProperties": false
             }),
             Self::Resize => json!({
                 "type": "object", "properties": {"pty_session_id": json!({"type": "string", "minLength": 1}), "rows": {"type": "integer", "minimum": 1, "maximum": 65535}, "cols": {"type": "integer", "minimum": 1, "maximum": 65535}},
@@ -475,7 +472,14 @@ impl Tool {
                 "required": ["pty_session_id", "status", "completion", "already_terminal"], "additionalProperties": false
             }),
         };
-        if matches!(self, Self::Poll | Self::Stop) {
+        if self == Self::Input {
+            schema["properties"]["bytes_written"] = json!({"type":"integer","minimum":0});
+            schema["required"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("bytes_written"));
+        }
+        if matches!(self, Self::Poll | Self::Input | Self::Stop) {
             schema["properties"]["output_captures"] = crate::domain::tools::capture_schema();
             schema["properties"]["companion"] = json!({"type":"object","properties":{
                 "parent":{"type":"string"},"program":{"type":"string"},"pid":{"type":["integer","null"]}},

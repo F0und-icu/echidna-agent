@@ -5,6 +5,12 @@ changes remain available in Git history.
 
 ## Unreleased
 
+### Hosted Chat and Agent terminals — 2026-12-30
+
+- A new Web Chat can start directly when there are no sources to choose. Later turns and explicit Command Map selection keep their normal history checks.
+- `input_pty` returns new output, process status and a read cursor with the write count. Set `wait_ms` from 0 to 5000 to adjust the default 200 ms window.
+- JSONL samples identify their request audit for usage correlation. Full debug output distinguishes failure before headers from an interrupted response stream.
+
 ### Command Map, knowledge and Session continuity — 2026-12-29
 
 - Commanders can check model availability and task fit, compare local

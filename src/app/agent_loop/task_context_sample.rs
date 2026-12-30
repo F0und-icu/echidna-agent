@@ -1108,7 +1108,7 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
                     None,
                 );
             }
-            let Some((provider, profile)) = scoped else {
+            let Some((provider, profile)) = scoped.filter(|_| !prepared.local) else {
                 if boundary.cancellation.is_cancelled() {
                     return Err(AgentLoopError::TaskSelectionCancelled);
                 }

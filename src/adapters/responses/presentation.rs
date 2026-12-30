@@ -44,6 +44,7 @@ pub(crate) enum ResponsePresentation {
     Status(u16, Option<crate::domain::capabilities::Moment>),
 
     ErrorBody(Value),
+    TransportError(String),
 
     Omitted(&'static str),
     ModelEvent {
@@ -160,6 +161,21 @@ impl RequestOutput {
             .flatten();
         self.observer
             .observe(ResponsePresentation::Status(status, until));
+    }
+
+    pub(super) fn transport_error(&mut self, error: &ModelProviderError) {
+        // Only these transport classifications omit URLs, headers and body data.
+        if self.full_debug
+            && matches!(
+                error,
+                ModelProviderError::ConnectionFailure { .. }
+                    | ModelProviderError::TransportFailure { .. }
+                    | ModelProviderError::ResponseInterrupted { .. }
+            )
+        {
+            self.observer
+                .observe(ResponsePresentation::TransportError(error.to_string()));
+        }
     }
 
     pub(super) fn http_error_body(&mut self, data: &str) {

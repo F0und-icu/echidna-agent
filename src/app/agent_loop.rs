@@ -133,6 +133,7 @@ pub(crate) struct TaskResumeMaterial {
 }
 
 pub(crate) struct TaskContextPrepared {
+    pub(crate) local: bool,
     pub(crate) source: crate::domain::session::SessionSourceIdentity,
     pub(crate) capture_event_id: EventId,
     pub(crate) capture_blob: crate::domain::artifacts::BlobId,

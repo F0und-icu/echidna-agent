@@ -581,6 +581,7 @@ fn selected_context(candidates: &Value, task_refs: &[String]) -> Vec<String> {
 /// selection, and an unexpected selector fails the fixture's request count.
 pub(super) enum ScriptedResponse {
     Response(u16, String),
+    CloseBeforeHeaders,
     TruncatedResponse(String),
     InitialSelection,
     NewSelection,
@@ -687,6 +688,13 @@ pub(super) fn spawn_scripted_responses_server_with_wait(
             let wire = request_body(&raw);
             let truncated = matches!(&step, ScriptedResponse::TruncatedResponse(_));
             let (status, body) = match step {
+                ScriptedResponse::CloseBeforeHeaders => {
+                    sender.send(raw).unwrap();
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nX-Private: HEADER_CANARY\r\n")
+                        .unwrap();
+                    continue;
+                }
                 ScriptedResponse::Response(status, body) => (status, body),
                 ScriptedResponse::TruncatedResponse(body) => (200, body),
                 ScriptedResponse::NewSelection => (

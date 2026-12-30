@@ -66,6 +66,7 @@ impl RequestOutput {
             let _ = stream.send(Event::Sample {
                 role: self.role,
                 request_id: self.request_id,
+                audit_id: self.attempt.as_ref().map(|attempt| attempt.audit_id()),
                 state,
             });
         }
@@ -528,6 +529,12 @@ impl RequestObserver for RequestOutput {
                 }
             }
 
+            ResponsePresentation::TransportError(text) => {
+                self.response(ModelResponse::ResponseError {
+                    category: "transport_error",
+                    text: &text,
+                })
+            }
             ResponsePresentation::ErrorBody(value) => {
                 if self.full {
                     let text = match &value {

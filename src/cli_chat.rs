@@ -398,7 +398,9 @@ pub(crate) async fn run(
             // Session settings or a later input, including after cancellation.
             let select_for_instruction =
                 command_map.is_some() && display.is_some() && line == "/paste --task-selection";
-            let paste = line == "/paste" || select_for_instruction;
+            let automatic_context =
+                command_map.is_none() && display.is_some() && line == "/paste --auto-context";
+            let paste = line == "/paste" || select_for_instruction || automatic_context;
             if paste && recovery_state != recovery::RecoveryState::Ready {
                 console_println!("Task input not accepted or saved while recovery is required.");
                 continue;
@@ -847,6 +849,7 @@ pub(crate) async fn run(
                         "host_context": true,
                         "shared_knowledge": true,
                         "map_task_selection": command_map.is_some(),
+                        "auto_context": command_map.is_none(),
                         "map_isolation": session.isolation(),
                     })
                 );
@@ -1646,8 +1649,10 @@ pub(crate) async fn run(
                 let mut task_context = task_context::TaskContextRuntime::new(&session)
                     .with_diagnostics(composition.diagnostic_output_enabled());
                 if select_for_instruction || session.task_selection_enabled(composition) {
-                    task_context =
-                        task_context.with_selection_provider(composition.task_selection_provider());
+                    task_context = task_context.with_selection_provider(
+                        composition.task_selection_provider(),
+                        automatic_context,
+                    );
                 }
                 let turn = agent.run_turn_audited_with_context_refresh_and_vision_stages(
                     line,

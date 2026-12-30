@@ -276,6 +276,7 @@ impl TaskContextStage for FixtureStage {
         let events = facts.sink.0.clone();
         facts.captured = Some((state, capture, events));
         Ok(TaskContextPrepared {
+            local: false,
             source,
             capture_event_id: capture_id,
             capture_blob: blob,

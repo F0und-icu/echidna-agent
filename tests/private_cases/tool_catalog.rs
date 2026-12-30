@@ -44,10 +44,8 @@ fn complete_catalogs_preserve_tool_membership_and_current_policy_contracts() {
     }
     let historical: BTreeMap<String, Value> =
         serde_json::from_str(include_str!("../fixtures/tools/catalog-baseline.json")).unwrap();
-    let expected: BTreeMap<String, Value> = serde_json::from_str(include_str!(
-        "../fixtures/tools/catalog-agent-terminals.json"
-    ))
-    .unwrap();
+    let expected: BTreeMap<String, Value> =
+        serde_json::from_str(include_str!("../fixtures/tools/catalog-pty-input.json")).unwrap();
     let actual: BTreeMap<String, Value> = cases
         .into_iter()
         .map(|(label, registry)| {

@@ -444,6 +444,53 @@ async fn stalled_paste_stops_at_the_deadline_and_does_not_replay_the_tail() {
 }
 
 #[tokio::test]
+async fn input_observes_the_same_process_without_repeating_old_output_or_requiring_a_poll() {
+    let project = TestProject::new("input-window");
+    let tools = ToolRegistry::for_project(&project.root);
+    let start = tools.execute(plan(&tools, "open", "start_pty", json!({
+        "argv":["sh","-c","read first; printf 'stored-%s' \"$first\"; read next; printf 'total-%d' \"$((first+next))\""]
+    }))).await.unwrap();
+    let id = &start.result.output["pty_session_id"];
+    let first = tools
+        .execute(plan(
+            &tools,
+            "first",
+            "input_pty",
+            json!({
+                "pty_session_id":id,"input":"12\n","wait_ms":500
+            }),
+        ))
+        .await
+        .unwrap();
+    let stored = &first.result.output;
+    assert_eq!(stored["status"], "running");
+    assert!(
+        stored["output"]["data"]
+            .as_str()
+            .unwrap()
+            .contains("stored-12")
+    );
+    let next = tools
+        .execute(plan(
+            &tools,
+            "next",
+            "input_pty",
+            json!({
+                "pty_session_id":id,"input":"2\n","wait_ms":3000
+            }),
+        ))
+        .await
+        .unwrap();
+    let result = &next.result.output;
+    assert_eq!(result["bytes_written"], 2);
+    assert_eq!(result["output"]["offset"], stored["output"]["next_offset"]);
+    let data = result["output"]["data"].as_str().unwrap();
+    assert!(data.contains("total-14") && !data.contains("stored-12"));
+    assert_eq!(result["completion"]["exit_code"], 0);
+    assert_eq!(result["completion"]["start_execution_id"], "execution-open");
+}
+
+#[tokio::test]
 async fn interactive_echo_uses_caller_offsets_and_stable_completion_linkage() {
     let project = TestProject::new("interactive-echo");
     let tools = ToolRegistry::for_project(&project.root);
@@ -479,6 +526,12 @@ async fn interactive_echo_uses_caller_offsets_and_stable_completion_linkage() {
         .expect("Tool execution completes");
     assert_eq!(input.result.status, ToolResultStatus::Succeeded);
     assert_eq!(input.result.output["bytes_written"], 8);
+    assert!(
+        input.result.output["output"]["data"]
+            .as_str()
+            .unwrap()
+            .contains("echo:fixture")
+    );
 
     let completed = poll_until_terminal(&tools, &session_id, 0).await;
     assert_eq!(completed.result.status, ToolResultStatus::Succeeded);
@@ -946,6 +999,7 @@ fn pty_schemas_and_control_ids_are_exact_and_model_facing() {
         json!(["pty_session_id", "input"])
     );
     assert!(input.input_schema["properties"].get("close").is_none());
+    assert_eq!(input.input_schema["properties"]["wait_ms"]["maximum"], 5000);
     assert_eq!(input.retry_policy, ToolRetryPolicy::NeverAutoRetry);
     let poll = specs
         .iter()
@@ -958,6 +1012,10 @@ fn pty_schemas_and_control_ids_are_exact_and_model_facing() {
         ("poll_pty", json!({"pty_session_id":"known","wait_ms":5001})),
         ("poll_pty", json!({"pty_session_id": ""})),
         ("input_pty", json!({"pty_session_id": "", "input": "x"})),
+        (
+            "input_pty",
+            json!({"pty_session_id":"known","input":"x","wait_ms":5001}),
+        ),
         (
             "resize_pty",
             json!({"pty_session_id": "", "rows": 24, "cols": 80}),
