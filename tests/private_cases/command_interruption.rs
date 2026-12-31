@@ -196,7 +196,7 @@ async fn command_cancellation_waits_for_checkpoint_past_execution_deadline() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn cancelled_pty_observation_retains_the_completed_write_and_live_process() {
     let root = TemporaryDirectory::new("cancelled-pty-observation");
     let tools = ToolRegistry::for_project(root.path());
@@ -221,7 +221,21 @@ async fn cancelled_pty_observation_retains_the_completed_write_and_live_process(
     };
     let ready = poll("ready", 0).await.unwrap();
     assert_eq!(ready.result.output["output"]["data"], "READY");
-    let (sender, cancellation) = cancellation_channel();
+    // The child can print ACK before the blocking writer returns. On this
+    // runtime only the post-flush observer checks cancellation on this thread.
+    let observer = std::thread::current().id();
+    let (entered, mut observing) = tokio::sync::watch::channel(());
+    let (sender, mut stopped) = tokio::sync::watch::channel(false);
+    let requested = stopped.clone();
+    let cancellation = ToolCancellation::new(
+        move || {
+            if std::thread::current().id() == observer {
+                entered.send_replace(());
+            }
+            *requested.borrow()
+        },
+        async move { stopped.changed().await.unwrap() },
+    );
     let input = tools.execute_interruptible(
         plan(
             "write",
@@ -234,6 +248,7 @@ async fn cancelled_pty_observation_retains_the_completed_write_and_live_process(
     let stop_after_ack = async {
         let ack = poll("ack", 5).await.unwrap();
         assert_eq!(ack.result.output["output"]["data"], "ACK:one");
+        observing.changed().await.unwrap();
         sender.send_replace(true);
     };
     let (written, ()) = tokio::time::timeout(Duration::from_secs(4), async {
