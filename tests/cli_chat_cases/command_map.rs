@@ -185,6 +185,18 @@ fn first_primary_step_can_claim_and_host_conflict_has_one_receipt() {
         .iter()
         .find(|tool| tool["name"] == "report_submit")
         .unwrap();
+    let fields = &submit["parameters"]["properties"];
+    assert_eq!(fields["conclusion"]["type"], json!(["string", "null"]));
+    assert!(
+        fields["conclusion"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::Null)
+    );
+    assert_eq!(
+        fields["checks"]["items"]["properties"]["not_applicable"]["type"],
+        json!(["string", "null"])
+    );
     assert!(
         submit["parameters"]["properties"]
             .get("execution")
@@ -856,6 +868,14 @@ fn only_explicit_command_map_launch_offers_the_commander_review_tool() {
             assert_eq!(tool.is_some(), bound);
             if let Some(tool) = tool {
                 let task = &tool["parameters"]["properties"]["tasks"]["items"];
+                assert_eq!(
+                    task["properties"]["replaces"]["type"],
+                    json!(["string", "null"])
+                );
+                assert_eq!(
+                    task["properties"]["proposition"]["type"],
+                    json!(["object", "null"])
+                );
                 assert_eq!(task["properties"]["task_selection"]["type"], "boolean");
                 assert_eq!(task["properties"]["subjects"]["type"], "array");
                 assert_eq!(
