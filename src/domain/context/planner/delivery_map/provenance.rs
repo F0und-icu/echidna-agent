@@ -434,6 +434,7 @@ impl ContextProvenance {
                 freshness,
                 ContextReferences::default(),
             ),
+            ContentItem::Compaction { .. } => Ok(fragment.provenance().clone()),
             ContentItem::Unsupported { .. } => Self::new(
                 fragment.slot(),
                 ContextOrigin::SessionProjection,

@@ -137,12 +137,19 @@ impl CompactionSourcePlan {
             rebuilt = state;
             (source, &rebuilt)
         };
+        capture.validate_previous(state)?;
         if &source != self.source() {
             return Err(invalid_task(
                 "compaction plan does not bind the exact source prefix",
             ));
         }
-        self.validate_source_facts(state, contents, &events[..boundary], project_events)?;
+        self.validate_source_facts(
+            state,
+            contents,
+            &events[..boundary],
+            project_events,
+            capture.mode(true),
+        )?;
         let proof6 = self.task_selection_event().is_some()
             && state
                 .latest_task_context_selection()
@@ -187,6 +194,7 @@ impl CompactionSourcePlan {
                 || hash != self.hash()?
                 || recorded_node != node
                 || sample.source() != self.source()
+                || sample.mode()? != capture.mode(node.is_root)
                 || sample.provider_session() != &self.node_provider_session(&node.id)?
             {
                 return Err(invalid_task(
@@ -248,7 +256,7 @@ impl CompactionSourcePlan {
             };
             let actual_template =
                 super::node_template_hash(proof.input(), proof.delivery_map(), source_text)?;
-            if proof.input().instructions != capture.instructions(node.output_limit)
+            if proof.input().instructions != capture.instructions(node.output_limit, node.is_root)
                 || node.template_hash.as_deref() != Some(actual_template.as_str())
             {
                 return Err(invalid_task(
@@ -262,7 +270,7 @@ impl CompactionSourcePlan {
             for entry in proof.delivery_map().content_items() {
                 let item = &proof.input().content_items[entry.final_position() as usize];
                 let provenance = entry.provenance();
-                if item == &rendered {
+                if item == &rendered || matches!(item, ContentItem::Compaction { .. }) {
                     if provenance.slot() != ContextSlot::UserInput
                         || provenance.origin() != ContextOrigin::SessionProjection
                         || provenance.freshness().source_revision_or_hash()
@@ -526,6 +534,17 @@ impl CompactionSourcePlan {
                 self.task_selection_event()
                     .into_iter()
                     .flat_map(|_| self.source_blob_references().cloned()),
+            )
+            .chain(
+                capture
+                    .previous
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.blob_id.clone()),
+            )
+            .chain(
+                root.narrative()
+                    .checkpoint()
+                    .map(|checkpoint| checkpoint.blob_id.clone()),
             )
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()

@@ -207,11 +207,7 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
             },
             &mut discard_events,
         )
-        .await
-        .map_err(|error| match error {
-            ModelRetryError::Attempt(error) => error,
-            ModelRetryError::Streaming(error) => AgentLoopError::Model(error),
-        })?;
+        .await?;
         let ModelStreamOutcome::Completed { events, .. } = outcome else {
             return Err(AgentLoopError::ImprovementCancelled);
         };

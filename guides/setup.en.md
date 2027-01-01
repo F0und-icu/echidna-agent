@@ -413,10 +413,25 @@ use W; ordinary content shares use B; diagnostic task/handoff excerpts use the
 diagnostic pool. Missing fields use defaults. Byte allowances follow the current
 estimator, and complete serialized inputs still undergo hard-budget checks.
 
+On this experimental branch, add the mode to the existing capability mapping
+referenced by the primary model. Replace `primary-v1` with its actual name.
+Omitting the field keeps structured summaries.
+
+```toml
+[capability_mappings.primary-v1]
+compaction_mode = "text"
+```
+
+Use `text` for a DeepSeek deployment served through Chat Completions.
+Select `provider` only for a Responses service that accepts
+`compaction_trigger` and returns a compaction item.
+See [experimental compaction modes](runtime.en.md#experimental-compaction-modes).
+
 ```toml
 [runtime.context_budget]
 output_reserve_bps = 1250
 tool_loop_reserve_bps = 1250
+# compaction_input_bps = 4200  # Optional handoff input cap as a share of the window
 pressure_bps = 8000
 target_bps = 5000
 summary_bps = 200

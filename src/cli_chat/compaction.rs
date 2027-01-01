@@ -374,31 +374,25 @@ impl DurableChatSession {
             .context_budget
             .for_capabilities(request.composition.agent_profile().primary().capabilities())
             .map_err(crate::app::agent_loop::AgentLoopError::from)?;
-        let protected = self.durable_state()?.current_protected_operator_context()?;
         // A definition checkpoint replaces the prompt independently of size.
         let previous = if replacement.is_some() {
             None
         } else {
             agent.compaction_demand(active)?
         };
-        let capture = agent
-            .capture_compaction_context_for_task(
-                request.composition.compaction_provider().0,
-                policy.compaction_reference_items(),
-                agent.has_task_context(),
-                Some(&protected),
-            )?
-            .for_handoff();
-        let capture_bytes =
-            serde_json::to_vec(&capture).map_err(|error| ChatError::CompactionSummarySource {
-                message: error.to_string(),
-            })?;
-        let (source, goal, references, entries, contents, output_limit, capture_blob, selection_event) =
+        let (source, cursor, goal, references, entries, contents, output_limit, capture, capture_blob, selection_event) =
             self.with_projection(|projection, store, stream_id| {
                 let state = projection.state();
                 self.validate_protected_sources(state)?;
                 agent.validate_compaction_session(state)?;
-                let events = crate::adapters::project_event_store::read_existing_session_events(&self.project, &self.session_id)?;
+                let protected = state.current_protected_operator_context()?;
+                let capture = agent.capture_compaction_context_for_task(
+                    request.composition.compaction_provider().0,
+                    policy.compaction_reference_items(),
+                    agent.has_task_context(),
+                    Some(&protected),
+                )?.for_handoff(request.composition.compaction_mode, state);
+                let mut events = crate::adapters::project_event_store::read_existing_session_events(&self.project, &self.session_id)?;
                 match state.latest_task_context_selection() {
                     Some((_, selection)) => {
                         let bytes = self.artifacts.read_blob(&selection.capture_blob).map_err(|error| ChatError::CompactionSummarySource { message: format!("task capture read failed: {error}") })?;
@@ -452,19 +446,25 @@ impl DurableChatSession {
                 let output_limit = crate::domain::session::SessionSummaryDraft::v6_handoff_byte_limit(
                     &goal,
                     policy.summary_bytes(),
-                    crate::app::agent_loop::minimum_compaction_handoff_bytes(),
+                    capture.mode(true).minimum_handoff_bytes(),
                 )?;
+                let capture_bytes = serde_json::to_vec(&capture).map_err(|error| ChatError::CompactionSummarySource {
+                    message: error.to_string(),
+                })?;
                 let blob_id = self.artifacts.publish_bytes(&capture_bytes).map_err(|error| ChatError::CompactionSummarySource { message: format!("Compaction context publication failed: {error}") })?.blob_id;
                 let sequence = store.next_sequence()?;
                 let event = SessionEvent::CompactionContextCaptured { blob_id: blob_id.clone() }.into_envelope(
                     event_id(self.project.project_id(), &self.session_id, sequence.get(), "compaction-context"), stream_id, sequence, occurred_at(),
                 )?;
-                projection.append(store, event).map_err(ChatError::from_session_append)?;
-                let facts = load_session_compaction_facts(&self.project, projection.state(), projection.state().latest_task_context_selection().is_some()).map_err(ChatError::CompactionFacts)?;
-                let source = facts.task_source()?.clone();
-                let events = crate::adapters::project_event_store::read_existing_session_events(
-                    &self.project,
-                    &self.session_id,
+                projection.append(store, event.clone()).map_err(ChatError::from_session_append)?;
+                // The Writer still owns the validated prefix. Advance the same
+                // reducer and canonical digest by the one durable capture.
+                events.push(event);
+                let prior = facts.task_source()?;
+                let source = projection.task_source_identity(
+                    self.project.project_id().clone(),
+                    prior.project_stream_watermark(),
+                    prior.project_stream_hash().to_owned(),
                 )?;
                 let project_events =
                     crate::adapters::project_event_store::read_existing_research_events(
@@ -474,11 +474,13 @@ impl DurableChatSession {
                 let (entries, contents) =
                     crate::domain::session::CompactionSourcePlan::source_entries_for_selection(
                         &source,
+                        projection.state(),
                         &events,
                         &project_events,
                         selection_event.as_ref(),
+                        capture.mode(true),
                     )?;
-                Ok((source, goal, references, entries, contents, output_limit, blob_id, selection_event))
+                Ok((source, store.projection_cursor(), goal, references, entries, contents, output_limit, capture, blob_id, selection_event))
             })?;
         let verify_capture = || -> Result<(), ChatError> {
             self.artifacts.read_blob(&capture_blob).map_err(|error| {
@@ -490,7 +492,8 @@ impl DurableChatSession {
         };
         verify_capture()?;
         console_eprintln!(
-            "[compaction] Requesting a tool-free model handoff; original Context remains active until validation and durable append."
+            "[compaction] Requesting a tool-free model handoff; original Context remains active until validation and durable append. Mode: {:?}.",
+            request.composition.compaction_mode
         );
         let graph = self
             .sample_compaction_graph(
@@ -498,6 +501,7 @@ impl DurableChatSession {
                 &request,
                 &capture,
                 &source,
+                &cursor,
                 &goal,
                 &references,
                 &entries,

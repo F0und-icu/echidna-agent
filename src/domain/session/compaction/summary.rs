@@ -9,7 +9,7 @@ use crate::domain::context::{
     RetentionClass, SemanticClass,
 };
 use crate::domain::events::EventType;
-use crate::domain::model::ContentItem;
+use crate::domain::model::{CompactionInput, ContentItem, ProviderCheckpoint};
 use crate::domain::research::TargetSnapshotId;
 use crate::domain::session::{
     COMPACTION_CREATED_EVENT_TYPE, CURRENT_SESSION_PAYLOAD_SCHEMA_VERSION, SessionError,
@@ -31,6 +31,8 @@ pub struct NarrativeSummary {
     concise_progress: String,
     unresolved_questions: Vec<String>,
     next_step_notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<ProviderCheckpoint>,
 }
 
 impl NarrativeSummary {
@@ -45,9 +47,35 @@ impl NarrativeSummary {
             concise_progress: concise_progress.into(),
             unresolved_questions,
             next_step_notes,
+            checkpoint: None,
         };
         narrative.validate()?;
         Ok(narrative)
+    }
+
+    pub(super) fn from_checkpoint(
+        goal: &str,
+        checkpoint: ProviderCheckpoint,
+    ) -> Result<Self, SessionError> {
+        if checkpoint.encoded_bytes == 0
+            || crate::domain::artifacts::BlobId::new(checkpoint.blob_id.as_str()).is_err()
+        {
+            return Err(super::task::invalid_task(
+                "invalid provider checkpoint reference",
+            ));
+        }
+        let mut summary = Self::new(
+            goal,
+            "Prior work is in the provider checkpoint. Historical results are not current observations.",
+            Vec::new(),
+            Vec::new(),
+        )?;
+        summary.checkpoint = Some(checkpoint);
+        Ok(summary)
+    }
+
+    pub(crate) fn checkpoint(&self) -> Option<&ProviderCheckpoint> {
+        self.checkpoint.as_ref()
     }
 
     pub fn current_goal(&self) -> &str {
@@ -574,6 +602,19 @@ impl SessionSummary {
     }
 
     pub(super) fn validate_shape(&self) -> Result<(), SessionError> {
+        if self
+            .narrative()
+            .and_then(NarrativeSummary::checkpoint)
+            .is_some()
+            && !matches!(
+                self.version,
+                SessionSummaryVersion::CurrentV6(_) | SessionSummaryVersion::CurrentV7(_)
+            )
+        {
+            return Err(super::task::invalid_task(
+                "a provider checkpoint requires a verified graph",
+            ));
+        }
         match &self.version {
             SessionSummaryVersion::LegacyV1(summary) => {
                 if summary.schema_version != CURRENT_SESSION_PAYLOAD_SCHEMA_VERSION {
@@ -907,7 +948,7 @@ impl SessionSummary {
         !matches!(self.version, SessionSummaryVersion::LegacyV1(_))
     }
 
-    pub(crate) fn context_item(&self) -> Result<ContentItem, SessionError> {
+    pub(crate) fn context_items(&self) -> Result<Vec<ContentItem>, SessionError> {
         let payload = if self.narrative().is_none() {
             serde_json::to_string(self)
         } else {
@@ -918,7 +959,14 @@ impl SessionSummary {
             message: error.to_string(),
         })?;
         let prefix = format!("derived_session_summary_v{}:", self.schema_version());
-        Ok(ContentItem::user_text(format!("{prefix}{payload}")))
+        let mut items = Vec::new();
+        if let Some(checkpoint) = self.narrative().and_then(NarrativeSummary::checkpoint) {
+            items.push(ContentItem::Compaction {
+                input: CompactionInput::Replay(checkpoint.clone()),
+            });
+        }
+        items.push(ContentItem::user_text(format!("{prefix}{payload}")));
+        Ok(items)
     }
 
     pub(crate) fn model_projection(&self) -> Result<Value, SessionError> {
@@ -932,16 +980,30 @@ impl SessionSummary {
             evidence_spine: Option<&'a EvidenceSpine>,
             narrative: &'a NarrativeSummary,
         }
+        // The provider gets one typed item. Selectors and text excerpts only
+        // need the goal and provenance, never a serialized storage reference.
         let value = match self.narrative() {
-            Some(narrative) => serde_json::to_value(Projection {
-                projection_version: 1,
-                schema_version: self.schema_version(),
-                revision: self.revision(),
-                fingerprint: self.fingerprint(),
-                source: self.task_references().map(SessionTaskReferences::source),
-                evidence_spine: self.evidence_spine(),
-                narrative,
-            }),
+            Some(narrative) => {
+                let visible;
+                let narrative = if narrative.checkpoint.is_some() {
+                    visible = NarrativeSummary {
+                        checkpoint: None,
+                        ..narrative.clone()
+                    };
+                    &visible
+                } else {
+                    narrative
+                };
+                serde_json::to_value(Projection {
+                    projection_version: 1,
+                    schema_version: self.schema_version(),
+                    revision: self.revision(),
+                    fingerprint: self.fingerprint(),
+                    source: self.task_references().map(SessionTaskReferences::source),
+                    evidence_spine: self.evidence_spine(),
+                    narrative,
+                })
+            }
             None => serde_json::to_value(self),
         };
         value.map_err(|error| SessionError::PayloadEncode {

@@ -516,7 +516,7 @@ fn modern_summary_projects_narrative_without_machine_reference_dump() {
     );
     assert!(projection["evidence_spine"].is_null());
     assert!(projection.get("task_references").is_none());
-    let item = summary.context_item().unwrap();
+    let [item]: [_; 1] = summary.context_items().unwrap().try_into().unwrap();
     let ContentItem::Text { text, .. } = item else {
         panic!("summary must be text")
     };

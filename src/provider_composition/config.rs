@@ -287,6 +287,8 @@ impl InlineApiKey {
 #[serde(deny_unknown_fields)]
 pub(super) struct CapabilityMappingDefinition {
     pub(super) version: u16,
+    #[serde(default)]
+    pub(super) compaction_mode: crate::domain::session::CompactionMode,
     text_input: bool,
     image_input: bool,
     streaming: bool,

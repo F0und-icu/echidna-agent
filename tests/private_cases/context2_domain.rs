@@ -16,7 +16,7 @@ use crate::domain::session::{
 #[test]
 fn v6_narrative_allowance_accounts_for_the_actual_encoded_goal() {
     let goal = "task \"quoted\" \u{1}";
-    let minimum = crate::app::agent_loop::minimum_compaction_handoff_bytes();
+    let minimum = crate::domain::session::CompactionMode::Structured.minimum_handoff_bytes();
     let narrative = NarrativeSummary::new(goal, "a", Vec::new(), Vec::new()).unwrap();
     let encoded = serde_json::to_vec(&narrative).unwrap().len();
     assert!(SessionSummaryDraft::v6_handoff_byte_limit(goal, encoded - 1, minimum).is_err());
@@ -28,6 +28,24 @@ fn v6_narrative_allowance_accounts_for_the_actual_encoded_goal() {
         SessionSummaryDraft::v6_handoff_byte_limit(goal, encoded + 20, minimum).unwrap(),
         minimum + 20
     );
+}
+
+#[test]
+fn text_handoff_charges_only_encoded_progress_beyond_the_summary_envelope() {
+    let mode = crate::domain::session::CompactionMode::Text;
+    let goal = "Check \"ledger.csv\".";
+    let progress = "First\n\"\\\t中\u{1}";
+    let summary = NarrativeSummary::new(goal, progress, Vec::new(), Vec::new()).unwrap();
+    let limit = serde_json::to_vec(&summary).unwrap().len();
+    let allowed =
+        SessionSummaryDraft::v6_handoff_byte_limit(goal, limit, mode.minimum_handoff_bytes())
+            .unwrap();
+    assert_eq!(mode.output_bytes(progress), allowed);
+    assert_eq!(
+        mode.output_bytes("First") + mode.output_bytes(&progress[5..]),
+        allowed
+    );
+    assert!(allowed > progress.len());
 }
 
 fn envelope(
@@ -72,10 +90,17 @@ fn source_tree_requires_exact_utf8_coverage_and_a_single_reachable_root() {
             3,
         ),
     ];
-    let (source, _) =
+    let (source, state) =
         SessionSourceIdentity::from_events(ProjectId::new("context2"), &events, &[]).unwrap();
-    let (entries, contents) =
-        CompactionSourcePlan::source_entries_for_selection(&source, &events, &[], None).unwrap();
+    let (entries, contents) = CompactionSourcePlan::source_entries_for_selection(
+        &source,
+        &state,
+        &events,
+        &[],
+        None,
+        crate::domain::session::CompactionMode::Structured,
+    )
+    .unwrap();
     let chinese = contents[1].find('中').unwrap();
     let split = chinese + '中'.len_utf8();
     let nodes = vec![

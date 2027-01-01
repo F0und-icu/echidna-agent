@@ -10,7 +10,8 @@ use super::context::{ProviderSessionRef, ProviderSessionRole};
 use super::tools::{ToolCall, ToolResult, ToolSpec};
 
 /// The current version of the semantic model input representation.
-pub const MODEL_INPUT_IR_SCHEMA_VERSION: u16 = 6;
+pub const MODEL_INPUT_IR_SCHEMA_VERSION: u16 = 7;
+pub(crate) const MODEL_INPUT_IR_V6_SCHEMA_VERSION: u16 = 6;
 pub(crate) const MODEL_INPUT_IR_V5_SCHEMA_VERSION: u16 = 5;
 pub(crate) const MODEL_INPUT_IR_V4_SCHEMA_VERSION: u16 = 4;
 pub(crate) const MODEL_INPUT_IR_V2_SCHEMA_VERSION: u16 = 2;
@@ -109,6 +110,21 @@ impl CapabilityMappingVersion {
     }
 }
 
+/// Only the Adapter reads the original opaque item from this project Blob.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderCheckpoint {
+    pub(crate) blob_id: crate::domain::artifacts::BlobId,
+    pub(crate) encoded_bytes: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionInput {
+    Trigger,
+    Replay(ProviderCheckpoint),
+}
+
 /// A semantic input item understood by the provider-neutral model contract.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -140,6 +156,10 @@ pub enum ContentItem {
     /// provider delivery only. Its reference is never Conversation History.
     OpaqueContinuation {
         reference: OpaqueContinuationReference,
+    },
+    /// A scoped compaction control or its durable replacement. Never History.
+    Compaction {
+        input: CompactionInput,
     },
     /// Preserves an unsupported item so it can fail explicitly at the Port.
     Unsupported {
@@ -331,8 +351,13 @@ impl ModelInputIR {
         content_items: Vec<ContentItem>,
         requirements: ModelRequestRequirements,
     ) -> Self {
-        let schema_version = if requirements.hosted_image_default {
+        let schema_version = if content_items
+            .iter()
+            .any(|item| matches!(item, ContentItem::Compaction { .. }))
+        {
             MODEL_INPUT_IR_SCHEMA_VERSION
+        } else if requirements.hosted_image_default {
+            MODEL_INPUT_IR_V6_SCHEMA_VERSION
         } else if requirements.hosted_image_model.is_some()
             || requirements.hosted_image_quality.is_some()
             || content_items
@@ -522,6 +547,7 @@ impl ModelCapabilities {
                 | ContentItem::ToolCall { .. }
                 | ContentItem::ToolResult { .. }
                 | ContentItem::Reasoning { .. }
+                | ContentItem::Compaction { .. }
                 | ContentItem::OpaqueContinuation { .. } => {}
             }
         }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::app::agent_loop::{AgentLoop, AgentLoopError, minimum_compaction_handoff_bytes};
+use crate::app::agent_loop::{AgentLoop, AgentLoopError};
 use crate::domain::events::EventId;
 use crate::domain::session::{
     CompactionSourceEntry, CompactionSourceNode, CompactionSourceNodeInput, CompactionSourcePlan,
@@ -21,6 +21,7 @@ impl super::DurableChatSession {
         request: &super::compaction::CompactionRequestContext<'_>,
         capture: &crate::domain::session::CompactionContextCapture,
         source: &SessionSourceIdentity,
+        cursor: &crate::adapters::project_event_store::SessionStreamCursor,
         goal: &str,
         references: &[EventId],
         entries: &[CompactionSourceEntry],
@@ -93,6 +94,7 @@ impl super::DurableChatSession {
                 &source_data,
                 references,
                 node.output_limit,
+                node.is_root,
             )?;
             if node.template_hash.as_deref()
                 != Some(
@@ -152,10 +154,14 @@ impl super::DurableChatSession {
                 return Err(AgentLoopError::CompactionCancelled.into());
             }
             let sample_id = self.with_projection(|projection, store, stream_id| {
-                let events = crate::adapters::project_event_store::read_existing_session_events(
+                // The live cursor assumes append-only writes. Check the frozen
+                // source bytes before accepting a sample or paying for a merge.
+                crate::adapters::project_event_store::verify_session_checkpoint(
                     &self.project,
                     &self.session_id,
+                    &cursor.checkpoint(),
                 )?;
+                let events = store.read_prepared_suffix(cursor)?;
                 let project_events =
                     crate::adapters::project_event_store::read_existing_research_events(
                         &self.project,
@@ -200,7 +206,7 @@ impl super::DurableChatSession {
             let (_, _, _, raw) = output
                 .sample
                 .graph_node()
-                .expect("v2 sample carries graph output");
+                .expect("validated sample carries graph output");
             outputs.insert(node.id.clone(), (sample_id.clone(), raw.to_owned()));
             if node.is_root {
                 root = Some((sample_id, output.sample));
@@ -380,7 +386,7 @@ pub(super) async fn plan(
     maximum_event_id: &EventId,
     cancellation: &crate::app::cancellation::AgentCancellation,
 ) -> Result<CompactionSourcePlan, ChatError> {
-    let minimum_output = minimum_compaction_handoff_bytes();
+    let minimum_output = capture.mode(true).minimum_handoff_bytes();
     let mut output_limit = byte_limit;
     if output_limit < minimum_output {
         return Err(AgentLoopError::CompactionSummaryRejected {
@@ -429,8 +435,7 @@ pub(super) async fn plan(
                         .iter()
                         .find(|candidate| &candidate.id == id)
                         .expect("validated tree has child");
-                    // Quotes are the maximum expansion per byte under the JSON
-                    // encoder; the real strict JSON output cannot encode more.
+                    // Both structured and text child limits charge JSON escapes.
                     children.insert(
                         id.clone(),
                         (maximum_event_id.clone(), "\"".repeat(child.output_limit)),
@@ -444,6 +449,7 @@ pub(super) async fn plan(
                 &input,
                 references,
                 node.output_limit,
+                node.is_root,
             ) {
                 // A normal Context plan may shorten or omit lower-priority
                 // snapshots. A handoff must deliver the frozen capture exactly.

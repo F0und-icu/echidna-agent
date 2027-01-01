@@ -33,6 +33,7 @@ pub struct ProviderComposition {
     agent_profile: AgentModelProfile,
     primary: Arc<dyn ModelProvider>,
     compaction: (Arc<dyn ModelProvider>, AgentModelProfile),
+    pub(crate) compaction_mode: crate::domain::session::CompactionMode,
     task_selection: (Arc<dyn ModelProvider>, AgentModelProfile),
     vision: Option<Arc<dyn ModelProvider>>,
     primary_request_adapter_version: RequestAdapterVersion,
@@ -246,6 +247,7 @@ impl ProviderComposition {
         self.agent_profile = candidate.agent_profile;
         self.primary = candidate.primary;
         self.compaction = candidate.compaction;
+        self.compaction_mode = candidate.compaction_mode;
         self.task_selection = candidate.task_selection;
         self.vision = candidate.vision;
         self.media_bindings = candidate.media_bindings;
@@ -327,6 +329,8 @@ impl ProviderComposition {
         let mut media_bindings =
             compose_media_bindings(&config, &media_selection, &credential_source);
         let primary_definition = config.provider(&agent.primary);
+        let compaction_mode =
+            config.capability_mappings[&primary_definition.capability_mapping].compaction_mode;
         let credentials = provider_credentials(
             &agent.primary,
             primary_definition,
@@ -451,6 +455,7 @@ impl ProviderComposition {
             agent_profile,
             primary: Arc::new(primary),
             compaction,
+            compaction_mode,
             task_selection,
             vision,
             primary_request_adapter_version,

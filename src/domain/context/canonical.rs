@@ -377,6 +377,7 @@ fn canonical_content_item(item: &ContentItem) -> ContentItem {
             },
         },
         ContentItem::Reasoning { text } => ContentItem::Reasoning { text: text.clone() },
+        ContentItem::Compaction { .. } => item.clone(),
         ContentItem::OpaqueContinuation { reference } => ContentItem::OpaqueContinuation {
             reference: reference.clone(),
         },

@@ -5,7 +5,6 @@ mod compaction;
 mod compaction_sample;
 pub(crate) use compaction_sample::{
     CompactionGraphSample, CompactionSampleInput, compile_captured_compaction_source,
-    minimum_compaction_handoff_bytes,
 };
 mod context_state;
 mod definition;
@@ -1856,10 +1855,7 @@ where
             event_stage,
         )
         .await
-        .map_err(|error| match error {
-            ModelRetryError::Attempt(error) => error,
-            ModelRetryError::Streaming(error) => AgentLoopError::Model(error),
-        })
+        .map_err(AgentLoopError::from)
     }
 
     async fn append_view_image_contexts(
@@ -2146,6 +2142,20 @@ pub enum ContinuationRejection {
     },
 }
 
+// Losing a required local checkpoint is a persistence failure. It must not
+// follow the recovery or handoff deferral path for remote model failures.
+impl From<ModelRetryError<AgentLoopError>> for AgentLoopError {
+    fn from(error: ModelRetryError<AgentLoopError>) -> Self {
+        match error {
+            ModelRetryError::Attempt(error) => error,
+            ModelRetryError::Streaming(ModelStreamingError::Provider(
+                error @ ModelProviderError::CheckpointStorage { .. },
+            )) => Self::CheckpointStorage(error),
+            ModelRetryError::Streaming(error) => Self::Model(error),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum AgentLoopError {
     #[error("RSI scope was cancelled; no retry or adoption occurred")]
@@ -2156,6 +2166,8 @@ pub enum AgentLoopError {
     ToolOutputPublication { message: String },
     #[error(transparent)]
     Model(#[from] ModelStreamingError),
+    #[error(transparent)]
+    CheckpointStorage(ModelProviderError),
     #[error("model rejection checkpoint failed: {message}")]
     ModelRejectionCommit { message: String },
     #[error(transparent)]

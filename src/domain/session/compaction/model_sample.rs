@@ -9,7 +9,7 @@ use crate::domain::session::SessionEvent;
 use serde_json::Value;
 
 use super::{
-    CompactionSourceNode, CompactionSourcePlan, NarrativeSummary, SessionError,
+    CompactionMode, CompactionSourceNode, CompactionSourcePlan, NarrativeSummary, SessionError,
     SessionSourceIdentity,
 };
 
@@ -29,7 +29,7 @@ enum CompactionRetention {
     SingleSample,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Handoff {
     concise_progress: String,
@@ -50,17 +50,93 @@ pub struct CompactionModelSample {
     graph: Option<CompactionSampleGraph>,
 }
 
+impl CompactionMode {
+    pub(crate) fn minimum_handoff_bytes(self) -> usize {
+        // Text is stored directly as the progress string. Provider merges
+        // use the same text limit for their intermediate nodes.
+        if self != Self::Structured {
+            return 1;
+        }
+        serde_json::to_vec(&Handoff {
+            concise_progress: "a".to_owned(),
+            unresolved_questions: Vec::new(),
+            next_step_notes: Vec::new(),
+        })
+        .expect("fixed handoff serializes")
+        .len()
+    }
+
+    pub(crate) fn output_bytes(self, text: &str) -> usize {
+        match self {
+            // The enclosing Narrative already accounts for the two quotes.
+            Self::Text => {
+                serde_json::to_vec(text)
+                    .expect("UTF-8 string serializes")
+                    .len()
+                    - 2
+            }
+            Self::Structured | Self::Provider => text.len(),
+        }
+    }
+}
+
 impl CompactionModelSample {
+    fn decode_handoff(
+        mode: CompactionMode,
+        goal: &str,
+        output: &str,
+        checkpoint: Option<&crate::domain::model::ProviderCheckpoint>,
+    ) -> Result<NarrativeSummary, SessionError> {
+        match (mode, checkpoint) {
+            (CompactionMode::Structured, None) => {
+                let handoff: Handoff = serde_json::from_str(output).map_err(|error| {
+                    super::task::invalid_task(format!(
+                        "invalid summary JSON ({:?})",
+                        error.classify()
+                    ))
+                })?;
+                NarrativeSummary::new(
+                    goal,
+                    handoff.concise_progress,
+                    handoff.unresolved_questions,
+                    handoff.next_step_notes,
+                )
+            }
+            (CompactionMode::Text, None) => {
+                NarrativeSummary::new(goal, output, Vec::new(), Vec::new())
+            }
+            (CompactionMode::Provider, Some(checkpoint)) if output.is_empty() => {
+                NarrativeSummary::from_checkpoint(goal, checkpoint.clone())
+            }
+            _ => Err(super::task::invalid_task(
+                "expected one provider checkpoint and no assistant text for provider compaction",
+            )),
+        }
+    }
+
+    pub(super) fn mode(&self) -> Result<CompactionMode, SessionError> {
+        match self.schema_version {
+            2 => Ok(CompactionMode::Structured),
+            3 => Ok(CompactionMode::Text),
+            4 => Ok(CompactionMode::Provider),
+            _ => Err(super::task::invalid_task(
+                "invalid Compaction graph sample version",
+            )),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_v2(
+    pub(crate) fn new_graph(
         source: SessionSourceIdentity,
         request_audit_event_id: EventId,
-        narrative: NarrativeSummary,
+        goal: &str,
         byte_limit: usize,
         plan_blob_id: BlobId,
         plan: &CompactionSourcePlan,
         node_id: &str,
         output: String,
+        mode: CompactionMode,
+        checkpoint: Option<&crate::domain::model::ProviderCheckpoint>,
     ) -> Result<Self, SessionError> {
         if plan.source() != &source {
             return Err(super::task::invalid_task("sample plan source mismatch"));
@@ -71,8 +147,13 @@ impl CompactionModelSample {
             .find(|node| node.id == node_id)
             .ok_or_else(|| super::task::invalid_task("sample node is absent from plan"))?
             .clone();
+        let narrative = Self::decode_handoff(mode, goal, &output, checkpoint)?;
         let sample = Self {
-            schema_version: 2,
+            schema_version: match mode {
+                CompactionMode::Structured => 2,
+                CompactionMode::Text => 3,
+                CompactionMode::Provider => 4,
+            },
             provider_session: plan.node_provider_session(node_id)?,
             source,
             request_audit_event_id,
@@ -97,7 +178,8 @@ impl CompactionModelSample {
             self.request_audit_event_id.as_str(),
         )?;
         self.narrative.validate()?;
-        if self.schema_version == 1 && self.graph.is_none() {
+        if self.schema_version == 1 && self.graph.is_none() && self.narrative.checkpoint().is_none()
+        {
             super::summary::validate_byte_limit(self.byte_limit)?;
             if self.provider_session != self.source.compaction_provider_session()
                 || serde_json::to_vec(&self.narrative)
@@ -114,10 +196,14 @@ impl CompactionModelSample {
         let graph = self
             .graph
             .as_ref()
-            .filter(|_| self.schema_version == 2)
             .ok_or_else(|| super::task::invalid_task("invalid Compaction sample version"))?;
-        let handoff: Handoff = serde_json::from_str(&graph.output)
-            .map_err(|_| super::task::invalid_task("invalid Compaction node output"))?;
+        let mode = self.mode()?;
+        let handoff = Self::decode_handoff(
+            mode,
+            self.narrative.current_goal(),
+            &graph.output,
+            self.narrative.checkpoint(),
+        )?;
         let valid_hash = graph.plan_hash.len() == 64
             && graph
                 .plan_hash
@@ -145,10 +231,8 @@ impl CompactionModelSample {
                         .bytes()
                         .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
             })
-            || graph.output.len() > graph.node.output_limit
-            || handoff.concise_progress != self.narrative.concise_progress()
-            || handoff.unresolved_questions != self.narrative.unresolved_questions()
-            || handoff.next_step_notes != self.narrative.next_step_notes()
+            || mode.output_bytes(&graph.output) > graph.node.output_limit
+            || handoff != self.narrative
             || self.byte_limit == 0
         {
             return Err(super::task::invalid_task(
@@ -228,6 +312,15 @@ impl SessionSourceIdentity {
         if plan.source() != self || attempts.is_empty() {
             return Err(super::task::invalid_task("invalid pending graph attempt"));
         }
+        self.validate_project_prefix(project_events)?;
+        if events.first().is_none_or(|event| {
+            event.sequence.get().checked_sub(1) != Some(self.watermark().get())
+                || &event.stream_id != self.stream_id()
+        }) {
+            return Err(super::task::invalid_task(
+                "graph suffix does not start at the captured source",
+            ));
+        }
         let start = events
             .len()
             .checked_sub(attempts.len())
@@ -246,9 +339,8 @@ impl SessionSourceIdentity {
             }
         }
         let prefix = &events[..start];
-        let boundary = prefix.partition_point(|event| event.sequence <= self.watermark());
         let mut prior_nodes = Vec::new();
-        for event in &prefix[boundary..] {
+        for event in prefix {
             if let SessionEvent::CompactionSampleRecorded { sample } =
                 SessionEvent::decode(&event.event_type, &event.payload)?
             {
@@ -271,7 +363,7 @@ impl SessionSourceIdentity {
                 "graph node sampling order does not match the plan",
             ));
         }
-        let previous = prefix[boundary..]
+        let previous = prefix
             .iter()
             .rev()
             .find(|event| event.event_type.as_str() == "session.compaction_sample_recorded");
@@ -289,9 +381,11 @@ impl SessionSourceIdentity {
                     "pending graph follows a different or finished operation",
                 ));
             }
-            self.validate_graph_sampling_suffix(prefix, project_events, &previous.event_id)?;
-        } else {
-            self.validate_sampling_suffix(prefix, project_events, &[], None)?;
+            self.validate_graph_events(prefix, &previous.event_id)?;
+        } else if !prefix.is_empty() {
+            return Err(super::task::invalid_task(
+                "unrelated Session change before first Compaction graph sample",
+            ));
         }
         Ok(())
     }
@@ -320,7 +414,6 @@ impl SessionSourceIdentity {
         prefix_hash: &str,
         project_hash: &str,
     ) -> Result<(), SessionError> {
-        use std::collections::BTreeSet;
         let boundary = events.partition_point(|event| event.sequence <= self.watermark());
         self.validate_project_prefix_with_hash(project_events, project_hash)?;
         if events[..boundary].last().is_none_or(|event| {
@@ -331,13 +424,22 @@ impl SessionSourceIdentity {
                 "Compaction graph source prefix changed",
             ));
         }
+        self.validate_graph_events(&events[boundary..], last_sample)
+    }
+
+    fn validate_graph_events(
+        &self,
+        suffix: &[EventEnvelope<Value>],
+        last_sample: &EventId,
+    ) -> Result<(), SessionError> {
+        use std::collections::BTreeSet;
         let mut operation: Option<(BlobId, String)> = None;
         let mut pending = Vec::new();
         let mut nodes = BTreeSet::new();
         let mut last_accepted: Option<(EventId, ProviderSessionRef)> = None;
         let mut root_seen = false;
         let mut last_seen = false;
-        for event in &events[boundary..] {
+        for event in suffix {
             match SessionEvent::decode(&event.event_type, &event.payload)? {
                 SessionEvent::RequestAuditRecorded { manifest } if !root_seen => {
                     let scope = manifest

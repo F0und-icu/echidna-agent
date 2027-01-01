@@ -525,8 +525,8 @@ fn render_markdown(export: &SessionExport<'_>) -> Result<String, CliError> {
                     indent(&serde_json::to_string_pretty(&result.output)?)
                 ));
             }
-            ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. } => output.push_str(
-                "\n### Unsupported transcript item\n\nProvider reasoning is not exported as Conversation History.\n",
+            ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. } | ContentItem::Compaction { .. } => output.push_str(
+                "\n### Unsupported transcript item\n\nProvider continuation state is not exported as Conversation History.\n",
             ),
             ContentItem::Unsupported { content_kind } => output.push_str(&format!(
                 "\n### Unsupported transcript item\n\n- Kind: `{content_kind}`\n"

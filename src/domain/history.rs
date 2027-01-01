@@ -80,9 +80,9 @@ impl ConversationHistory {
         match item {
             ContentItem::ToolCall { call } => self.append_tool_call(call),
             ContentItem::ToolResult { result } => self.append_tool_result(result),
-            ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. } => {
-                Err(HistoryError::ProviderContinuationItem)
-            }
+            ContentItem::Reasoning { .. }
+            | ContentItem::OpaqueContinuation { .. }
+            | ContentItem::Compaction { .. } => Err(HistoryError::ProviderContinuationItem),
             ContentItem::Text { .. }
             | ContentItem::ImageArtifact { .. }
             | ContentItem::AudioArtifact { .. }
@@ -185,6 +185,7 @@ impl ConversationHistory {
                 ContentItem::ToolResult { .. }
                 | ContentItem::Reasoning { .. }
                 | ContentItem::OpaqueContinuation { .. }
+                | ContentItem::Compaction { .. }
                 | ContentItem::Text { .. }
                 | ContentItem::ImageArtifact { .. }
                 | ContentItem::AudioArtifact { .. }
@@ -255,7 +256,9 @@ pub(crate) fn recover_items<'a>(
                 Err(HistoryError::MissingToolCall { .. }) => continue,
                 Err(error) => return Err(error),
             },
-            ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. } => {
+            ContentItem::Reasoning { .. }
+            | ContentItem::OpaqueContinuation { .. }
+            | ContentItem::Compaction { .. } => {
                 return Err(HistoryError::ProviderContinuationItem);
             }
             ContentItem::Text {
@@ -415,6 +418,7 @@ pub(crate) fn validate_content_items(items: &[ContentItem]) -> Result<(), Histor
             | ContentItem::AudioArtifact { .. }
             | ContentItem::Reasoning { .. }
             | ContentItem::OpaqueContinuation { .. }
+            | ContentItem::Compaction { .. }
             | ContentItem::Unsupported { .. } => {}
         }
     }
@@ -529,7 +533,7 @@ impl HistoryDeliveryProjection {
 pub enum HistoryError {
     #[error("selected History Event `{event_id}` is missing, duplicated, or out of order")]
     InvalidDeliverySource { event_id: EventId },
-    #[error("provider continuation reasoning is not Conversation History")]
+    #[error("Conversation History cannot contain provider continuation state")]
     ProviderContinuationItem,
     #[error("Tool Call `{call_id}` already exists in History")]
     DuplicateToolCall { call_id: ToolCallId },

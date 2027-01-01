@@ -76,6 +76,7 @@ pub(super) struct ResponseDecoder {
     opaque_scope: Option<OpaqueContinuationScope>,
     provider_binding: String,
     hosted_image_enabled: bool,
+    compaction: Option<super::compaction::Receiver>,
 }
 
 struct CompletedItem {
@@ -106,6 +107,7 @@ impl ResponseDecoder {
         opaque_scope: Option<OpaqueContinuationScope>,
         provider_binding: String,
         hosted_image_enabled: bool,
+        compaction: Option<super::compaction::Receiver>,
     ) -> Self {
         Self {
             text: text::TextOutput::default(),
@@ -117,6 +119,7 @@ impl ResponseDecoder {
             opaque_scope,
             provider_binding,
             hosted_image_enabled,
+            compaction,
         }
     }
 
@@ -217,6 +220,12 @@ impl ResponseDecoder {
                 let item = event
                     .item
                     .ok_or_else(|| protocol_error("output item event omitted `item`"))?;
+                if item["type"] == "compaction"
+                    && let Some(receiver) = &mut self.compaction
+                {
+                    receiver.stage(event.output_index, item)?;
+                    return Ok(decoded(Vec::new()));
+                }
                 let reasoning_summaries =
                     self.reasoning_summaries_from_item(event.output_index, &item)?;
                 if item.get("type").and_then(Value::as_str) == Some("message") {
@@ -270,6 +279,9 @@ impl ResponseDecoder {
                     let mut reasoning_summaries = Vec::new();
                     let mut completed_item_index = 0;
                     for (index, item) in output.iter().enumerate() {
+                        if self.compaction.is_some() && item["type"] == "compaction" {
+                            continue;
+                        }
                         if item.get("type").and_then(Value::as_str) == Some("message") {
                             text_events.extend(self.text.message(Some(index), item)?);
                         } else {
@@ -382,6 +394,21 @@ impl ResponseDecoder {
                     text_events.append(&mut decoded.events);
                     decoded.events = text_events;
                     decoded.reasoning_summaries = reasoning_summaries;
+                }
+                if let Some(receiver) = self.compaction.take() {
+                    let output = event
+                        .response
+                        .as_ref()
+                        .and_then(|r| r["output"].as_array())
+                        .map(Vec::as_slice);
+                    decoded
+                        .completion
+                        .as_mut()
+                        .expect("decoded completed response")
+                        .checkpoint = Some(receiver.finish(
+                        output,
+                        self.completed_items.iter().filter_map(|item| item.index),
+                    )?);
                 }
                 Ok(decoded)
             }

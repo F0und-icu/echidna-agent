@@ -457,8 +457,10 @@ async fn only_changed_arguments_in_the_immediately_following_sample_count_as_a_c
             | ContentItem::AudioArtifact { .. }
             | ContentItem::ToolCall { .. }
             | ContentItem::Unsupported { .. } => None,
-            ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. } => {
-                panic!("provider reasoning must not enter Conversation History")
+            ContentItem::Reasoning { .. }
+            | ContentItem::OpaqueContinuation { .. }
+            | ContentItem::Compaction { .. } => {
+                panic!("provider continuation state must not enter Conversation History")
             }
         })
         .collect();
@@ -643,8 +645,10 @@ async fn controlled_accuracy_fixture() -> ToolAccuracyFixture {
             | ContentItem::ToolCall { .. }
             | ContentItem::ToolResult { .. }
             | ContentItem::Unsupported { .. } => None,
-            ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. } => {
-                panic!("provider reasoning must not enter Conversation History")
+            ContentItem::Reasoning { .. }
+            | ContentItem::OpaqueContinuation { .. }
+            | ContentItem::Compaction { .. } => {
+                panic!("provider continuation state must not enter Conversation History")
             }
         })
         .unwrap();
@@ -659,8 +663,10 @@ async fn controlled_accuracy_fixture() -> ToolAccuracyFixture {
             | ContentItem::AudioArtifact { .. }
             | ContentItem::ToolCall { .. }
             | ContentItem::Unsupported { .. } => None,
-            ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. } => {
-                panic!("provider reasoning must not enter Conversation History")
+            ContentItem::Reasoning { .. }
+            | ContentItem::OpaqueContinuation { .. }
+            | ContentItem::Compaction { .. } => {
+                panic!("provider continuation state must not enter Conversation History")
             }
         })
         .collect();
@@ -822,7 +828,8 @@ fn model_events(items: &[ContentItem]) -> Vec<ModelEvent> {
             | ContentItem::ToolResult { .. }
             | ContentItem::Unsupported { .. }
             | ContentItem::Reasoning { .. }
-            | ContentItem::OpaqueContinuation { .. } => {
+            | ContentItem::OpaqueContinuation { .. }
+            | ContentItem::Compaction { .. } => {
                 panic!("fixture sample must be model output")
             }
         })

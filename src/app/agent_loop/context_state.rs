@@ -1151,7 +1151,7 @@ pub(super) fn compile_context(
             ContextFragmentPriority::Required,
             FragmentCachePolicy::DoNotCache,
             ContextFragmentContent::ContentItems {
-                items: vec![session_summary.context_item()?],
+                items: session_summary.context_items()?,
             },
         )?;
         if let Some(provenance) = session_summary.context_provenance()? {

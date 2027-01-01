@@ -2,6 +2,7 @@
 
 mod catalog;
 mod chat;
+mod compaction;
 mod failure_capture;
 pub(crate) mod presentation;
 mod request;
@@ -200,6 +201,7 @@ pub struct ResponsesHttpAdapter {
     config: ResponsesHttpConfig,
     credential_source: Arc<dyn CredentialSource>,
     image_resolver: Option<Arc<ImageArtifactResolver>>,
+    blobs: Option<Arc<crate::adapters::artifact_store::LocalArtifactStore>>,
     observer: Option<Arc<dyn presentation::ResponsesObserver>>,
     failure_capture: Option<PathBuf>,
     opaque_continuations: Arc<OpaqueContinuationStore>,
@@ -251,6 +253,7 @@ impl ResponsesHttpAdapter {
             config,
             credential_source,
             image_resolver: None,
+            blobs: None,
             observer: None,
             failure_capture: None,
             opaque_continuations: Arc::new(OpaqueContinuationStore::default()),
@@ -259,10 +262,14 @@ impl ResponsesHttpAdapter {
         }
     }
 
+    /// Resolves images and keeps opaque checkpoints in this same project.
     pub fn with_project_image_resolver(
         mut self,
         project: crate::adapters::project_event_store::Project,
     ) -> Self {
+        self.blobs = Some(Arc::new(
+            crate::adapters::artifact_store::LocalArtifactStore::for_project(&project),
+        ));
         self.image_resolver = Some(Arc::new(move |artifact_id| {
             crate::adapters::image::resolve_project_image_artifact_with_provenance(
                 &project,
@@ -478,14 +485,13 @@ impl ModelProvider for ResponsesHttpAdapter {
         )?;
         let profile = self.config.wire_profile;
         let mut expected_image_bindings = Vec::new();
+        let mut compaction = compaction::Delivery::default();
         request::validate_schema(request.input())?;
         let value = match self.config.wire_api {
             WireApi::Responses => serde_json::to_value(request::encode_request(
                 request,
-                self.config.model.clone(),
-                self.image_resolver.as_deref(),
-                profile,
-                self.config.codex_reasoning_summary_supported,
+                self,
+                &mut compaction,
                 &mut expected_image_bindings,
                 &|reference, scope| opaque_continuations.resolve(reference, scope),
             )?)
@@ -499,6 +505,8 @@ impl ModelProvider for ResponsesHttpAdapter {
         Ok(Box::new(PreparedResponsesRequest {
             client: self.client.clone(),
             endpoint: self.config.endpoint(),
+            model: self.config.model.clone(),
+            compaction,
 
             request_body,
             credential: Arc::new(Mutex::new(Some(credential))),
@@ -526,6 +534,8 @@ impl ModelProvider for ResponsesHttpAdapter {
 struct PreparedResponsesRequest {
     client: reqwest::Client,
     endpoint: String,
+    model: String,
+    compaction: compaction::Delivery,
 
     request_body: Vec<u8>,
     credential: Arc<Mutex<Option<CredentialForStream>>>,
@@ -555,6 +565,8 @@ impl PreparedModelRequest for PreparedResponsesRequest {
     fn stream(&self) -> Result<ModelEventStream, ModelProviderError> {
         let client = self.client.clone();
         let endpoint = self.endpoint.clone();
+        let model = self.model.clone();
+        let compaction = self.compaction.clone();
 
         let request_body = self.request_body.clone();
         let credential = Arc::clone(&self.credential);
@@ -578,6 +590,7 @@ impl PreparedModelRequest for PreparedResponsesRequest {
 
         let stream = try_stream! {
             let credential = prepared_credential(&credential, &credential_reference).await?;
+            let receiver = compaction.bind(&endpoint, &model, &credential)?;
             let StreamCredential {
                 authorization,
                 account_id,
@@ -606,7 +619,7 @@ impl PreparedModelRequest for PreparedResponsesRequest {
             let request_observer = observer.clone();
             let attempt = try_stream! {
             let mut decoder = match wire_api {
-                WireApi::Responses => StreamDecoder::Responses(response::ResponseDecoder::new(profile, opaque_scope, provider_binding, hosted_image)),
+                WireApi::Responses => StreamDecoder::Responses(response::ResponseDecoder::new(profile, opaque_scope, provider_binding, hosted_image, receiver)),
                 WireApi::ChatCompletions => StreamDecoder::Chat(chat::Decoder::default()),
             };
             let mut diagnostics = request_observer.as_ref().map(|observer| presentation::RequestOutput::new(observer, presentation));

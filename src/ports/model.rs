@@ -166,17 +166,22 @@ impl ModelRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelResponseCompletion {
     response_id: Option<ProviderResponseId>,
+    pub(crate) checkpoint: Option<crate::domain::model::ProviderCheckpoint>,
 }
 
 impl ModelResponseCompletion {
     pub fn new(response_id: ProviderResponseId) -> Self {
         Self {
             response_id: Some(response_id),
+            checkpoint: None,
         }
     }
 
     pub fn without_response_id() -> Self {
-        Self { response_id: None }
+        Self {
+            response_id: None,
+            checkpoint: None,
+        }
     }
 
     pub fn response_id(&self) -> Option<&ProviderResponseId> {
@@ -277,6 +282,8 @@ pub enum ModelProviderError {
     CredentialInvalid { credential_ref: String },
     #[error("model request encoding failed: {message}")]
     RequestEncodingFailure { message: String },
+    #[error("provider checkpoint storage failed: {message}")]
+    CheckpointStorage { message: String },
     #[error("model transport failed: {message}")]
     TransportFailure { message: String },
     #[error("model connection failed: {message}; timeout={timeout}, io_kind={io_kind}")]

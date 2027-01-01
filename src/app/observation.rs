@@ -136,6 +136,7 @@ fn validate_external_command_source(
             | ContentItem::AudioArtifact { .. }
             | ContentItem::Reasoning { .. }
             | ContentItem::OpaqueContinuation { .. }
+            | ContentItem::Compaction { .. }
             | ContentItem::ToolCall { .. }
             | ContentItem::ToolResult { .. }
             | ContentItem::Unsupported { .. } => None,
@@ -195,6 +196,7 @@ fn validate_paired_success(
             | ContentItem::AudioArtifact { .. }
             | ContentItem::Reasoning { .. }
             | ContentItem::OpaqueContinuation { .. }
+            | ContentItem::Compaction { .. }
             | ContentItem::ToolCall { .. }
             | ContentItem::ToolResult { .. }
             | ContentItem::Unsupported { .. } => None,

@@ -472,6 +472,7 @@ where
                         | ContentItem::AudioArtifact { .. }
                         | ContentItem::Reasoning { .. }
                         | ContentItem::OpaqueContinuation { .. }
+                        | ContentItem::Compaction { .. }
                         | ContentItem::ToolCall { .. }
                         | ContentItem::ToolResult { .. }
                         | ContentItem::Unsupported { .. } => None,
@@ -539,6 +540,7 @@ fn model_event_from_history(
         | ContentItem::AudioArtifact { .. }
         | ContentItem::Reasoning { .. }
         | ContentItem::OpaqueContinuation { .. }
+        | ContentItem::Compaction { .. }
         | ContentItem::ToolResult { .. }
         | ContentItem::Unsupported { .. } => {
             Err(TraceFixtureError::ProviderHistoryNotModelOutput {

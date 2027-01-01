@@ -1556,6 +1556,7 @@ where
         &operation[..boundary],
         project_prefix,
         plan.task_selection_event(),
+        capture.mode(true),
     )?;
     if entries != plan.entries() {
         return Err(invalid("Compaction source manifest changed".to_owned()));
@@ -1609,6 +1610,7 @@ where
                     &source_data,
                     &references,
                     node.output_limit,
+                    node.is_root,
                 )
                 .map_err(|error| {
                     invalid(format!("Compaction context reconstruction failed: {error}"))

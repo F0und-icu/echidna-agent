@@ -352,6 +352,18 @@ generation = 1
 不限请求仍记录真实尝试次数，且不改变上下文容量、取消、
 超时和单次请求的重试上限。
 
+在实验分支中，可以在主模型实际引用的能力映射下选择压缩方式。以下示例使用
+`primary-v1`，请在已有表内增加字段。省略时继续使用原有的结构化摘要。
+
+```toml
+[capability_mappings.primary-v1]
+compaction_mode = "text"
+```
+
+`text` 适合通过 Chat Completions 接入的 DeepSeek。仅当 Responses 服务明确支持
+`compaction_trigger` 并返回压缩项时才选 `provider`。
+参见[压缩模式、费用与恢复限制](runtime.md#实验性的压缩模式)。
+
 上下文额度可在同一配置中按比例分配。`_bps` 使用基点：**100 = 1%，10000 = 100%**。
 未填写的字段采用默认策略。输出/工具预留按声明窗口计算，普通内容额度按扣除预留后的
 可用输入计算；诊断任务/交接摘录的分母则是诊断池。显式输出要求仍优先。
@@ -361,6 +373,7 @@ generation = 1
 [runtime.context_budget]
 output_reserve_bps = 1250       # 窗口的12.5%
 tool_loop_reserve_bps = 1250    # 窗口的12.5%
+# compaction_input_bps = 4200   # 可选，仅限制压缩请求的估算输入占窗口的比例
 pressure_bps = 8000            # 可用输入的80%时评估自动压缩
 target_bps = 5000              # 压缩后优先目标50%，保留必需数据
 summary_bps = 200              # v6 摘要 Narrative JSON 额度2%

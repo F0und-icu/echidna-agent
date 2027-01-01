@@ -127,18 +127,21 @@ fn estimate_content_items_tokens(
                     .saturating_sub(original.len())
                     .saturating_add(rendered.len()));
             }
-            let ContentItem::OpaqueContinuation { reference } = item else {
-                return Ok(total);
+            let replacement = match item {
+                ContentItem::OpaqueContinuation { reference } => reference.encoded_byte_length(),
+                ContentItem::Compaction {
+                    input: crate::domain::model::CompactionInput::Replay(checkpoint),
+                } => checkpoint.encoded_bytes,
+                _ => return Ok(total),
             };
             let reference_bytes = serde_json::to_vec(item).map_err(|error| {
                 ContextPlannerError::CanonicalEncoding {
                     message: error.to_string(),
                 }
             })?;
-            let replacement = reference.encoded_byte_length() as usize;
             Ok(total
                 .saturating_sub(reference_bytes.len())
-                .saturating_add(replacement))
+                .saturating_add(replacement as usize))
         },
     )?;
     Ok(estimate_encoded_tokens(charged_bytes))

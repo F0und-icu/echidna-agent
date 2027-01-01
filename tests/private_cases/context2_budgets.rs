@@ -424,6 +424,76 @@ fn tool_free_handoff_releases_only_tool_reserve_and_preserves_explicit_output() 
 }
 
 #[test]
+fn provider_checkpoint_charges_delivered_bytes_without_becoming_history() {
+    use crate::domain::artifacts::BlobId;
+    use crate::domain::history::{HistoryError, normalize_content_items};
+    use crate::domain::model::{CompactionInput, ContentItem, ModelInputIR, ProviderCheckpoint};
+    let replay = |encoded_bytes| ContentItem::Compaction {
+        input: CompactionInput::Replay(ProviderCheckpoint {
+            blob_id: BlobId::new("1".repeat(64)).unwrap(),
+            encoded_bytes,
+        }),
+    };
+    let planner = ContextPlanner::current();
+    let estimate = |item| {
+        let ir = ModelInputIR::current("Read the checkpoint.", vec![item], Default::default());
+        assert_eq!(ir.schema_version.get(), 7);
+        planner.estimate_rendered_model_input(&ir, &[]).unwrap()
+    };
+    assert_eq!(estimate(replay(400_200)) - estimate(replay(200)), 100_000);
+    for item in [
+        replay(400_200),
+        ContentItem::Compaction {
+            input: CompactionInput::Trigger,
+        },
+    ] {
+        assert!(matches!(
+            normalize_content_items(&[item]),
+            Err(HistoryError::ProviderContinuationItem)
+        ));
+    }
+}
+
+#[test]
+fn dense_handoff_cap_leaves_regular_requests_and_explicit_output_intact() {
+    let policy = ContextBudgetPolicy {
+        compaction_input_bps: Some(4200),
+        ..Default::default()
+    };
+    let planner = ContextPlanner::current().with_budget_policy(policy);
+    let caps = capabilities(1_048_576, None);
+    assert_eq!(
+        planner
+            .tool_free_compaction_budget(&caps)
+            .unwrap()
+            .input_token_limit(),
+        440_401
+    );
+    assert_eq!(
+        planner.default_budget(&caps).unwrap().input_token_limit(),
+        786_432
+    );
+    let explicit = capabilities(272_000, Some(180_000));
+    assert_eq!(
+        planner
+            .tool_free_compaction_budget(&explicit)
+            .unwrap()
+            .input_token_limit(),
+        92_000
+    );
+    for invalid in [0, 10001] {
+        assert!(
+            ContextBudgetPolicy {
+                compaction_input_bps: Some(invalid),
+                ..policy
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn policy_uses_actual_usable_capacity_and_has_no_old_long_window_content_ceiling() {
     let policy = ContextBudgetPolicy::default();
     let small = policy

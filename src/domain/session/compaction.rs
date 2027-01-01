@@ -20,7 +20,7 @@ mod source_plan;
 mod summary;
 mod task;
 
-pub(crate) use captured_context::CompactionContextCapture;
+pub(crate) use captured_context::{CompactionContextCapture, CompactionMode};
 pub use evidence::{CompactionValidationContext, EvidenceSpine, ResearchStreamIdentity};
 pub(crate) use graph_validation::VerifiedCompactionGraph;
 pub use model_sample::CompactionModelSample;

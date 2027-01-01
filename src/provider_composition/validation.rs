@@ -232,6 +232,11 @@ impl ProviderDefinition {
         validate_base_url(name, &self.base_url)?;
         if self.wire_api == WireApi::ChatCompletions {
             let mapping = &mappings[&self.capability_mapping];
+            if mapping.compaction_mode == crate::domain::session::CompactionMode::Provider {
+                return Err(ProviderCompositionError::InvalidProviderCompaction {
+                    provider: name.to_owned(),
+                });
+            }
             if self.chatgpt_subscription.is_some()
                 || self.codex_subscription.is_some()
                 || mapping.to_domain().incremental_input
@@ -460,6 +465,8 @@ pub enum ProviderCompositionError {
         "Provider `{provider}` Chat Completions requires an API key, incremental_input=false and hosted_image_generation=false"
     )]
     InvalidChatCompletions { provider: String },
+    #[error("Provider `{provider}` requires the Responses wire API for provider compaction")]
+    InvalidProviderCompaction { provider: String },
     #[error(
         "Provider `{provider}` credential reference `{reference}` must be a dedicated CYBER_AGENT_*_API_KEY name"
     )]

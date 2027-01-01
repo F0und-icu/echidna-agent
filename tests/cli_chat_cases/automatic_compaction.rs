@@ -130,16 +130,20 @@ fn reasoning_answer(text: &str) -> String {
 
 fn assert_handoff_request(request: &Value) -> Value {
     assert!(
-        request.get("tools").is_none(),
-        "summary cannot advertise tools"
-    );
-    assert!(request["previous_response_id"].is_null());
-    assert!(
         request["instructions"]
             .as_str()
             .unwrap()
             .contains("continuation handoff")
     );
+    assert_handoff_source(request)
+}
+
+pub(super) fn assert_handoff_source(request: &Value) -> Value {
+    assert!(
+        request.get("tools").is_none(),
+        "summary cannot advertise tools"
+    );
+    assert!(request["previous_response_id"].is_null());
     fn source(value: &Value) -> Option<Value> {
         match value {
             Value::String(text) => serde_json::from_str::<Value>(text)
@@ -543,8 +547,15 @@ fn automatic_compaction_respects_opt_out_and_low_pressure_retains_continuation()
 
 #[test]
 fn long_tool_loop_compacts_settled_batches_without_replaying_or_losing_task() {
+    use super::provider_compaction::{checkpoint, checkpoints, completed};
     let mut measured = Vec::new();
-    for (enabled, incremental) in [(false, false), (true, false), (true, true)] {
+    for (enabled, incremental, mode) in [
+        (false, false, "structured"),
+        (true, false, "structured"),
+        (true, true, "structured"),
+        (true, false, "text"),
+        (true, false, "provider"),
+    ] {
         let root = TemporaryDirectory::new("auto-tool-working-set");
         initialize_project(root.path());
         let definition = definition(root.path(), false, None);
@@ -591,10 +602,17 @@ fn long_tool_loop_compacts_settled_batches_without_replaying_or_losing_task() {
             // later batches cross it with older work available for reduction.
             if enabled && index > 0 {
                 handoff_indices.push(responses.len());
-                responses.push((200, compaction_summary_response(
-                    &format!("Neutral command batches zero through {index} completed; continue without replaying them."),
-                    &format!("batch-handoff-{index}"),
-                )));
+                let id = format!("batch-handoff-{index}");
+                let progress = format!(
+                    "Neutral command batches zero through {index} completed. Continue without replaying them."
+                );
+                let response = match mode {
+                    "structured" => compaction_summary_response(&progress, &id),
+                    "text" => text_response(&progress, &id),
+                    "provider" => completed(&id, &[checkpoint(&id)]),
+                    _ => unreachable!(),
+                };
+                responses.push((200, response));
             }
         }
         responses.push((200, text_response("WORKING-SET-DONE", "batch-final")));
@@ -614,6 +632,11 @@ fn long_tool_loop_compacts_settled_batches_without_replaying_or_losing_task() {
             fs::read_to_string(&config)
                 .unwrap()
                 .replace("context_window = 32768", "context_window = 1048576")
+                .replacen(
+                    "[capability_mappings.text-v1]",
+                    &format!("[capability_mappings.text-v1]\ncompaction_mode = \"{mode}\""),
+                    1,
+                )
                 .replacen(
                     "vision_mode = \"secondary_tool\"",
                     "vision_mode = \"primary_direct\"",
@@ -658,12 +681,34 @@ fn long_tool_loop_compacts_settled_batches_without_replaying_or_losing_task() {
             "batch-0\nbatch-1\nbatch-2\n",
             "every real external mutation executes exactly once"
         );
-        for index in &handoff_indices {
-            assert_handoff_request(&requests[*index]);
+        for (number, index) in handoff_indices.iter().enumerate() {
+            let request = &requests[*index];
+            if mode == "structured" {
+                assert_handoff_request(request);
+            } else {
+                assert_handoff_source(request);
+                if mode == "provider" {
+                    assert_eq!(
+                        request["input"].as_array().unwrap().last(),
+                        Some(&json!({"type":"compaction_trigger"}))
+                    );
+                    assert_eq!(
+                        checkpoints(&requests[*index + 1]),
+                        vec![checkpoint(&format!("batch-handoff-{}", number + 1))]
+                    );
+                } else {
+                    assert!(
+                        request["instructions"]
+                            .as_str()
+                            .unwrap()
+                            .contains("plain-text handoff")
+                    );
+                }
+            }
             assert!(!json_contains_type(&requests[*index]["input"], "reasoning"));
         }
         for index in handoff_indices.iter().skip(1) {
-            let source = assert_handoff_request(&requests[*index]);
+            let source = assert_handoff_source(&requests[*index]);
             let previous = source["input"]["excerpts"]
                 .as_array()
                 .unwrap()
@@ -884,7 +929,7 @@ fn long_tool_loop_compacts_settled_batches_without_replaying_or_losing_task() {
             "batch-0\nbatch-1\nbatch-2\n",
             "Resume never repeats a compacted mutation"
         );
-        if !incremental {
+        if !incremental && mode == "structured" {
             measured.push(
                 initial_selection.to_string().len()
                     + requests

@@ -49,6 +49,7 @@ pub(super) fn historical_audit(
         "historical source",
         &[],
         4000,
+        true,
     )
     .unwrap();
     let scope = source.compaction_provider_session();

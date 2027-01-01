@@ -153,6 +153,11 @@ pub(super) fn encode(
                     "Chat Completions cannot replay Responses hosted images or opaque reasoning",
                 ));
             }
+            ContentItem::Compaction { .. } => {
+                return Err(request_encoding_error(
+                    "Chat Completions cannot use a Responses checkpoint. Continue with the original provider and model.",
+                ));
+            }
             ContentItem::Unsupported { content_kind } => {
                 return Err(request_encoding_error(format!(
                     "unsupported Chat Completions content: {content_kind}"

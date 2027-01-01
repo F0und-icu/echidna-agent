@@ -14,7 +14,9 @@ use crate::domain::model::ModelInputIR;
 use crate::domain::session::{SessionEvent, SessionState};
 use serde_json::Value;
 
-use super::{SessionError, SessionSourceIdentity, fingerprint_value, task::invalid_task};
+use super::{
+    CompactionMode, SessionError, SessionSourceIdentity, fingerprint_value, task::invalid_task,
+};
 
 fn artifact_records(
     events: &[EventEnvelope<Value>],
@@ -241,22 +243,68 @@ impl CompactionSourcePlan {
         Ok(self)
     }
 
-    /// Enumerate exact active sources before the App performs bounded node planning.
+    /// The synchronized reducer already accepted this prefix. Check its exact
+    /// identity against the planning inputs without rebuilding the Session.
     pub(crate) fn source_entries_for_selection(
         source: &SessionSourceIdentity,
+        state: &SessionState,
         events: &[EventEnvelope<Value>],
         project_events: &[EventEnvelope<Value>],
         selection_event: Option<&EventId>,
+        mode: CompactionMode,
     ) -> Result<(Vec<CompactionSourceEntry>, Vec<String>), SessionError> {
-        let (actual, state) = SessionSourceIdentity::from_events(
-            source.project_id().clone(),
+        source.validate_sampling_suffix(events, project_events, &[], None)?;
+        Self::source_entries_from_validated_state(
+            state,
             events,
             project_events,
-        )?;
-        if &actual != source {
-            return Err(invalid_task("compaction source prefix mismatch"));
-        }
-        Self::source_entries_from_validated_state(&state, events, project_events, selection_event)
+            selection_event,
+            mode,
+        )
+    }
+
+    pub(super) fn prior_compaction<'a>(
+        state: &'a SessionState,
+        selection: Option<&crate::domain::session::TaskContextSelected>,
+        mode: CompactionMode,
+    ) -> Option<&'a super::SessionCompaction> {
+        let previous = state.latest_compaction()?;
+        let Some(selection) = selection else {
+            return Some(previous);
+        };
+        let task_id = &selection.task_revisions.first()?.task_id;
+        let scope = selection
+            .task_revisions
+            .iter()
+            .map(|revision| revision.task_id.as_str())
+            .chain(
+                selection
+                    .decision
+                    .related_task_refs
+                    .iter()
+                    .map(String::as_str),
+            )
+            .collect::<BTreeSet<_>>();
+        let summary = previous.summary();
+        // Old structured graphs used only the focus task. An experimental
+        // handoff may also depend on an explicitly selected related summary,
+        // whose covered history the selection has already removed.
+        let selected = selection
+            .selected_summary
+            .as_deref()
+            .and_then(|reference| reference.strip_prefix("summary:"))
+            == Some(summary.fingerprint());
+        let related = selected
+            && (mode != CompactionMode::Structured
+                || summary
+                    .narrative()
+                    .is_some_and(|n| n.checkpoint().is_some()));
+        ((summary.selected_task_id() == Some(task_id.as_str()) || related)
+            && summary
+                .task_scope()
+                .iter()
+                .all(|id| scope.contains(id.as_str())))
+        .then_some(previous)
     }
 
     pub(crate) fn source_entries_from_validated_state(
@@ -264,6 +312,7 @@ impl CompactionSourcePlan {
         events: &[EventEnvelope<Value>],
         project_events: &[EventEnvelope<Value>],
         selection_event: Option<&EventId>,
+        mode: CompactionMode,
     ) -> Result<(Vec<CompactionSourceEntry>, Vec<String>), SessionError> {
         let normalized = state.full_normalized_history()?;
         let selection = match selection_event {
@@ -278,32 +327,7 @@ impl CompactionSourcePlan {
             }
             None => None,
         };
-        let prior_task_compaction = selection.and_then(|selection| {
-            let task_id = selection
-                .task_revisions
-                .first()
-                .map(|revision| revision.task_id.as_str())?;
-            let scope = selection
-                .task_revisions
-                .iter()
-                .map(|revision| revision.task_id.as_str())
-                .chain(
-                    selection
-                        .decision
-                        .related_task_refs
-                        .iter()
-                        .map(String::as_str),
-                )
-                .collect::<BTreeSet<_>>();
-            state.latest_compaction().filter(|compaction| {
-                compaction.summary().selected_task_id() == Some(task_id)
-                    && compaction
-                        .summary()
-                        .task_scope()
-                        .iter()
-                        .all(|id| scope.contains(id.as_str()))
-            })
-        });
+        let prior = Self::prior_compaction(state, selection, mode);
         let active = if selection.is_some() {
             normalized.clone()
         } else {
@@ -335,14 +359,7 @@ impl CompactionSourcePlan {
             contents.push(content);
             Ok(())
         };
-        let previous_summary = if selection.is_some() {
-            prior_task_compaction.map(|compaction| compaction.summary())
-        } else {
-            state
-                .latest_compaction()
-                .map(|compaction| compaction.summary())
-        };
-        if let Some(summary) = previous_summary {
+        if let Some(summary) = prior.map(|value| value.summary()) {
             push(
                 CompactionSourceKind::Summary(summary.fingerprint().to_owned()),
                 serde_json::to_string(&summary.model_projection()?)
@@ -401,7 +418,7 @@ impl CompactionSourcePlan {
                     .filter(|(_, sequence)| **sequence > suffix_after)
                     .map(|((id, _), _)| id.clone()),
             );
-            if let Some(prior) = prior_task_compaction {
+            if let Some(prior) = prior {
                 if selection.request_proof_version >= 4 {
                     for id in prior.summary().summarized_history() {
                         wanted.remove(id);
@@ -829,6 +846,7 @@ impl CompactionSourcePlan {
         contents: &[String],
         events: &[EventEnvelope<Value>],
         project_events: &[EventEnvelope<Value>],
+        mode: CompactionMode,
     ) -> Result<(), SessionError> {
         self.validate(contents)?;
         let (expected_entries, expected_contents) = Self::source_entries_from_validated_state(
@@ -836,6 +854,7 @@ impl CompactionSourcePlan {
             events,
             project_events,
             self.task_selection_event(),
+            mode,
         )?;
         if self.entries != expected_entries || contents != expected_contents {
             return Err(invalid_task(

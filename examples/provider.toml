@@ -30,6 +30,9 @@ incremental_input = false
 usage_reporting = true
 # Example capacity, not a detected or guaranteed model capability.
 context_window = 272000
+# Experimental handoff. Omit for structured JSON. "text" works on both wire APIs.
+# Use "provider" only with Responses services that return a compaction item.
+# compaction_mode = "text"
 # Optional; verify support and the output limit with the model service.
 # reasoning_effort = "high"
 # max_output_tokens = 8192
@@ -52,6 +55,8 @@ auto_compact = true
 # Ratios use basis points: 100 = 1%, 10000 = 100%.
 # Reserves use the declared window; other content shares use usable input.
 [runtime.context_budget]
+# Optional cap for dense handoff requests only, in basis points of the window.
+# compaction_input_bps = 4200
 output_reserve_bps = 1250
 tool_loop_reserve_bps = 1250
 pressure_bps = 8000

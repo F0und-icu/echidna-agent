@@ -1,7 +1,5 @@
 //! One isolated, tool-free model handoff using the ordinary sampling owners.
 
-use serde::{Deserialize, Serialize};
-
 use super::*;
 use crate::domain::context::{
     ContextFragment, ContextFragmentContent, ContextFragmentId, ContextFragmentPriority,
@@ -9,7 +7,7 @@ use crate::domain::context::{
 };
 use crate::domain::model::{ModelRequestRequirements, ModelUsage};
 use crate::domain::request_audit::RequestAuditDelivery;
-use crate::domain::session::{CompactionModelSample, NarrativeSummary, SessionSourceIdentity};
+use crate::domain::session::{CompactionMode, CompactionModelSample, SessionSourceIdentity};
 use crate::ports::model::ContinuationRetention;
 
 pub(crate) struct CompactionSampleInput<'a> {
@@ -37,24 +35,6 @@ pub(crate) struct CompactionGraphSample<'a> {
 pub(crate) struct CompactionSampleOutput {
     pub(crate) sample: CompactionModelSample,
     pub(crate) usage: Option<ModelUsage>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Handoff {
-    concise_progress: String,
-    unresolved_questions: Vec<String>,
-    next_step_notes: Vec<String>,
-}
-
-pub(crate) fn minimum_compaction_handoff_bytes() -> usize {
-    serde_json::to_vec(&Handoff {
-        concise_progress: "a".to_owned(),
-        unresolved_questions: Vec::new(),
-        next_step_notes: Vec::new(),
-    })
-    .expect("fixed handoff serializes")
-    .len()
 }
 
 impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
@@ -125,6 +105,7 @@ pub(crate) fn compile_captured_compaction_source(
     source_data: &str,
     references: &[EventId],
     output_limit: usize,
+    root: bool,
 ) -> Result<crate::domain::context::ContextPlan, AgentLoopError> {
     let provenance = ContextProvenance::new(
         ContextSlot::UserInput,
@@ -135,6 +116,20 @@ pub(crate) fn compile_captured_compaction_source(
         FreshnessIdentity::new(source.stream_hash())?.with_producer_version("model-compaction:1"),
         ContextReferences::new(Vec::new(), Vec::new(), Vec::new(), references.to_vec())?,
     )?;
+    let items = capture.source_items(source_data, root);
+    let count = items.len();
+    let mut source_fragment = ContextFragment::new(
+        ContextFragmentId::new("compaction:source")?,
+        ContextFragmentSource::UserInput,
+        ContextFragmentPriority::Required,
+        FragmentCachePolicy::DoNotCache,
+        ContextFragmentContent::ContentItems { items },
+    )?
+    .with_provenance(provenance.clone())?;
+    for index in 0..count {
+        source_fragment =
+            source_fragment.with_content_item_provenance(index as u32, provenance.clone())?;
+    }
     let mut fragments = vec![
         ContextFragment::new(
             ContextFragmentId::new("compaction:instructions")?,
@@ -142,20 +137,10 @@ pub(crate) fn compile_captured_compaction_source(
             ContextFragmentPriority::Required,
             FragmentCachePolicy::ContentAddressed,
             ContextFragmentContent::Instructions {
-                text: capture.instructions(output_limit),
+                text: capture.instructions(output_limit, root),
             },
         )?,
-        ContextFragment::new(
-            ContextFragmentId::new("compaction:source")?,
-            ContextFragmentSource::UserInput,
-            ContextFragmentPriority::Required,
-            FragmentCachePolicy::DoNotCache,
-            ContextFragmentContent::ContentItems {
-                items: vec![ContentItem::user_text(source_data)],
-            },
-        )?
-        .with_provenance(provenance.clone())?
-        .with_content_item_provenance(0, provenance)?,
+        source_fragment,
     ];
     fragments.extend(capture.fragments()?);
     let planner =
@@ -183,19 +168,20 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
         }
         self.history.ensure_all_tool_calls_paired()?;
         let capabilities = input.provider.capabilities();
-        let minimum_output_bytes = minimum_compaction_handoff_bytes();
         let graph = &input.graph;
-        let limit = graph
+        let node = graph
             .plan
             .nodes()
             .iter()
             .find(|node| node.id == graph.node_id)
-            .map(|node| node.output_limit);
-        let output_limit = limit
-            .filter(|remaining| *remaining >= minimum_output_bytes)
+            .filter(|node| {
+                node.output_limit >= graph.capture.mode(node.is_root).minimum_handoff_bytes()
+            })
             .ok_or_else(|| AgentLoopError::CompactionSummaryRejected {
                 reason: "node leaves less than the minimum valid handoff capacity".to_owned(),
             })?;
+        let output_limit = node.output_limit;
+        let mode = graph.capture.mode(node.is_root);
         let scope = graph.plan.node_provider_session(graph.node_id)?;
         let plan = compile_captured_compaction_source(
             graph.capture,
@@ -203,6 +189,7 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
             &input.source_data,
             &input.references,
             output_limit,
+            node.is_root,
         )?;
         let no_tools = ResolvedToolPlan::resolve(
             Vec::new(),
@@ -243,7 +230,14 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
         let bytes = std::cell::Cell::new(0usize);
         let mut observe = |event: &crate::domain::model::ModelEvent| {
             if let crate::domain::model::ModelEvent::TextDelta { text } = event {
-                bytes.set(bytes.get() + text.len());
+                if mode == CompactionMode::Provider && !text.is_empty() {
+                    // A longer ordinary reply would otherwise trigger the
+                    // one size regeneration even though it cannot be adopted.
+                    return Err(ModelProviderError::ProtocolFailure {
+                        message: "provider did not return a compaction item alone for the explicit trigger. Received assistant text instead. Use text compaction for this deployment.".to_owned(),
+                    }.into());
+                }
+                bytes.set(bytes.get() + mode.output_bytes(text));
                 if bytes.get() > output_limit {
                     return Err(ModelStreamingError::CompactionSummaryTooLarge {
                         actual: bytes.get(),
@@ -273,12 +267,8 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
             },
             &mut observe,
         )
-        .await
-        .map_err(|error| match error {
-            ModelRetryError::Attempt(error) => error,
-            ModelRetryError::Streaming(error) => AgentLoopError::Model(error),
-        })?;
-        let ModelStreamOutcome::Completed { events, .. } = outcome else {
+        .await?;
+        let ModelStreamOutcome::Completed { events, completion } = outcome else {
             return Err(AgentLoopError::CompactionCancelled);
         };
         if input.cancellation.is_cancelled() {
@@ -290,30 +280,18 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
                 reason: "summary returned a Tool Call; none executed".to_owned(),
             });
         }
-        let handoff: Handoff = serde_json::from_str(&sample.assistant_text()).map_err(|error| {
-            AgentLoopError::CompactionSummaryRejected {
-                reason: format!("invalid summary JSON ({:?})", error.classify()),
-            }
-        })?;
-        let narrative = NarrativeSummary::new(
-            input.current_goal,
-            handoff.concise_progress,
-            handoff.unresolved_questions,
-            handoff.next_step_notes,
-        )
-        .map_err(|error| AgentLoopError::CompactionSummaryRejected {
-            reason: error.to_string(),
-        })?;
         let audit = final_audit.expect("completed compaction has its durable request audit");
-        let sample_record = CompactionModelSample::new_v2(
+        let sample_record = CompactionModelSample::new_graph(
             input.source.clone(),
             audit,
-            narrative,
+            &input.current_goal,
             input.byte_limit,
             graph.plan_blob_id.clone(),
             graph.plan,
             graph.node_id,
             sample.assistant_text(),
+            mode,
+            completion.checkpoint.as_ref(),
         )
         .map_err(|error| AgentLoopError::CompactionSummaryRejected {
             reason: error.to_string(),

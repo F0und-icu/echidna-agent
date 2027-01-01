@@ -5,9 +5,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::domain::model::{
-    ContentItem, MODEL_INPUT_IR_SCHEMA_VERSION, MODEL_INPUT_IR_V4_SCHEMA_VERSION,
-    MODEL_INPUT_IR_V5_SCHEMA_VERSION, MessageRole, OpaqueContinuationReference,
-    OpaqueContinuationScope, ReasoningEffort,
+    CompactionInput, ContentItem, MODEL_INPUT_IR_SCHEMA_VERSION, MODEL_INPUT_IR_V4_SCHEMA_VERSION,
+    MODEL_INPUT_IR_V5_SCHEMA_VERSION, MODEL_INPUT_IR_V6_SCHEMA_VERSION, MessageRole,
+    OpaqueContinuationReference, OpaqueContinuationScope, ReasoningEffort,
 };
 use crate::domain::tools::{ToolCall, ToolResult, ToolResultStatus, ToolSpec};
 use crate::ports::model::{ModelProviderError, ModelRequest, ModelRequestDelivery};
@@ -69,6 +69,9 @@ enum ResponsesInputItem {
         encrypted_content: String,
         summary: Vec<Value>,
     },
+    CompactionTrigger,
+    #[serde(untagged)]
+    Checkpoint(Value),
 }
 
 #[derive(Debug, Serialize)]
@@ -164,12 +167,23 @@ pub(super) fn validate_schema(
         input.schema_version.get(),
         MODEL_INPUT_IR_V4_SCHEMA_VERSION
             | MODEL_INPUT_IR_V5_SCHEMA_VERSION
+            | MODEL_INPUT_IR_V6_SCHEMA_VERSION
             | MODEL_INPUT_IR_SCHEMA_VERSION
     ) {
         return Err(request_encoding_error(format!(
             "unsupported ModelInputIR schema version {}",
             input.schema_version.get()
         )));
+    }
+    if input.schema_version.get() < MODEL_INPUT_IR_SCHEMA_VERSION
+        && input
+            .content_items
+            .iter()
+            .any(|item| matches!(item, ContentItem::Compaction { .. }))
+    {
+        return Err(request_encoding_error(
+            "provider compaction requires ModelInputIR v7",
+        ));
     }
     if input.schema_version.get() == MODEL_INPUT_IR_V4_SCHEMA_VERSION
         && (input.requirements.hosted_image_model.is_some()
@@ -184,11 +198,11 @@ pub(super) fn validate_schema(
         ));
     }
     if input.requirements.hosted_image_default
-        && (input.schema_version.get() != MODEL_INPUT_IR_SCHEMA_VERSION
+        && (input.schema_version.get() < MODEL_INPUT_IR_V6_SCHEMA_VERSION
             || input.requirements.hosted_image_model.is_some())
     {
         return Err(request_encoding_error(
-            "provider-default hosted image requires ModelInputIR v6 without an explicit model",
+            "provider-default hosted image requires ModelInputIR v6 or later without an explicit model",
         ));
     }
     if input.requirements.hosted_image_quality.is_some()
@@ -203,16 +217,17 @@ pub(super) fn validate_schema(
 
 pub(super) fn encode_request(
     request: ModelRequest,
-    model: String,
-    image_resolver: Option<&super::ImageArtifactResolver>,
-    profile: ResponsesWireProfile,
-    codex_reasoning_summary_supported: bool,
+    adapter: &super::ResponsesHttpAdapter,
+    compaction: &mut super::compaction::Delivery,
     expected_image_bindings: &mut Vec<String>,
     opaque_resolver: &dyn Fn(
         &OpaqueContinuationReference,
         &OpaqueContinuationScope,
     ) -> Result<OpaqueReasoning, ModelProviderError>,
 ) -> Result<ResponsesRequest, ModelProviderError> {
+    let profile = adapter.config.wire_profile;
+    let isolated = request.continuation_retention()
+        == crate::ports::model::ContinuationRetention::SingleSample;
     let (input, delivery, opaque_scope) = request.into_parts();
     if profile.is_subscription()
         && (!matches!(delivery, ModelRequestDelivery::Full)
@@ -224,12 +239,13 @@ pub(super) fn encode_request(
             profile.subscription_label()
         )));
     }
-    let mut items = Vec::with_capacity(input.content_items.len());
-    for item in input.content_items {
+    let count = input.content_items.len();
+    let mut items = Vec::with_capacity(count);
+    for (position, item) in input.content_items.into_iter().enumerate() {
         match item {
             ContentItem::Text { role, text } => append_text_message(&mut items, role, text),
             ContentItem::ImageArtifact { role, artifact_id } => {
-                let resolver = image_resolver.ok_or_else(|| {
+                let resolver = adapter.image_resolver.as_deref().ok_or_else(|| {
                     request_encoding_error(format!(
                         "image artifact `{artifact_id}` requires a configured Artifact resolver"
                     ))
@@ -281,6 +297,31 @@ pub(super) fn encode_request(
                 let opaque = opaque_resolver(&reference, scope)?;
                 items.push(opaque.into_input_item());
             }
+            ContentItem::Compaction { input: control } => {
+                let store = adapter.blobs.as_ref().ok_or_else(|| {
+                    request_encoding_error("provider compaction requires a project Blob store")
+                })?;
+                match control {
+                    CompactionInput::Trigger => {
+                        if !isolated
+                            || position + 1 != count
+                            || !input.tool_specs.is_empty()
+                            || input.requirements.hosted_image_enabled()
+                        {
+                            return Err(request_encoding_error(
+                                "compaction trigger must end an isolated tool-free request",
+                            ));
+                        }
+                        compaction.target = Some(store.clone());
+                        items.push(ResponsesInputItem::CompactionTrigger);
+                    }
+                    CompactionInput::Replay(reference) => {
+                        items.push(ResponsesInputItem::Checkpoint(
+                            compaction.replay(store, &reference)?,
+                        ));
+                    }
+                }
+            }
             ContentItem::Unsupported { content_kind } => {
                 return Err(request_encoding_error(format!(
                     "content item `{content_kind}` cannot be encoded"
@@ -331,7 +372,7 @@ pub(super) fn encode_request(
     };
 
     Ok(ResponsesRequest {
-        model,
+        model: adapter.config.model.clone(),
         instructions: input.instructions,
         input: items,
         tools,
@@ -354,7 +395,10 @@ pub(super) fn encode_request(
         reasoning: match profile {
             ResponsesWireProfile::CodexSubscription => Some(ResponsesReasoningConfiguration {
                 effort: input.requirements.reasoning_effort,
-                summary: codex_reasoning_summary_supported.then_some("auto"),
+                summary: adapter
+                    .config
+                    .codex_reasoning_summary_supported
+                    .then_some("auto"),
             }),
             ResponsesWireProfile::Standard | ResponsesWireProfile::ChatGptSubscription => input
                 .requirements

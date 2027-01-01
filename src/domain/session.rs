@@ -118,7 +118,7 @@ pub(crate) use compaction::VerifiedCompactionGraph;
 pub(crate) use compaction::node_template_hash;
 pub(crate) use compaction::{CapturedFragment, capture_fragments, restore_fragments};
 pub(crate) use compaction::{
-    CompactionContextCapture, CompactionSourceEntry, CompactionSourceNode,
+    CompactionContextCapture, CompactionMode, CompactionSourceEntry, CompactionSourceNode,
     CompactionSourceNodeInput, CompactionSourcePlan, CompactionSourceRange,
 };
 pub use compaction::{

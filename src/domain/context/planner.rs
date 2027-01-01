@@ -101,9 +101,10 @@ impl ContextCapacityBreakdown {
                         crate::domain::model::ContentItem::ImageArtifact { .. } => {
                             result.images += 1
                         }
-                        crate::domain::model::ContentItem::OpaqueContinuation { .. } => {
-                            result.opaque_items += 1
-                        }
+                        crate::domain::model::ContentItem::OpaqueContinuation { .. }
+                        | crate::domain::model::ContentItem::Compaction {
+                            input: crate::domain::model::CompactionInput::Replay(_),
+                        } => result.opaque_items += 1,
                         _ => {}
                     }
                 }
@@ -205,8 +206,7 @@ impl ContextPlanner {
         &self,
         capabilities: &ModelCapabilities,
     ) -> Result<ContextBudget, ContextPlannerError> {
-        let ordinary = self.default_budget(capabilities)?;
-        ordinary.without_tool_reserve()
+        self.window_policy(capabilities)?.compaction_budget()
     }
 
     #[allow(clippy::too_many_arguments)]

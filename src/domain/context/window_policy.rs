@@ -13,6 +13,10 @@ use crate::domain::model::ModelCapabilities;
 pub(crate) struct ContextBudgetPolicy {
     pub(crate) output_reserve_bps: u16,
     pub(crate) tool_loop_reserve_bps: u16,
+    /// A dense source may exceed the service limit before the local
+    /// four-byte estimate does. Only cap the isolated handoff requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) compaction_input_bps: Option<u16>,
     pub(crate) pressure_bps: u16,
     pub(crate) target_bps: u16,
     pub(crate) summary_bps: u16,
@@ -36,6 +40,7 @@ impl Default for ContextBudgetPolicy {
         Self {
             output_reserve_bps: 1250,
             tool_loop_reserve_bps: 1250,
+            compaction_input_bps: None,
             pressure_bps: 8000,
             target_bps: 5000,
             summary_bps: 200,
@@ -75,7 +80,11 @@ impl ContextBudgetPolicy {
             self.readback_default_bps,
             self.readback_max_bps,
         ];
-        if shares.iter().any(|share| !(1..=10_000).contains(share)) {
+        if shares
+            .iter()
+            .chain(self.compaction_input_bps.iter())
+            .any(|share| !(1..=10_000).contains(share))
+        {
             return Err("basis-point shares must be 1..=10000");
         }
         if u32::from(self.output_reserve_bps) + u32::from(self.tool_loop_reserve_bps) >= 10_000 {
@@ -157,6 +166,22 @@ impl ContextWindowPolicy {
 
     pub(crate) fn budget(self) -> ContextBudget {
         self.budget
+    }
+
+    pub(crate) fn compaction_budget(self) -> Result<ContextBudget, ContextPlannerError> {
+        let Some(bps) = self.policy.compaction_input_bps else {
+            return self.budget.without_tool_reserve();
+        };
+        let window = self.budget.context_window_tokens();
+        ContextBudget::with_policy(
+            window,
+            self.budget
+                .reserved_output_tokens()
+                .max(window - share(window, bps)),
+            0,
+            self.policy.pressure_bps,
+            self.policy.target_bps,
+        )
     }
 
     fn content_bytes(self, bps: u16) -> usize {

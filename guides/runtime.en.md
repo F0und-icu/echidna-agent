@@ -183,6 +183,36 @@ Command Map ignores the Chat switch. The commander may set
 instruction defaults to local context. The choice preserves the Session and
 its running processes.
 
+### Experimental compaction modes
+
+The primary capability mapping's `compaction_mode` applies to both manual and automatic handoffs.
+
+| Mode | Supported service | Handoff |
+| --- | --- | --- |
+| `structured` (default) | Existing configurations | The original JSON summary with verified source references |
+| `text` | Chat Completions or Responses | A plain-text handoff from the same model, with original inputs for unfinished work and verifiable source references retained |
+| `provider` | Responses with explicit trigger support | The complete opaque item, stored in the project and replayed on later requests |
+
+`provider` appends a final `compaction_trigger` to a tool-free `/responses` input.
+The service must return one valid `compaction` item with nonempty `encrypted_content`.
+The separate `/responses/compact` endpoint returns a replacement window and is outside this experiment.
+A normal answer, a missing item or conflicting items leave the prior context active.
+The failure is visible and the runtime does not silently switch modes.
+Replay requires the original endpoint, model and account. API-key users need the original key.
+Ordinary assistant text from a trigger does not cause a second request to shorten the reply.
+A local checkpoint read, write or integrity failure stops the current session process.
+Test in a separate project and keep the source history and project Blobs together.
+Older binaries cannot reopen Sessions that contain the experimental formats.
+
+For token-dense records, actual provider counts can exceed local estimates.
+Setting `compaction_input_bps = 4200` under `[runtime.context_budget]` caps the
+estimated input per handoff at 42% of the declared window. Ordinary requests,
+tools and model output limits stay unchanged. Splitting costs additional requests
+and tokens. In `provider` mode intermediate nodes use text, and only the root
+requests an opaque item. Summaries are lossy. Recheck critical facts after resume.
+
+### Triggers and usage
+
 Automatic compaction defaults to on and uses additional model requests.
 Set `auto_compact = false` under `[runtime]` to disable pressure-triggered
 handoffs. Manual `/compact` remains available. If you separately enable
