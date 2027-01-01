@@ -5,13 +5,13 @@ use crate::domain::tools::{
     ToolDeterminism, ToolEffect, ToolExposure, ToolParallelism, ToolRetryPolicy, ToolSpec,
 };
 
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::fs;
+use tokio::io::{self, AsyncReadExt};
 
 use crate::domain::tools::{ResourceKey, ToolExecutionOutcome, ToolExecutionPlan};
 use crate::ports::tool::ToolExecutorError;
@@ -304,37 +304,108 @@ async fn read_file_value(
     max_bytes: usize,
 ) -> Result<Value, Value> {
     let path = resolve_path(project_root, &arguments.path);
-    let bytes = fs::read(&path)
-        .await
-        .map_err(|error| json!({"error": error.to_string(), "path": path.display().to_string()}))?;
-    let selected = if arguments.start_line.is_none() && arguments.end_line.is_none() {
-        Cow::Borrowed(bytes.as_slice())
-    } else {
-        Cow::Owned(select_lines(&bytes, arguments.start_line, arguments.end_line).into_bytes())
-    };
-    let bounded = bounded_text(&selected, max_bytes);
+    let failure = |error: std::io::Error| json!({"error": error.to_string(), "path": path.display().to_string()});
+    let mut file = fs::File::open(&path).await.map_err(failure)?;
+    let (content, original_bytes, selected_bytes, truncated) =
+        if arguments.start_line.is_none() && arguments.end_line.is_none() {
+            let mut prefix = Vec::new();
+            // Finish a UTF-8 scalar crossing the preview boundary before lossy decoding.
+            (&mut file)
+                .take(max_bytes as u64 + 4)
+                .read_to_end(&mut prefix)
+                .await
+                .map_err(failure)?;
+            let remaining = io::copy(&mut file, &mut io::sink())
+                .await
+                .map_err(failure)?;
+            let length = prefix.len() as u64 + remaining;
+            let bounded = bounded_text(&prefix, max_bytes);
+            (bounded.text, length, length, bounded.truncated)
+        } else {
+            read_line_range(
+                file,
+                arguments.start_line.unwrap_or(1),
+                arguments.end_line.unwrap_or(u64::MAX),
+                max_bytes,
+            )
+            .await
+            .map_err(failure)?
+        };
     Ok(json!({
         "path": display_path(project_root, &path),
-        "content": bounded.text,
-        "original_bytes": bytes.len(),
-        "selected_bytes": bounded.original_bytes,
-        "truncated": bounded.truncated,
+        "content": content,
+        "original_bytes": original_bytes,
+        "selected_bytes": selected_bytes,
+        "truncated": truncated,
         "start_line": arguments.start_line,
         "end_line": arguments.end_line,
     }))
 }
 
-fn select_lines(bytes: &[u8], start_line: Option<u64>, end_line: Option<u64>) -> String {
-    let start = start_line.unwrap_or(1).saturating_sub(1) as usize;
-    let end = end_line.map(|line| line as usize);
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .enumerate()
-        .filter_map(|(index, line)| {
-            (index >= start && end.is_none_or(|end| index < end)).then_some(line)
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+// Match from_utf8_lossy(...).lines().join("\n"), even if a single line
+// exceeds the preview limit. selected_bytes counts the complete decoded range.
+async fn read_line_range(
+    mut file: fs::File,
+    start: u64,
+    end: u64,
+    limit: usize,
+) -> io::Result<(String, u64, u64, bool)> {
+    let mut buffer = vec![0u8; 32 * 1024];
+    let mut carried = 0;
+    let mut original = 0;
+    let mut selected = 0u64;
+    let mut preview = String::new();
+    let mut line = 1;
+    let mut at_start = true;
+    loop {
+        let count = file.read(&mut buffer[carried..]).await?;
+        original += count as u64;
+        let size = carried + count;
+        let mut ready = size;
+        if count != 0 {
+            // Decode a trailing incomplete scalar and a split CRLF on the next read.
+            if let Some(last) = buffer[size.saturating_sub(4)..size].utf8_chunks().last() {
+                let tail = last.invalid();
+                if std::str::from_utf8(tail).is_err_and(|err| err.error_len().is_none()) {
+                    ready -= tail.len();
+                }
+            }
+            if buffer[..ready].last() == Some(&b'\r') {
+                ready -= 1;
+            }
+        }
+        for piece in String::from_utf8_lossy(&buffer[..ready]).split_inclusive('\n') {
+            let ended = piece.ends_with('\n');
+            if line >= start {
+                if at_start && line > start {
+                    if selected < limit as u64 {
+                        preview.push('\n');
+                    }
+                    selected += 1;
+                }
+                let body = piece
+                    .strip_suffix("\r\n")
+                    .or_else(|| piece.strip_suffix('\n'))
+                    .unwrap_or(piece);
+                let available = (limit as u64).saturating_sub(selected) as usize;
+                preview.push_str(&body[..body.floor_char_boundary(available.min(body.len()))]);
+                selected += body.len() as u64;
+            }
+            at_start = ended;
+            if ended {
+                if line == end {
+                    original += io::copy(&mut file, &mut io::sink()).await?;
+                    return Ok((preview, original, selected, selected > limit as u64));
+                }
+                line += 1;
+            }
+        }
+        if count == 0 {
+            return Ok((preview, original, selected, selected > limit as u64));
+        }
+        buffer.copy_within(ready..size, 0);
+        carried = size - ready;
+    }
 }
 
 fn per_item_limit(total: usize, count: usize) -> usize {

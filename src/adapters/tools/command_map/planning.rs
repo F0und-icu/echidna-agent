@@ -23,6 +23,8 @@ struct Task {
     objective: String,
     inputs: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    file_inputs: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     subjects: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context_mode: Option<ContextMode>,
@@ -30,8 +32,16 @@ struct Task {
     knowledge_refs: Option<Vec<String>>,
     resources: Vec<String>,
     acceptance: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conditional_criteria: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaces: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mission_criteria: Option<Vec<String>>,
     #[serde(skip_serializing_if = "absent_question")]
     question: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proposition: Option<Proposition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_modality: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,6 +57,15 @@ enum ContextMode {
     EvidenceOnly,
     Independent,
     Synthesis,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Proposition {
+    statement: String,
+    version: String,
+    boundary: String,
+    check: String,
 }
 
 // Some providers emit an empty optional question on a regular work item.
@@ -73,6 +92,8 @@ struct Advance {
     tasks: Option<Vec<Task>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop: Option<Stop>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reopen_condition: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -96,6 +117,8 @@ struct Finish {
     mission: String,
     report: String,
     verification: Vec<Verification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unmet_criteria: Option<Vec<String>>,
 }
 
 pub(super) fn arguments(tool: Tool, value: Value) -> Result<Value, ToolExecutorError> {
@@ -138,10 +161,16 @@ pub(super) fn schemas(tool: Tool) -> (String, Value, Value) {
         Tool::Launch | Tool::Advance => {
             let mut tasks = json!({"type":"array","minItems":1,"items":{"type":"object","properties":{
                 "workers":ids,"title":text,"objective":text,"inputs":strings,"resources":strings,"acceptance":ids,
-                "subjects":{"type":"array","maxItems":12,"items":text,"description":"Optional shared identifiers, e.g. ClientOptions.timeout. Use the same subject across related tasks."},
+                "file_inputs":{"type":"array","items":text,"description":"Existing read-only files. Pin their SHA-256 at planning and verify at delivery and acceptance."},
+                "mission_criteria":{"type":"array","items":text,"description":"Exact mission criteria this work is intended to support. Final verification still cites accepted reports."},
+                "conditional_criteria":{"type":"array","items":text,"description":"Exact acceptance criteria that apply only under the condition stated in the criterion."},
+                "replaces":{"type":"string","description":"Failed task ID covered by this replacement. Acceptance retires that failed work item."},
+                "subjects":{"type":"array","maxItems":12,"items":text,"description":"For a proposition include component:<id>, pattern:<name> or pv:<target>@<version>. Use the same subject across related tasks."},
                 "context_mode":{"type":"string","enum":["shared","evidence_only","independent","synthesis"],
                     "description":"Shared uses mission context. Evidence only starts fresh with cited originals. Independent starts fresh without earlier findings. Synthesis compares conflicting accounts. Give fresh work a neutral prompt."},
                 "knowledge_refs":{"type":"array","maxItems":6,"items":text,"description":"Approved project IDs from knowledge_search. Only E- originals for evidence_only. Leave empty for independent."},
+                "proposition":{"type":"object","properties":{"statement":text,"version":text,"boundary":text,"check":text},
+                    "required":["statement","version","boundary","check"],"additionalProperties":false,"description":"A versioned statement and boundary. check names the deciding acceptance criterion verbatim. Use instead of question."},
                 "question":{"type":["string","null"],"description":"A question whose answer changes the next action. Omit or use null for ordinary work."},
                 "input_modality":{"type":"string","enum":["text","image"]},"min_context":{"type":"integer","minimum":1},
                 "task_selection":{"type":"boolean","description":"Select history with an extra model request for this instruction only. Enable for ambiguous task history. Default off."}},
@@ -152,7 +181,7 @@ pub(super) fn schemas(tool: Tool) -> (String, Value, Value) {
                 (
                     description(
                         "publishing the first independent tasks after child model checks",
-                        "work depends on a finding or was already published",
+                        "the graph already exists. For later independent work use task_advance with reframe=true and reports=[]",
                         "eligible worker IDs, exact criteria, input paths and exclusive output resources",
                         "published task IDs. Yield for the review notice",
                         false,
@@ -172,7 +201,8 @@ pub(super) fn schemas(tool: Tool) -> (String, Value, Value) {
                         false,
                     ),
                     json!({"type":"object","properties":{"mission":text,"reports":strings,"reason":text,"tasks":tasks,
-                        "stop":{"type":["string","null"],"enum":["excluded","resolved","blocked",null],"description":"Use null when publishing tasks. To close an accepted branch use a reason here, tasks=null and reframe=false."},
+                        "stop":{"type":["string","null"],"enum":["excluded","resolved","blocked",null],"description":"Use null when publishing tasks. A blocked branch is closed pending its reopen_condition and cannot supply final evidence. To close an accepted branch use a reason here, tasks=null and reframe=false."},
+                        "reopen_condition":{"type":"string","description":"Required for stop=blocked. Name the change that would allow this branch to reopen."},
                         "reframe":{"type":"boolean","description":"Start an independent route. Cited reports explain the change only. Use [] when no report informed it."}},
                         "required":["mission","reports","reason"],"additionalProperties":false}),
                     json!({"oneOf":[published,{"type":"object","properties":{"stop":text,"items":ids,"reports":ids},"required":["stop","items","reports"]}]}),
@@ -181,13 +211,13 @@ pub(super) fn schemas(tool: Tool) -> (String, Value, Value) {
         }
         Tool::Finish => (
             description(
-                "every mission criterion has verified evidence",
+                "the work is closed and each criterion is either verified or explicitly recorded as unmet",
                 "work or verification remains open",
                 "one standalone final call with exact criteria and accepted report IDs. Put the user-facing answer, deliverables, checks and limits in report",
                 "confirmed mission completion ends this turn",
                 false,
             ),
-            json!({"type":"object","properties":{"mission":text,"report":text,"verification":{"type":"array","minItems":1,
+            json!({"type":"object","properties":{"mission":text,"report":text,"unmet_criteria":{"type":"array","items":text,"description":"Exact mission criteria left unfulfilled. These are recorded outside the verified evidence map."},"verification":{"type":"array",
                 "items":{"type":"object","properties":{"criterion":text,"reports":ids},"required":["criterion","reports"],"additionalProperties":false}}},
                 "required":["mission","report","verification"],"additionalProperties":false}),
             json!({"type":"object","properties":{"ok":{"const":true},"mission":text,"state":{"const":"completed"}},"required":["ok","mission","state"]}),

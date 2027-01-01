@@ -2099,7 +2099,7 @@ fn selection_recovery_retains_prior_completed_tool_and_current_input_across_resu
         .iter()
         .rfind(|event| event["event_type"] == "session.task_context_selected")
         .unwrap();
-    assert_eq!(selection["payload"]["request_proof_version"], 16);
+    assert_eq!(selection["payload"]["request_proof_version"], 19);
     assert!(selection["payload"]["sample_event_id"].is_null());
     assert_eq!(
         selection["payload"]["fallback"]["rejected_sample_event_id"],

@@ -863,6 +863,10 @@ fn only_explicit_command_map_launch_offers_the_commander_review_tool() {
                     json!(["shared", "evidence_only", "independent", "synthesis"])
                 );
                 assert_eq!(task["properties"]["knowledge_refs"]["maxItems"], 6);
+                assert_eq!(
+                    task["properties"]["proposition"]["required"],
+                    json!(["statement", "version", "boundary", "check"])
+                );
                 let fields = &tool["parameters"]["properties"];
                 if name == "task_advance" {
                     assert_eq!(fields["tasks"]["type"], json!(["array", "null"]));
@@ -887,6 +891,10 @@ fn only_explicit_command_map_launch_offers_the_commander_review_tool() {
             "model_recommend",
             "model_apply",
             "knowledge_search",
+            "task_block",
+            "task_resolve",
+            "worker_close",
+            "message_cancel",
         ] {
             assert_eq!(tools.iter().any(|tool| tool["name"] == name), bound);
         }

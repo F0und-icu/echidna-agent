@@ -44,6 +44,10 @@ pub(super) enum Tool {
     Recommend,
     Apply,
     Search,
+    Block,
+    Resolve,
+    Close,
+    Cancel,
 }
 
 impl ToolRegistry {
@@ -75,9 +79,13 @@ impl ToolRegistry {
                 Tool::Recommend,
                 Tool::Apply,
                 Tool::Search,
+                Tool::Block,
+                Tool::Resolve,
+                Tool::Close,
+                Tool::Cancel,
             ]
         } else {
-            &[Tool::Claim, Tool::Submit]
+            &[Tool::Claim, Tool::Submit, Tool::Block]
         };
         let tools = self.tools.get_mut().expect("tool catalog lock poisoned");
         for &tool in controls {
@@ -122,6 +130,45 @@ impl ToolRegistry {
 struct Claim {}
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Block {
+    item: String,
+    reason: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Resolve {
+    item: String,
+    reason: String,
+    outcome: Resolution,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reopen_condition: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Resolution {
+    Failed,
+    Cancelled,
+    Blocked,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Close {
+    worker: String,
+    reason: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Cancel {
+    message: String,
+    reason: String,
+}
+
+#[derive(Deserialize, Serialize)]
 struct Wake {
     wake: String,
 }
@@ -131,6 +178,7 @@ struct Wake {
 struct Submit {
     attempt: String,
     summary: String,
+    conclusion: Option<String>,
     checks: Vec<Check>,
     artifacts: Vec<String>,
     limitations: Vec<String>,
@@ -187,6 +235,15 @@ struct Check {
     criterion: String,
     result: CheckResult,
     evidence: Vec<String>,
+    not_applicable: Option<String>,
+    assertions: Option<Vec<FileAssertion>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FileAssertion {
+    path: String,
+    contains: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -203,6 +260,8 @@ struct Review {
     report: String,
     decision: Decision,
     review: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verifies: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -226,6 +285,10 @@ impl Tool {
             Self::Recommend => "model_recommend",
             Self::Apply => "model_apply",
             Self::Search => "knowledge_search",
+            Self::Block => "task_block",
+            Self::Resolve => "task_resolve",
+            Self::Close => "worker_close",
+            Self::Cancel => "message_cancel",
         }
     }
 
@@ -234,6 +297,26 @@ impl Tool {
         let strings = json!({"type":"array","items":text});
         let decision = json!({"type":"string","enum":["accepted","returned"]});
         let (guide, input, output) = match self {
+            Self::Block => (
+                "Hold a queued task or record why the current attempt needs a reply.".into(),
+                json!({"type":"object","properties":{"item":text,"reason":text},"required":["item","reason"],"additionalProperties":false}),
+                json!({"type":"object","properties":{"ok":{"const":true}},"required":["ok"]}),
+            ),
+            Self::Resolve => (
+                "Record the disposition of an inspected task. A terminal boundary requires a reason and reopen_condition.".into(),
+                json!({"type":"object","properties":{"item":text,"reason":text,"outcome":{"type":"string","enum":["failed","cancelled","blocked"]},"reopen_condition":text},"required":["item","reason","outcome"],"additionalProperties":false}),
+                json!({"type":"object","properties":{"ok":{"const":true}},"required":["ok"]}),
+            ),
+            Self::Close => (
+                "Release an idle child connection and retain its Session.".into(),
+                json!({"type":"object","properties":{"worker":text,"reason":text},"required":["worker","reason"],"additionalProperties":false}),
+                json!({"type":"object","properties":{"worker":text,"connected":{"const":false}},"required":["worker","connected"]}),
+            ),
+            Self::Cancel => (
+                "Cancel one queued coordination message by ID. Operator messages and delivered messages cannot be cancelled.".into(),
+                json!({"type":"object","properties":{"message":text,"reason":text},"required":["message","reason"],"additionalProperties":false}),
+                json!({"type":"object","properties":{"id":text,"state":{"const":"cancelled"}},"required":["id","state"]}),
+            ),
             Self::Search => (
                 description(
                     "looking for relevant reviewed project material beyond this mission",
@@ -277,6 +360,7 @@ impl Tool {
                     false,
                 ),
                 json!({"type":"object","properties":{"attempt":text,"summary":text,"artifacts":strings,
+                    "conclusion":{"type":"string","enum":["supported","refuted","excluded","inconclusive"],"description":"A proposition requires its observed outcome."},
                     "knowledge":{"type":"array","maxItems":8,"description":"Optional reusable findings for review. Cite an exact check criterion. Facts require an artifact. Keep subject within 128 UTF-8 bytes and statement within 480.",
                         "items":{"type":"object","properties":{"kind":{"enum":["observation","fact","hypothesis","question"],"type":"string"},
                         "subject":text,"statement":text,"criterion":text,"version":{"type":"string","description":"Applicable version, up to 64 UTF-8 bytes."},
@@ -288,7 +372,10 @@ impl Tool {
                         "required":["kind","subject","statement","criterion"],"additionalProperties":false}},
                     "limitations":strings,"checks":{"type":"array","minItems":1,"items":{"type":"object",
                         "properties":{"criterion":text,"result":{"type":"string","enum":["passed","failed","not_run"]},
-                            "evidence":{"type":"array","minItems":1,"items":text}},
+                            "evidence":{"type":"array","minItems":1,"items":text},
+                            "not_applicable":{"type":"string","description":"For a declared conditional check only: why its condition is false. Use not_run and cite evidence."},
+                            "assertions":{"type":"array","description":"Literal UTF-8 text the host must find in the cited original.","items":{"type":"object",
+                                "properties":{"path":text,"contains":text},"required":["path","contains"],"additionalProperties":false}}},
                         "required":["criterion","result","evidence"],"additionalProperties":false}}},
                     "required":["attempt","summary","checks","artifacts","limitations"],"additionalProperties":false}),
                 json!({"type":"object","properties":{"id":text,"attempt":text,"decision":{"const":"pending"}},
@@ -298,11 +385,12 @@ impl Tool {
                 description(
                     "the commander has checked a completed report against its criteria and evidence",
                     "the worker is still running, evidence has not been inspected or the report is already decided",
-                    "one decision per report directly from the review notice. Explain verification or give concrete correction instructions",
+                    "use the report ID from the review notice or a unique UUID prefix of at least eight characters. Explain verification or give concrete correction instructions",
                     "the recorded decision. Acceptance releases dependencies. Returned work requires explicit republication",
                     false,
                 ),
-                json!({"type":"object","properties":{"report":text,"decision":decision,"review":text},
+                json!({"type":"object","properties":{"report":text,"decision":decision,"review":text,
+                    "verifies":{"type":"string","description":"Optional exact supported report ID independently confirmed by this accepted review report."}},
                     "required":["report","decision","review"],"additionalProperties":false}),
                 json!({"type":"object","properties":{"decision":decision},"required":["decision"]}),
             ),
@@ -365,6 +453,18 @@ impl Tool {
                         "Expected a check object with a string result.",
                     ));
                 }
+                if value["checks"].as_array().is_some_and(|checks| {
+                    checks.iter().any(|check| {
+                        check["assertions"]
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|entry| !entry.is_object()))
+                    })
+                }) {
+                    return Err(invalid_arguments(
+                        self.name(),
+                        "Expected artifact assertion objects.",
+                    ));
+                }
                 if value["knowledge"].as_array().is_some_and(|entries| {
                     entries.iter().any(|entry| {
                         !entry["kind"].is_string()
@@ -383,6 +483,10 @@ impl Tool {
                     .map_err(|error| invalid_arguments(self.name(), error.to_string()))?;
                 return Ok((value, Vec::new()));
             }
+            Self::Block => serde_json::to_value(decode_arguments::<Block>(self.name(), value)?),
+            Self::Resolve => serde_json::to_value(decode_arguments::<Resolve>(self.name(), value)?),
+            Self::Close => serde_json::to_value(decode_arguments::<Close>(self.name(), value)?),
+            Self::Cancel => serde_json::to_value(decode_arguments::<Cancel>(self.name(), value)?),
             Self::Search => serde_json::to_value(decode_arguments::<Search>(self.name(), value)?),
             Self::Review => serde_json::to_value(decode_arguments::<Review>(self.name(), value)?),
             Self::Create | Self::Launch | Self::Advance | Self::Finish => {
@@ -420,6 +524,10 @@ impl Tool {
             Self::Recommend => "model.recommend",
             Self::Apply => "model.apply",
             Self::Search => "knowledge.search",
+            Self::Block => "task.block",
+            Self::Resolve => "task.resolve",
+            Self::Close => "worker.close",
+            Self::Cancel => "message.cancel",
         });
         command["actor"] = json!(binding.actor);
         command["native_session"] = json!(binding.session.as_str());
@@ -471,6 +579,9 @@ impl Tool {
             },
             Self::Submit => crate::domain::tools::confirmed_report_submit(&command, &result),
             Self::Review => result["decision"] == command["decision"],
+            Self::Block | Self::Resolve => result["ok"] == true,
+            Self::Close => result["worker"] == command["worker"] && result["connected"] == false,
+            Self::Cancel => result["id"] == command["message"] && result["state"] == "cancelled",
             Self::Search => result["entries"].as_array().is_some_and(|rows| {
                 rows.len() <= 6
                     && rows.iter().all(|row| {

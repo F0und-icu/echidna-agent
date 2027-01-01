@@ -67,6 +67,16 @@ pub(super) fn report_stop(error: &AgentLoopError, budget: &ModelRequestBudget) -
             "Protocol sample was rejected before completion; its streamed output was not committed and no Tool from this sample was dispatched."
         );
     }
+    if matches!(
+        error,
+        AgentLoopError::Model(ModelStreamingError::Provider(
+            ModelProviderError::InvalidToolArguments { .. }
+        ))
+    ) {
+        console_println!(
+            "The tool arguments were rejected before dispatch. The saved receipts still identify earlier calls in this turn."
+        );
+    }
     let capacity = is_capacity_error(error);
     let next = if matches!(
         error,

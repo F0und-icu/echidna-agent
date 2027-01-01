@@ -41,10 +41,10 @@ fn is_zero(value: &u8) -> bool {
     *value == 0
 }
 pub(crate) const TASK_CANDIDATE_POLICY_VERSION: u16 = 8;
-pub(crate) const TASK_REQUEST_PROOF_VERSION: u8 = 15;
-pub(crate) const TASK_FALLBACK_PROOF_VERSION: u8 = 16;
+pub(crate) const TASK_REQUEST_PROOF_VERSION: u8 = 18;
+pub(crate) const TASK_FALLBACK_PROOF_VERSION: u8 = 19;
 /// Explicit local continuation has neither a selector sample nor a rejection.
-pub(crate) const TASK_LOCAL_PROOF_VERSION: u8 = 17;
+pub(crate) const TASK_LOCAL_PROOF_VERSION: u8 = 20;
 const CORE_PREVIEW: usize = 1024;
 const CORE_EXPANDED: usize = 4096;
 type PostingReader<'a> =
@@ -405,7 +405,10 @@ impl TaskContextSelected {
     }
 
     fn local_proof(&self) -> bool {
-        matches!(self.request_proof_version, 14 | TASK_LOCAL_PROOF_VERSION)
+        matches!(
+            self.request_proof_version,
+            14 | 17 | TASK_LOCAL_PROOF_VERSION
+        )
     }
 
     pub(crate) fn has_complete_request_proof(&self) -> bool {
@@ -3189,13 +3192,29 @@ impl SessionState {
             };
             let mut unresolved = std::collections::VecDeque::<(EventId, &str)>::new();
             let mut omitted_gaps = 0usize;
+            let mut last_core_suffix_selection = None;
             for (id, candidate) in &previous {
                 if candidate
                     .task_revisions
                     .iter()
                     .any(|item| item.task_id == task_id)
                 {
-                    for gap in &candidate.unresolved_gaps {
+                    // The producer appends selector-reported gaps after the host diagnostics.
+                    // Keep independent reports even when they quote the same diagnostic text.
+                    let reported = candidate
+                        .decision
+                        .unresolved_references
+                        .iter()
+                        .filter(|gap| !gap.trim().is_empty())
+                        .count();
+                    for (index, gap) in candidate.unresolved_gaps.iter().enumerate() {
+                        if selection.request_proof_version >= 18
+                            && candidate.unresolved_gaps.len() - index > reported
+                            && gap.starts_with("Core section ")
+                        {
+                            last_core_suffix_selection = Some(id);
+                            continue;
+                        }
                         if selection.request_proof_version < 4
                             && superseded_text
                                 .iter()
@@ -3286,6 +3305,10 @@ impl SessionState {
                 "omitted_unresolved_gaps":omitted_gaps,
                 "observations":observations, "omitted_observations":omitted,
                 "summary_ref":selection.selected_summary });
+            if let Some(id) = last_core_suffix_selection {
+                event_refs.insert(id.clone());
+                projection["last_prior_uninspected_core_suffix_selection"] = serde_json::json!(id);
+            }
             if let Some((sources, omitted_sources)) = unresolved_by_task.remove(&task_id)
                 && !sources.is_empty()
             {
@@ -4341,10 +4364,7 @@ impl SessionState {
                     .as_ref()
                     .is_some_and(|range| selected_core.contains(range))
             {
-                unresolved_gaps.push(format!(
-                    "Core section {} has an uninspected suffix",
-                    candidate.reference
-                ));
+                unresolved_gaps.push(core_gap(&candidate.reference));
             }
         }
         unresolved_gaps.extend(
@@ -4586,7 +4606,7 @@ pub(super) fn apply_selection(
     }
     let fallback_proof = matches!(
         selection.request_proof_version,
-        11 | 13 | TASK_FALLBACK_PROOF_VERSION
+        11 | 13 | 16 | TASK_FALLBACK_PROOF_VERSION
     );
     if selection.local_proof() {
         if selection.sample_event_id.is_some()

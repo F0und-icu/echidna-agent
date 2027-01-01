@@ -94,6 +94,9 @@ pub(crate) fn confirmed_mission_finish(command: &Value, result: &Value) -> bool 
         && result["state"] == "completed"
         && result["mission"].as_str().is_some_and(|id| !id.is_empty())
         && result["mission"] == command["mission"]
+        && command["unmet_criteria"].as_array().is_none_or(|criteria| {
+            criteria.is_empty() || result["unmet_criteria"] == command["unmet_criteria"]
+        })
 }
 
 impl ExecutionId {
