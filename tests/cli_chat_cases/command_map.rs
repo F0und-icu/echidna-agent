@@ -388,11 +388,17 @@ fn check_unconfirmed(actor: &str, name: &str, args: Value, host: LoopbackServer)
         String::from_utf8_lossy(&output.stderr),
         String::from_utf8_lossy(&output.stdout)
     );
+    let inspection = if name == "model_apply" {
+        "model-operation --id"
+    } else {
+        "Inspect the board before continuing"
+    };
     assert!(
-        !output.status.success() && diagnostic.contains("Inspect the board before continuing"),
+        !output.status.success() && diagnostic.contains(inspection),
         "{diagnostic}"
     );
     let request = f2a_request_body(&host.requests, name);
+    assert!(diagnostic.contains(request["operation_id"].as_str().unwrap()));
     assert_eq!(request["action"], name.replace('_', "."));
     if name == "task_claim" {
         assert_eq!(request["wake"], "wake-2");
