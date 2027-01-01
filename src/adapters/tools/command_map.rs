@@ -410,7 +410,9 @@ impl Tool {
             },
             ToolRetryPolicy::NeverAutoRetry,
             ToolDeterminism::Nondeterministic,
-            60_000,
+            // Applying a selection includes catalog I/O (a five-minute default
+            // read timeout), then local configuration and live readback.
+            if self == Self::Apply { 360_000 } else { 60_000 },
         )
     }
 
@@ -537,24 +539,35 @@ impl Tool {
             binding.session.as_str(),
             plan.execution_id.as_str()
         ));
+        let inspect = if self == Self::Apply {
+            "Read the recorded outcome with control.js model-operation --id and this operation ID."
+        } else {
+            "Inspect the board before continuing."
+        };
         let unknown = |message: String| ToolExecutionError::OutcomeUnknown {
             safe_reason: format!(
-                "Command Map {}: {message}. Inspect the board before continuing.",
+                "{} operation {}: {message}. {inspect}",
+                self.name(),
                 command["operation_id"]
             ),
+        };
+        let transport_error = |error: reqwest::Error| {
+            if error.is_timeout() {
+                unknown("deadline elapsed without a terminal response".to_owned())
+            } else {
+                unknown(error.to_string())
+            }
         };
         let response = binding
             .client
             .post(&binding.url)
+            .timeout(std::time::Duration::from_millis(plan.timeout_ms))
             .json(&command)
             .send()
             .await
-            .map_err(|error| unknown(error.to_string()))?;
+            .map_err(transport_error)?;
         let status = response.status();
-        let result: Value = response
-            .json()
-            .await
-            .map_err(|error| unknown(error.to_string()))?;
+        let result: Value = response.json().await.map_err(transport_error)?;
         if status.is_client_error() {
             return Ok(ToolExecutionOutcome::failed(
                 plan,

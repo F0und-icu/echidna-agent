@@ -687,6 +687,11 @@ impl ToolRegistry {
             {
                 return Ok(active_resource_busy(plan, conflict));
             }
+            // The HTTP request owns the Command Map deadline through the
+            // response body, so a timeout retains its operation identity.
+            if let BuiltinTool::CommandMap(command) = tool {
+                return command.execute(self, plan).await;
+            }
             let timeout_plan = plan.clone();
             let execution = tool.execute(self, plan, observer, cancellation.clone());
             tokio::pin!(execution);
@@ -697,7 +702,7 @@ impl ToolRegistry {
                 () = cancellation.wait(), if matches!(tool, BuiltinTool::Command(_)) => execution.await,
                 outcome = &mut execution => outcome,
                 () = tokio::time::sleep(Duration::from_millis(timeout_plan.timeout_ms)) => {
-                    if matches!(tool, BuiltinTool::Media(_) | BuiltinTool::CommandMap(_)) {
+                    if matches!(tool, BuiltinTool::Media(_)) {
                         Err(crate::ports::tool::ToolExecutionError::OutcomeUnknown {
                             safe_reason: format!("{} deadline elapsed without a terminal response", tool.name()),
                         })
