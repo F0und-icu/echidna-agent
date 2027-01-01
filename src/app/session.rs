@@ -1001,7 +1001,9 @@ where
     if (captured.request_proof_version >= 4 && capture.schema_version != 2)
         || (captured.request_proof_version < 4 && capture.schema_version != 1)
         || capture.candidate_policy_version
-            != if captured.request_proof_version >= 12 {
+            != if captured.request_proof_version >= 15 {
+                8
+            } else if captured.request_proof_version >= 12 {
                 7
             } else if captured.request_proof_version >= 10 {
                 6
@@ -1625,10 +1627,6 @@ where
             }
         }
     }
-    let task_fragments = plan
-        .task_selection_event()
-        .map(|_| capture.fragments())
-        .transpose()?;
     let graph = plan.verify_model_node_audits(
         blob,
         &contents,
@@ -1637,9 +1635,7 @@ where
         Some((source_state, &checkpoints.hashes[..=end])),
         &proofs,
         &expected,
-        &capture.capabilities,
-        task_fragments.as_deref(),
-        capture.reference_limit,
+        &capture,
         prior_graph,
     )?;
     verify_compaction_source_blobs(&graph, blobs)?;

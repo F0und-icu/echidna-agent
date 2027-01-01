@@ -179,7 +179,7 @@ echidna session commands SESSION_ID --json
 写完迁移说明，可以转去排查测试，再回头改原文。Echidna 保留会话历史，每次为当前输入选择相关材料和必要约束。
 
 - **选择历史**　默认先由本地检索找候选，再额外请求主模型判断关联。将 `[runtime]` 下的 `task_selection` 设为 `false` 可关闭额外请求。Web 的 **Context** 开关按 Chat 保存。
-- **查看余量**　`/context` 显示预算估算。`/compact` 请求模型生成交接摘要，会占用模型额度。
+- **查看余量**　`/context` 分开显示当前估算、上次成功计划和本次超限的缺口。默认高压力时自动请求模型生成交接摘要，会占用额度。用 `auto_compact = false` 关闭后仍可手动 `/compact`。
 - **停止后继续**　遇到可恢复的停止，用 `/resume` 重建模型会话。已经退出 CLI 时用 `chat --resume latest`，也可指定会话 ID。
 
 [上下文选择图解](guides/task-context.md) · [压缩与请求预算](guides/runtime.md#压缩与请求预算) · [导出会话](guides/runtime.md#导出与诊断)

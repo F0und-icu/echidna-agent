@@ -27,7 +27,7 @@ pub(crate) use task_context_sample::{
 };
 pub(crate) use task_delivery_replay::TaskDeliveryReplay;
 
-pub(crate) use compaction::{CompactionFit, ToolBatchContext};
+pub(crate) use compaction::{CompactionFit, ContextReading, ToolBatchContext};
 pub(crate) use context_state::CurrentContextState;
 
 pub(crate) trait ToolBatchStage<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized> {
@@ -336,6 +336,7 @@ pub(crate) enum ChatDurabilityCheckpoint<'a> {
     },
     OperatorTurnCompleted,
     ModelDeliveryCommitted {
+        reading: ContextReading,
         step_id: &'a str,
         previous_step_id: Option<&'a str>,
         provider_session: &'a crate::domain::context::ProviderSessionRef,
@@ -438,6 +439,17 @@ struct CommittedPrimaryDelivery {
     project_memory_core: Option<crate::domain::context::ContextFragment>,
 }
 
+impl CommittedPrimaryDelivery {
+    fn retains_reasoning(&self) -> bool {
+        self.input.content_items.iter().any(|item| {
+            matches!(
+                item,
+                ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. }
+            )
+        })
+    }
+}
+
 enum PrimaryProvider<'a, Provider: ?Sized> {
     Borrowed(&'a Provider),
     Shared(Arc<Provider>),
@@ -473,6 +485,7 @@ pub struct AgentLoop<'provider, 'tools, Provider: ?Sized, Tools: ?Sized> {
     context_planner: ContextPlanner,
     fragment_cache: Option<Arc<dyn ContextFragmentCache>>,
     last_context_plan: Option<ContextPlan>,
+    rejected_context: Option<crate::domain::context::ContextCapacityBreakdown>,
     last_successful_context: Option<ContextInspection>,
     last_sampling_step_plan: Option<SamplingStepPlan>,
     next_turn_sequence: u64,
@@ -503,6 +516,7 @@ pub struct AgentLoop<'provider, 'tools, Provider: ?Sized, Tools: ?Sized> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContextInspection {
     plan: ContextPlan,
+    pub(crate) delivery_tokens: u32,
     baseline_assessment: BaselineAssessment,
     cache_summary: ContextCacheSummary,
 }
@@ -577,6 +591,7 @@ where
             context_planner: ContextPlanner::current(),
             fragment_cache: None,
             last_context_plan: None,
+            rejected_context: None,
             last_successful_context: None,
             last_sampling_step_plan: None,
             next_turn_sequence: 0,
@@ -861,6 +876,12 @@ where
         self.last_context_plan.as_ref()
     }
 
+    pub(crate) fn rejected_context(
+        &self,
+    ) -> Option<crate::domain::context::ContextCapacityBreakdown> {
+        self.rejected_context
+    }
+
     /// Context state is promoted here only after the Provider response and
     /// local History/Baseline commit both succeed.
     pub fn last_successful_context(&self) -> Option<&ContextInspection> {
@@ -1105,6 +1126,7 @@ where
             );
         }
         let mut detached_input = false;
+        self.rejected_context = None;
         let capabilities = self.provider.capabilities();
         let context_budget = self.context_planner.default_budget(&capabilities)?;
         self.next_turn_sequence += 1;
@@ -1282,7 +1304,7 @@ where
                         .as_ref()
                         .map(|state| &state.context_manifest),
                     correction_feedback: &correction_feedback,
-                    capacity_breakdown: None,
+                    capacity_breakdown: Some(&mut self.rejected_context),
                 })?;
             if let Some(expected) = selected_plan_hash.take()
                 && expected != plan.context_fingerprint()
@@ -1306,46 +1328,61 @@ where
                 capabilities.clone(),
             )?;
             let plan = sampling_step.context_plan();
-            let full_input = plan.model_input();
-            let full_delivery_map = plan.delivery_map().clone();
-            let (mut delivery_input, mut delivery_map, mut snapshot, assessment) =
-                context_state::choose_delivery(context_state::DeliveryChoiceInput {
-                    state_diff: context_state::StateDiffDeliveryInput {
-                        correction_feedback: &correction_feedback,
-                        selected_constraints: &self.selected_constraints.for_history(
-                            self.selected_history.as_ref(),
-                            &[&input_provenance, &protected.1],
-                        ),
-                        step_id: sampling_step.step_id(),
-                        full_input: &full_input,
-                        full_delivery_map: &full_delivery_map,
-                        current_plan: plan,
-                        planner: &self.context_planner,
-                        budget: context_budget,
-                        committed_delivery: self.committed_delivery.as_ref(),
-                        world_state: if self.selected_history.is_some() {
-                            None
-                        } else {
-                            self.world_state.as_ref()
-                        },
-                        project_snapshot: self.project_snapshot.as_ref(),
-                        project_memory_core: if self.selected_history.is_some() {
-                            self.selected_core_memory.as_ref()
-                        } else {
-                            self.project_memory_core.as_ref()
-                        },
-                        history: self.history.items(),
-                        history_provenance: &self.history_provenance,
-                        turn_history_start,
+            let full_input = plan.model_input_ref();
+            let full_delivery_map = plan.delivery_map();
+            let (
+                mut delivery_input,
+                mut delivery_map,
+                mut snapshot,
+                assessment,
+                mut delivery_tokens,
+            ) = context_state::choose_delivery(context_state::DeliveryChoiceInput {
+                state_diff: context_state::StateDiffDeliveryInput {
+                    correction_feedback: &correction_feedback,
+                    selected_constraints: &self.selected_constraints.for_history(
+                        self.selected_history.as_ref(),
+                        &[&input_provenance, &protected.1],
+                    ),
+                    step_id: sampling_step.step_id(),
+                    full_input,
+                    full_delivery_map,
+                    current_plan: plan,
+                    planner: &self.context_planner,
+                    budget: context_budget,
+                    committed_delivery: self.committed_delivery.as_ref(),
+                    world_state: if self.selected_history.is_some() {
+                        None
+                    } else {
+                        self.world_state.as_ref()
                     },
-                    provider_session: &self.provider_session,
-                    turn: &turn,
-                    request_index,
-                    capabilities: &capabilities,
-                    renderer: sampling_step.prompt_renderer(),
-                    same_turn: turn_has_committed_sample,
-                    unactivated_tools: &unactivated_tool_plan,
-                })?;
+                    project_snapshot: self.project_snapshot.as_ref(),
+                    project_memory_core: if self.selected_history.is_some() {
+                        self.selected_core_memory.as_ref()
+                    } else {
+                        self.project_memory_core.as_ref()
+                    },
+                    history: self.history.items(),
+                    history_provenance: &self.history_provenance,
+                    turn_history_start,
+                },
+                provider_session: &self.provider_session,
+                turn: &turn,
+                request_index,
+                capabilities: &capabilities,
+                renderer: sampling_step.prompt_renderer(),
+                same_turn: turn_has_committed_sample,
+                unactivated_tools: &unactivated_tool_plan,
+            })
+            .inspect_err(|error| {
+                if matches!(
+                    error,
+                    AgentLoopError::ProviderContinuationUnavailable {
+                        reason: ContinuationRejection::DeliveryBudgetExceeded { .. }
+                    }
+                ) {
+                    self.rejected_context = Some(plan.capacity);
+                }
+            })?;
             self.last_baseline_assessment = Some(assessment.clone());
             let (request, request_delivery_map) =
                 self.request_for_assessment(&delivery_input, &delivery_map, &assessment)?;
@@ -1371,7 +1408,7 @@ where
                         &request_budget,
                         &mut audit,
                         &sampling_step,
-                        &full_input,
+                        full_input,
                         &request_delivery_map,
                         &assessment,
                         &mut discard_events,
@@ -1407,6 +1444,7 @@ where
                             )
                         }) {
                             delivery_input = full_input.clone();
+                            delivery_tokens = plan.rendered_input_tokens;
                             delivery_map = full_delivery_map.clone();
                             snapshot = StepSnapshot::capture_with_renderer(
                                 &turn,
@@ -1430,7 +1468,7 @@ where
                             &request_budget,
                             &mut audit,
                             &sampling_step,
-                            &full_input,
+                            full_input,
                             &delivery_map,
                             &fallback_assessment,
                             &mut forward_text_delta,
@@ -1446,7 +1484,7 @@ where
                     &request_budget,
                     &mut audit,
                     &sampling_step,
-                    &full_input,
+                    full_input,
                     &request_delivery_map,
                     &assessment,
                     &mut forward_text_delta,
@@ -1568,6 +1606,7 @@ where
             });
             self.last_successful_context = Some(ContextInspection {
                 plan: plan.clone(),
+                delivery_tokens,
                 baseline_assessment: self
                     .last_baseline_assessment
                     .clone()
@@ -1584,6 +1623,7 @@ where
             }
             if let Some(stage) = durability.as_deref_mut() {
                 stage(ChatDurabilityCheckpoint::ModelDeliveryCommitted {
+                    reading: ContextReading::plan(plan, Some(delivery_tokens)),
                     step_id: sampling_step.step_id(),
                     previous_step_id: previous_step_id.as_deref(),
                     provider_session: self.provider_session.reference(),
@@ -1595,9 +1635,13 @@ where
                 break assistant_text;
             }
 
+            let demand = plan.capacity.demand().max(u64::from(delivery_tokens))
+                + u64::from(ContextPlanner::added_tokens(&server_output_items)?);
+            let preview_bytes = context_budget.preview_bytes(demand, tool_calls.len());
             let scheduled = self
                 .execute_tool_calls(
                     tool_calls,
+                    preview_bytes,
                     sampling_step.resolved_tool_plan(),
                     &cancellation,
                     &mut tool_start,
@@ -1688,6 +1732,8 @@ where
                 // the next Primary must first match the refreshed selection.
                 let active = ToolBatchContext {
                     turn_id: &turn_id,
+                    next_step_id: &format!("{turn_id}:step:{next_request_index}"),
+                    correction_feedback: &correction_feedback,
                     history_end: self.history.items().len(),
                     history_start: turn_history_start,
                     original_input: &original_input,
@@ -1760,6 +1806,9 @@ where
         self.history.ensure_all_tool_calls_paired()?;
         if let Some(stage) = durability {
             stage(ChatDurabilityCheckpoint::OperatorTurnCompleted)?;
+        }
+        if let Some(selected) = &mut self.selected_history {
+            selected.completed_suffix_len = Some(self.history.items().len() - turn_history_start);
         }
         Ok(AgentTurnOutcome::Completed {
             assistant_text,
@@ -1952,9 +2001,11 @@ where
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_tool_calls(
         &mut self,
         calls: Vec<ToolCall>,
+        preview_bytes: usize,
         resolved_tool_plan: &ResolvedToolPlan,
         cancellation: &AgentCancellation,
         start_stage: &mut Option<&mut ToolExecutionStartStage<'_>>,
@@ -1964,6 +2015,7 @@ where
         execution::execute(
             execution::ExecutionContext {
                 tools: self.tools,
+                preview_bytes: Some(preview_bytes),
                 output_publisher: self.output_publisher.as_deref(),
                 history: &mut self.history,
                 completed_idempotency: &mut self.completed_idempotency,

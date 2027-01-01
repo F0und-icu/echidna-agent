@@ -1,6 +1,9 @@
 //! Durable Session Compaction application for the single AgentLoop.
 
-use crate::domain::context::BaselineInvalidationReason;
+use crate::domain::context::{
+    BaselineInvalidationReason, ContextBudget, ContextCapacityBreakdown, ContextPlan,
+    ContextPlannerError,
+};
 use crate::domain::events::StreamId;
 use crate::domain::history::ConversationHistory;
 use crate::domain::model::ContentItem;
@@ -18,6 +21,8 @@ use super::{AgentLoop, AgentLoopConfigurationError, AgentLoopError, context_stat
 /// as a second History event.
 pub(crate) struct ToolBatchContext<'a> {
     pub(super) turn_id: &'a crate::domain::context::TurnId,
+    pub(super) next_step_id: &'a str,
+    pub(super) correction_feedback: &'a [crate::domain::context::ContextFragment],
     pub(super) history_end: usize,
     pub(super) history_start: usize,
     pub(super) original_input: &'a [ContentItem],
@@ -38,20 +43,94 @@ pub(super) struct AppliedCompaction {
     fingerprint: String,
 }
 
-/// A fully admissible candidate's estimated complete logical demand.
-pub(crate) struct CompactionFit {
-    pub(crate) demand: u64,
-    pub(crate) target: u32,
+/// Only local numbers. Logical and delivered inputs overlap, so their
+/// estimates are compared rather than summed. A rejection reports the exact
+/// cost checked by that guard, even when optional fragments were excluded.
+#[derive(Clone, Copy, serde::Serialize)]
+pub(crate) struct ContextReading {
+    pub(crate) budget: ContextBudget,
+    pub(crate) components: ContextCapacityBreakdown,
+    pub(crate) stage: &'static str,
+    pub(crate) delivery: Option<u32>,
+    pub(crate) needed: u64,
 }
 
-fn plan_demand(plan: &crate::domain::context::ContextPlan) -> u64 {
-    let manifest = plan.context_decision_manifest();
-    u64::from(manifest.fixed_input_tokens())
-        + manifest
-            .candidates()
-            .iter()
-            .map(|entry| u64::from(entry.token_estimate()))
-            .sum::<u64>()
+impl ContextReading {
+    pub(crate) fn under_pressure(self) -> bool {
+        self.needed >= u64::from(self.budget.working_set_input_tokens())
+    }
+
+    pub(crate) fn plan(plan: &ContextPlan, delivery: Option<u32>) -> Self {
+        Self {
+            budget: plan.context_decision_manifest().budget(),
+            components: plan.capacity,
+            stage: "plan",
+            delivery,
+            needed: plan
+                .capacity
+                .demand()
+                .max(u64::from(delivery.unwrap_or(plan.rendered_input_tokens))),
+        }
+    }
+
+    pub(crate) fn rejected(
+        budget: ContextBudget,
+        components: ContextCapacityBreakdown,
+        error: &AgentLoopError,
+    ) -> Option<Self> {
+        use crate::app::context_compilation::ContextCompilationError;
+        let (stage, needed, delivery) = match error {
+            AgentLoopError::ContextPlanner(error)
+            | AgentLoopError::ContextCompilation(ContextCompilationError::Planner(error)) => {
+                match error {
+                    ContextPlannerError::FixedInputExceedsBudget {
+                        fixed_input_tokens, ..
+                    } => ("tools", u64::from(*fixed_input_tokens), None),
+                    ContextPlannerError::RequiredFragmentsExceedBudget {
+                        required_tokens, ..
+                    } => (
+                        "required",
+                        *required_tokens + u64::from(components.tool_schema_tokens),
+                        None,
+                    ),
+                    ContextPlannerError::RenderedInputExceedsBudget {
+                        rendered_input_tokens,
+                        ..
+                    } => (
+                        "rendered",
+                        u64::from(*rendered_input_tokens),
+                        Some(*rendered_input_tokens),
+                    ),
+                    _ => return None,
+                }
+            }
+            AgentLoopError::ProviderContinuationUnavailable {
+                reason:
+                    super::ContinuationRejection::DeliveryBudgetExceeded {
+                        rendered_input_tokens,
+                        ..
+                    },
+            } => (
+                "delivery",
+                u64::from(*rendered_input_tokens),
+                Some(*rendered_input_tokens),
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            budget,
+            components,
+            stage,
+            delivery,
+            needed,
+        })
+    }
+}
+
+/// A fully admissible candidate's estimated complete logical demand.
+pub(crate) struct CompactionFit {
+    pub(crate) reading: ContextReading,
+    pub(crate) target: u32,
 }
 
 impl AppliedCompaction {
@@ -96,13 +175,10 @@ where
         let Some(committed) = &self.committed_delivery else {
             return Ok(None);
         };
-        let mut input = committed.input.clone();
-        input
-            .content_items
-            .extend_from_slice(&self.history.items()[committed.history_len..]);
-        Ok(Some(
-            self.context_planner.estimate_rendered_model_input(&input)?,
-        ))
+        Ok(Some(self.context_planner.estimate_rendered_model_input(
+            &committed.input,
+            &self.history.items()[committed.history_len..],
+        )?))
     }
 
     pub(crate) fn delivery_needs_compaction(&self) -> Result<bool, AgentLoopError> {
@@ -115,26 +191,10 @@ where
             .is_some_and(|estimate| estimate >= threshold))
     }
 
-    pub(crate) fn batch_needs_compaction(
+    pub(crate) fn batch_capacity(
         &self,
         active: &ToolBatchContext<'_>,
-    ) -> Result<bool, AgentLoopError> {
-        let budget = self
-            .context_planner
-            .default_budget(&self.provider.capabilities())?;
-        let Some(plan) = self.current_batch_context(active)? else {
-            return Ok(true);
-        };
-        let demand =
-            plan_demand(&plan).max(u64::from(self.delivery_input_estimate()?.unwrap_or(0)));
-        Ok(demand >= u64::from(budget.working_set_input_tokens()))
-    }
-
-    fn current_batch_context(
-        &self,
-        active: &ToolBatchContext<'_>,
-    ) -> Result<Option<crate::domain::context::ContextPlan>, AgentLoopError> {
-        use crate::domain::context::ContextPlannerError;
+    ) -> Result<ContextReading, AgentLoopError> {
         let capabilities = self.provider.capabilities();
         let budget = self.context_planner.default_budget(&capabilities)?;
         let protected = self.protected_without_active(active.input_provenance)?;
@@ -144,7 +204,12 @@ where
             } else {
                 self.project_memory_core.as_ref()
             };
-        match context_state::compile_context(context_state::ContextCompilationInput {
+        let mut breakdown = None;
+        let constraints = self.selected_constraints.for_history(
+            self.selected_history.as_ref(),
+            &[active.input_provenance, &protected.1],
+        );
+        let plan = match context_state::compile_context(context_state::ContextCompilationInput {
             prompt_composition: &self.prompt_composition,
             frozen_base_fragments: None,
             world_state: if self.selected_history.is_some() {
@@ -165,10 +230,7 @@ where
             history: self.history.items(),
             history_provenance: &self.history_provenance,
             selected_history: self.selected_history.as_ref(),
-            selected_constraints: &self.selected_constraints.for_history(
-                self.selected_history.as_ref(),
-                &[active.input_provenance, &protected.1],
-            ),
+            selected_constraints: &constraints,
             protected_input: Some((&protected.0, &protected.1)),
             turn_history_start: active.history_start,
             detached_input: active
@@ -183,44 +245,83 @@ where
             hosted_image_quality: self.provider.hosted_image_quality(),
             tool_specs: active.tool_specs,
             prior_manifest: None,
-            correction_feedback: &[],
-            capacity_breakdown: None,
+            correction_feedback: active.correction_feedback,
+            capacity_breakdown: Some(&mut breakdown),
         }) {
-            Ok((plan, _)) => Ok(Some(plan)),
-            Err(AgentLoopError::ContextPlanner(
-                ContextPlannerError::FixedInputExceedsBudget { .. }
-                | ContextPlannerError::RequiredFragmentsExceedBudget { .. }
-                | ContextPlannerError::RenderedInputExceedsBudget { .. },
-            )) => Ok(None),
-            Err(error) => Err(error),
+            Ok((plan, _)) => plan,
+            Err(error) => {
+                return breakdown
+                    .and_then(|components| ContextReading::rejected(budget, components, &error))
+                    .ok_or(error);
+            }
+        };
+        // Only retained reasoning requires an exact continuation. Otherwise
+        // a full request is also legal, and the next baseline may change.
+        // A pending selection cannot yet supply a verified state diff.
+        if active.source_refresh_pending
+            || !self
+                .committed_delivery
+                .as_ref()
+                .is_some_and(|state| state.retains_reasoning())
+        {
+            return Ok(ContextReading::plan(&plan, self.delivery_input_estimate()?));
+        }
+        let delivery =
+            context_state::state_diff_delivery_input(context_state::StateDiffDeliveryInput {
+                correction_feedback: active.correction_feedback,
+                selected_constraints: &constraints,
+                step_id: active.next_step_id,
+                full_input: plan.model_input_ref(),
+                full_delivery_map: plan.delivery_map(),
+                current_plan: &plan,
+                planner: &self.context_planner,
+                budget,
+                committed_delivery: self.committed_delivery.as_ref(),
+                world_state: if self.selected_history.is_some() {
+                    None
+                } else {
+                    self.world_state.as_ref()
+                },
+                project_snapshot: self.project_snapshot.as_ref(),
+                project_memory_core: current_core,
+                history: self.history.items(),
+                history_provenance: &self.history_provenance,
+                turn_history_start: active.history_start,
+            });
+        match delivery {
+            Ok(candidate) => Ok(ContextReading::plan(
+                &plan,
+                Some(candidate.map_or(plan.rendered_input_tokens, |(_, _, n)| n)),
+            )),
+            Err(error) => ContextReading::rejected(budget, plan.capacity, &error).ok_or(error),
         }
     }
 
-    pub(crate) fn preflight_tool_batch_compaction(
+    /// The original input is fixed throughout handoff planning and adoption.
+    /// Measure it once, rather than cloning and rendering it for every suffix.
+    pub(crate) fn compaction_demand(
         &self,
-        candidate: &SessionCompaction,
-        active: &ToolBatchContext<'_>,
-        protected: &crate::domain::session::ProtectedOperatorContext,
-    ) -> Result<Option<CompactionFit>, AgentLoopError> {
-        self.preflight_batch_context(candidate, active, &self.prompt_composition, true, protected)
+        active: Option<&ToolBatchContext<'_>>,
+    ) -> Result<Option<u64>, AgentLoopError> {
+        if let Some(active) = active {
+            return Ok(Some(self.batch_capacity(active)?.needed));
+        }
+        let Some(plan) = self.fresh_compaction_context_probe()? else {
+            // The original is already inadmissible. Any complete fitting
+            // replacement is a reduction relative to the hard limit.
+            return Ok(None);
+        };
+        Ok(Some(
+            ContextReading::plan(&plan, self.delivery_input_estimate()?).needed,
+        ))
     }
 
-    pub(crate) fn preflight_checkpoint_definition(
+    pub(crate) fn preflight_batch_context(
         &self,
         candidate: &SessionCompaction,
         active: &ToolBatchContext<'_>,
-        prompt: &crate::domain::research_control::PromptComposition,
-        protected: &crate::domain::session::ProtectedOperatorContext,
-    ) -> Result<Option<CompactionFit>, AgentLoopError> {
-        self.preflight_batch_context(candidate, active, prompt, false, protected)
-    }
-
-    fn preflight_batch_context(
-        &self,
-        candidate: &SessionCompaction,
-        active: &ToolBatchContext<'_>,
-        prompt: &crate::domain::research_control::PromptComposition,
-        require_reduction: bool,
+        replacement: Option<&crate::domain::research_control::PromptComposition>,
+        previous: Option<u64>,
         protected: &crate::domain::session::ProtectedOperatorContext,
     ) -> Result<Option<CompactionFit>, AgentLoopError> {
         use crate::domain::context::ContextPlannerError;
@@ -273,7 +374,7 @@ where
         }
         let candidate =
             match context_state::compile_context(context_state::ContextCompilationInput {
-                prompt_composition: prompt,
+                prompt_composition: replacement.unwrap_or(&self.prompt_composition),
                 frozen_base_fragments: None,
                 world_state: if self.selected_history.is_some() {
                     None
@@ -321,22 +422,13 @@ where
         if !candidate.includes_all_fragments() {
             return Ok(None);
         }
-        let demand = plan_demand(&candidate);
-        if require_reduction {
-            let previous = self
-                .current_batch_context(active)?
-                .as_ref()
-                .map(plan_demand);
-            let delivery = self.delivery_input_estimate()?.map(u64::from);
-            if let Some(previous) = previous.map(|value| value.max(delivery.unwrap_or(0)))
-                && demand >= previous
-            {
-                return Ok(None);
-            }
+        let reading = ContextReading::plan(&candidate, None);
+        if previous.is_some_and(|demand| reading.needed >= demand) {
+            return Ok(None);
         }
         Ok(Some(CompactionFit {
-            demand,
-            target: if require_reduction {
+            reading,
+            target: if replacement.is_none() {
                 budget.compaction_target_input_tokens()
             } else {
                 u32::MAX
@@ -399,6 +491,7 @@ where
         compaction: &SessionCompaction,
         state: &SessionState,
         events: &[crate::domain::events::EventEnvelope<serde_json::Value>],
+        previous: Option<u64>,
         protected: &crate::domain::session::ProtectedOperatorContext,
     ) -> Result<Option<CompactionFit>, AgentLoopError> {
         use crate::domain::context::{ContextDecision, ContextFragmentSource};
@@ -441,20 +534,13 @@ where
         if !complete {
             return Ok(None);
         }
-        let demand = plan_demand(&candidate);
-        if let Some(previous) = self.fresh_compaction_context_probe()? {
-            let previous_demand =
-                plan_demand(&previous).max(u64::from(self.delivery_input_estimate()?.unwrap_or(0)));
-            if demand >= previous_demand {
-                return Ok(None);
-            }
+        let reading = ContextReading::plan(&candidate, None);
+        if previous.is_some_and(|demand| reading.needed >= demand) {
+            return Ok(None);
         }
-        let budget = self
-            .context_planner
-            .default_budget(&self.provider.capabilities())?;
         Ok(Some(CompactionFit {
-            demand,
-            target: budget.compaction_target_input_tokens(),
+            reading,
+            target: reading.budget.compaction_target_input_tokens(),
         }))
     }
 

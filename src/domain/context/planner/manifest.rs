@@ -86,6 +86,29 @@ impl ContextBudget {
         (u64::from(self.input_token_limit()) * u64::from(self.target_bps) / 10_000) as u32
     }
 
+    /// Divide remaining input across the whole batch. At higher pressures
+    /// leave more space for JSON framing, the next step and state changes.
+    /// Each of two streams needs up to six bytes for one JSON-escaped scalar.
+    pub(crate) fn preview_bytes(self, demand: u64, calls: usize) -> usize {
+        let limit = u64::from(self.input_token_limit());
+        let left = limit.saturating_sub(demand);
+        let bytes = left * super::ESTIMATED_BYTES_PER_TOKEN as u64;
+        let allowance = if left * 100 <= limit * 5 {
+            bytes / 8
+        } else if left * 100 <= limit * 15 {
+            bytes / 4
+        } else if left * 100 <= limit * 25 {
+            bytes / 3
+        } else if left * 100 <= limit * 40 {
+            bytes / 2
+        } else {
+            bytes * 3 / 4
+        };
+        usize::try_from(allowance / calls as u64)
+            .unwrap_or(usize::MAX)
+            .max(12)
+    }
+
     pub(crate) fn without_tool_reserve(self) -> Result<Self, ContextPlannerError> {
         Self::with_policy(
             self.context_window_tokens,
@@ -312,6 +335,10 @@ impl ContextPlannerVersions {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ContextPlan {
+    #[serde(skip)]
+    pub(crate) capacity: super::ContextCapacityBreakdown,
+    #[serde(skip)]
+    pub(crate) rendered_input_tokens: u32,
     pub(super) context_fingerprint: String,
     pub(super) prompt_cache_key: String,
     pub(super) prompt_renderer: PromptRendererIdentity,
@@ -372,6 +399,10 @@ impl ContextPlan {
 
     pub fn model_input(&self) -> crate::domain::model::ModelInputIR {
         self.model_input.clone()
+    }
+
+    pub(crate) fn model_input_ref(&self) -> &crate::domain::model::ModelInputIR {
+        &self.model_input
     }
 
     pub fn delivery_map(&self) -> &ContextDeliveryMap {

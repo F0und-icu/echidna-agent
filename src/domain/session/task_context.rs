@@ -40,11 +40,11 @@ fn knowledge_reads(history: &[ContentItem]) -> impl Fn(&ContentItem) -> bool + '
 fn is_zero(value: &u8) -> bool {
     *value == 0
 }
-pub(crate) const TASK_CANDIDATE_POLICY_VERSION: u16 = 7;
-pub(crate) const TASK_REQUEST_PROOF_VERSION: u8 = 12;
-pub(crate) const TASK_FALLBACK_PROOF_VERSION: u8 = 13;
+pub(crate) const TASK_CANDIDATE_POLICY_VERSION: u16 = 8;
+pub(crate) const TASK_REQUEST_PROOF_VERSION: u8 = 15;
+pub(crate) const TASK_FALLBACK_PROOF_VERSION: u8 = 16;
 /// Explicit local continuation has neither a selector sample nor a rejection.
-pub(crate) const TASK_LOCAL_PROOF_VERSION: u8 = 14;
+pub(crate) const TASK_LOCAL_PROOF_VERSION: u8 = 17;
 const CORE_PREVIEW: usize = 1024;
 const CORE_EXPANDED: usize = 4096;
 type PostingReader<'a> =
@@ -401,7 +401,11 @@ pub(crate) struct TaskSelectionFallback {
 
 impl TaskContextSelected {
     pub(crate) fn continues_locally(&self) -> bool {
-        self.request_proof_version == TASK_LOCAL_PROOF_VERSION || self.fallback.is_some()
+        self.local_proof() || self.fallback.is_some()
+    }
+
+    fn local_proof(&self) -> bool {
+        matches!(self.request_proof_version, 14 | TASK_LOCAL_PROOF_VERSION)
     }
 
     pub(crate) fn has_complete_request_proof(&self) -> bool {
@@ -1825,6 +1829,7 @@ impl SessionState {
         }
         // A pre-task summary has no task candidate. Only the exact current
         // compaction may carry through without a candidate reference.
+        let mut related = previous.decision.related_task_refs.clone();
         if let Some(summary) = selected_summary
             && self.fallback_legacy_summary().as_ref() != Some(summary)
         {
@@ -1833,6 +1838,13 @@ impl SessionState {
                 .iter()
                 .find(|candidate| candidate.summary_ref.as_ref() == Some(summary))
                 .ok_or_else(|| invalid("source refresh Summary is unavailable"))?;
+            // Objectives created by the prior input are now existing tasks.
+            // Carry only those already covered by this verified summary.
+            for revision in previous.task_revisions.iter().skip(1) {
+                if candidate.summary_task_refs.contains(&revision.task_id) {
+                    related.push(revision.task_id.clone());
+                }
+            }
             required.insert(candidate.reference.clone());
         }
         for range in &previous.selected_core {
@@ -1905,7 +1917,6 @@ impl SessionState {
                 end_byte: range.end_byte,
             });
         }
-        let related = previous.decision.related_task_refs.clone();
         let decision = TaskSelectionDecision {
             relation: TaskRelation::Continue,
             focus: TaskFocus::Existing {
@@ -2472,6 +2483,7 @@ impl SessionState {
                     research_ref: None,
                     memory_ref: None,
                     summary_ref: None,
+                    summary_task_refs: Vec::new(),
                     source_origin: Some(fragment.provenance().origin()),
                     source_authority: Some(fragment.provenance().authority_level()),
                     known_scope: previous,
@@ -2631,6 +2643,7 @@ impl SessionState {
                 research_ref: None,
                 memory_ref: None,
                 summary_ref: None,
+                summary_task_refs: Vec::new(),
                 source_origin: Some(semantic.origin),
                 source_authority: Some(semantic.authority),
                 known_scope: Some(constraint.scope),
@@ -2660,6 +2673,7 @@ impl SessionState {
                 research_ref: Some(candidate.reference.clone()),
                 memory_ref: None,
                 summary_ref: None,
+                summary_task_refs: Vec::new(),
                 source_origin: Some(crate::domain::context::ContextOrigin::ResearchProjection),
                 source_authority: Some(crate::domain::context::AuthorityLevel::DerivedNonEvidence),
                 known_scope: None,
@@ -2685,6 +2699,11 @@ impl SessionState {
                 research_ref: None,
                 memory_ref: None,
                 summary_ref: Some(reference),
+                summary_task_refs: if candidate_policy_version >= 8 {
+                    summary.task_scope().to_vec()
+                } else {
+                    Vec::new()
+                },
                 source_origin: Some(crate::domain::context::ContextOrigin::SessionProjection),
                 source_authority: Some(crate::domain::context::AuthorityLevel::DerivedNonEvidence),
                 known_scope: None,
@@ -2754,6 +2773,7 @@ impl SessionState {
                 research_ref: None,
                 memory_ref: Some(reference),
                 summary_ref: None,
+                summary_task_refs: Vec::new(),
                 source_origin: Some(crate::domain::context::ContextOrigin::ProjectMemory),
                 source_authority: Some(crate::domain::context::AuthorityLevel::DerivedNonEvidence),
                 known_scope: None,
@@ -3776,6 +3796,7 @@ impl SessionState {
                 research_ref: None,
                 memory_ref: None,
                 summary_ref: None,
+                summary_task_refs: Vec::new(),
                 source_origin: None,
                 source_authority: None,
                 known_scope: None,
@@ -4078,11 +4099,7 @@ impl SessionState {
                 .latest_compaction()
                 .ok_or_else(|| invalid("selected Summary is absent"))?
                 .summary();
-            if summary
-                .task_scope()
-                .iter()
-                .any(|scope| scope != &task_id && !decision.related_task_refs.contains(scope))
-            {
+            if !decision.covers_tasks(&task_id, summary.task_scope()) {
                 return Err(invalid(
                     "selected Summary contains a task outside the chosen scope",
                 ));
@@ -4569,9 +4586,9 @@ pub(super) fn apply_selection(
     }
     let fallback_proof = matches!(
         selection.request_proof_version,
-        11 | TASK_FALLBACK_PROOF_VERSION
+        11 | 13 | TASK_FALLBACK_PROOF_VERSION
     );
-    if selection.request_proof_version == TASK_LOCAL_PROOF_VERSION {
+    if selection.local_proof() {
         if selection.sample_event_id.is_some()
             || selection.refresh_of.is_some()
             || selection.fallback.is_some()

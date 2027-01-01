@@ -306,6 +306,72 @@ fn session_release_rejects_cancelled_turn() {
 }
 
 #[test]
+fn context_after_compaction_counts_the_retained_reply_before_and_after_resume() {
+    let root = TemporaryDirectory::new("jsonl-retained-capacity");
+    initialize_project(root.path());
+    fs::write(
+        root.path().join("items.csv"),
+        "2026-10-21,12,north\n".repeat(1600),
+    )
+    .unwrap();
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(
+            200,
+            m4_long_flow_tool_response(
+                "inspect-items",
+                "read_file",
+                json!({"path":"items.csv"}),
+                "inspection",
+            ),
+        ),
+        Response(
+            200,
+            text_response(&"Verified a batch of data. ".repeat(3000), "report"),
+        ),
+        Response(
+            200,
+            compaction_summary_response("The batch was checked.", "summary"),
+        ),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    let first = run_chat(
+        root.path(),
+        &config,
+        "Read the export.\n/compact\n/context\n/exit\n",
+        &["--output-format", "jsonl"],
+    );
+    let resumed = run_chat(
+        root.path(),
+        &config,
+        "/context\n/exit\n",
+        &["--output-format", "jsonl", "--resume", "latest"],
+    );
+    server.join();
+    let mut readings = Vec::new();
+    for output in [first, resumed] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        for event in records(&output.stdout) {
+            if event["type"] == "context_capacity"
+                && matches!(event["phase"].as_str(), Some("compacted" | "refreshed"))
+            {
+                readings.push(event["report"]["needed"].as_u64().unwrap());
+            }
+        }
+    }
+    assert_eq!(readings.len(), 3);
+    assert!(
+        readings[0] >= 19_500,
+        "the reply must be retained: {readings:?}"
+    );
+    assert_eq!(readings, [readings[0]; 3]);
+}
+
+#[test]
 fn model_reload_budgets_the_selected_task_and_preserves_real_capacity_rejections() {
     use super::task_context::{
         ScriptedResponse::{ContinueSelection, NewSelection},
@@ -347,6 +413,24 @@ fn model_reload_budgets_the_selected_task_and_preserves_real_capacity_rejections
         String::from_utf8_lossy(&output.stderr)
     );
     let events = records(&output.stdout);
+    let settled: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "context_capacity" && event["phase"] == "settled")
+        .collect();
+    assert_eq!(settled.len(), 3);
+    for event in &settled {
+        assert_eq!(event["session_id"], session_id(root.path()));
+        assert_eq!(event["report"]["budget"]["context_window_tokens"], 272_000);
+        assert!(!event.to_string().contains("Long first result."));
+    }
+    // A live selection was made before the answer. The local plan must
+    // include that reply exactly once, even before any explicit Resume.
+    let updates = settled[0]["report"]["components"]["turn_updates"]
+        .as_u64()
+        .unwrap();
+    assert!((38_000..39_000).contains(&updates), "{updates}");
+    assert!(settled[1]["report"]["needed"].as_u64().unwrap() > 24_576);
+    assert!(settled[2]["report"]["needed"].as_u64().unwrap() < 24_576);
     let updates: Vec<_> = events
         .iter()
         .filter(|event| event["type"] == "model_reload")
@@ -430,7 +514,7 @@ fn model_reload_preserves_session_and_uses_new_provider_epoch() {
     assert_eq!(events[index]["vision_model"], "fixture-next-vision");
     assert_eq!(events[index]["vision_mode"], "secondary_tool");
     assert_eq!(events[index]["model_request_limit_per_turn"], 3);
-    assert_eq!(events[index]["auto_compact"], false);
+    assert_eq!(events[index]["auto_compact"], true);
     assert_eq!(events[index]["compaction_reasoning_effort"], "medium");
     assert_eq!(events[index]["task_selection_reasoning_effort"], "low");
     assert_eq!(events[index]["session_id"], session_id(root.path()));
@@ -578,7 +662,7 @@ fn model_reload_rejects_non_model_configuration_without_replacing_session() {
     assert_eq!(events[index]["status"], "rejected");
     assert_eq!(events[index]["model"], "fixture-text-model");
     assert_eq!(events[index]["model_request_limit_per_turn"], 0);
-    assert_eq!(events[index]["auto_compact"], false);
+    assert_eq!(events[index]["auto_compact"], true);
     assert_eq!(events[index + 1]["mode"], "task");
     let session = session_id(root.path());
     assert!(
@@ -631,7 +715,7 @@ fn model_reload_does_not_resume_a_stopped_turn() {
     assert_eq!(reload["status"], "rejected");
     assert_eq!(reload["model"], "fixture-text-model");
     assert_eq!(reload["model_request_limit_per_turn"], 0);
-    assert_eq!(reload["auto_compact"], false);
+    assert_eq!(reload["auto_compact"], true);
     assert_eq!(reload["mcp_servers"], json!([]));
     assert!(!mcp_directory.join("launch.json").exists());
     let session = session_id(root.path());
@@ -709,7 +793,7 @@ fn model_reload_rejects_cancelled_selection_and_primary_without_starting_mcp() {
         assert_eq!(reload["status"], "rejected");
         assert_eq!(reload["model"], "fixture-text-model");
         assert_eq!(reload["model_request_limit_per_turn"], 0);
-        assert_eq!(reload["auto_compact"], false);
+        assert_eq!(reload["auto_compact"], true);
         assert_eq!(reload["mcp_servers"], json!([]));
         assert!(!mcp_directory.join("launch.json").exists());
         assert!(

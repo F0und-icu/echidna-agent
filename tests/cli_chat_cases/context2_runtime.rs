@@ -754,6 +754,8 @@ fn oversized_stopped_turn_compacts_then_restarts_with_exact_protected_input_once
         Response(200, text_response("Resumed work completed.", "last")),
     ]);
     let config = write_config(root.path(), &server.base_url);
+    // Exercise explicit recovery even with automatic handoffs disabled.
+    manual_compaction(&config);
     let initial = run_chat(
         root.path(),
         &config,
@@ -809,7 +811,11 @@ fn oversized_stopped_turn_compacts_then_restarts_with_exact_protected_input_once
     }
     assert!(current.contains("overlaps the logical candidate; do not add them"));
     assert!(current.contains("not Provider token counts"));
-    assert!(current.contains("[original stopped candidate] breakdown unavailable"));
+    assert!(
+        current.contains("[original stopped candidate] stage=required"),
+        "{current}"
+    );
+    assert!(current.contains("[original stopped candidate components]"));
     let resumed = run_chat(
         root.path(),
         &config,

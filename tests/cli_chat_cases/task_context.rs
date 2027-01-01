@@ -2099,7 +2099,7 @@ fn selection_recovery_retains_prior_completed_tool_and_current_input_across_resu
         .iter()
         .rfind(|event| event["event_type"] == "session.task_context_selected")
         .unwrap();
-    assert_eq!(selection["payload"]["request_proof_version"], 13);
+    assert_eq!(selection["payload"]["request_proof_version"], 16);
     assert!(selection["payload"]["sample_event_id"].is_null());
     assert_eq!(
         selection["payload"]["fallback"]["rejected_sample_event_id"],
@@ -2264,6 +2264,112 @@ fn selection_recovery_preserves_first_input_after_three_malformed_samples() {
         "{}",
         String::from_utf8_lossy(&show.stderr)
     );
+}
+
+#[test]
+fn summary_outside_focus_is_corrected_or_carried_over_before_adoption_and_resume() {
+    fn select_summary(candidates: &Value) -> Value {
+        let row = candidates["context"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["summary_ref"].is_string())
+            .unwrap();
+        assert_eq!(row["summary_task_refs"].as_array().unwrap().len(), 3);
+        json!({
+            "relation":"continue", "focus":{"kind":"existing","task_ref":row["task_ref"]},
+            "related_task_refs":[], "required_context_refs":[row["ref"]], "unresolved_references":[]
+        })
+    }
+    fn correct_summary(candidates: &Value) -> Value {
+        assert!(
+            candidates["previous_selection"]["validation_error"]
+                .as_str()
+                .unwrap()
+                .contains("summary_task_refs")
+        );
+        let mut decision = select_summary(candidates);
+        let refs = candidates["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["ref"] != decision["focus"]["task_ref"])
+            .map(|row| row["ref"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(refs.len(), 2);
+        decision["related_task_refs"] = json!(refs);
+        decision
+    }
+    for fallback in [false, true] {
+        use ScriptedResponse::{Response, SelectionDecision};
+        let root = TemporaryDirectory::new("summary-task-scope");
+        initialize_project(root.path());
+        let agent = definition(root.path(), None);
+        let mut script = vec![
+            SelectionDecision(select_multiple_objectives),
+            Response(
+                200,
+                text_response(&"Verified both objectives. ".repeat(1000), "prior"),
+            ),
+            Response(
+                200,
+                compaction_summary_response("BOTH-OBJECTIVES", "summary"),
+            ),
+            SelectionDecision(select_summary),
+        ];
+        if fallback {
+            script.extend([
+                SelectionDecision(select_summary),
+                SelectionDecision(select_summary),
+            ]);
+        } else {
+            script.push(SelectionDecision(correct_summary));
+        }
+        script.push(Response(200, text_response("ADOPTED", "continued")));
+        let count = script.len();
+        let server = spawn_scripted_responses_server(script);
+        let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+        let output = run_chat(
+            root.path(),
+            &config,
+            &format!("{MULTI_INPUT}\n/compact\nContinue both.\n/exit\n"),
+            &["--agent", agent.to_str().unwrap()],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("ADOPTED"));
+        let wires = server
+            .requests
+            .try_iter()
+            .map(|raw| request_body(&raw))
+            .collect::<Vec<_>>();
+        server.join();
+        assert_eq!(wires.len(), count);
+        assert!(json_contains_text(wires.last().unwrap(), "BOTH-OBJECTIVES"));
+        let id = session_id(root.path());
+        let events = session_events(root.path(), &id);
+        let selection = events
+            .iter()
+            .rfind(|event| event["event_type"] == "session.task_context_selected")
+            .unwrap();
+        assert_eq!(selection["payload"]["fallback"].is_object(), fallback);
+        assert_eq!(
+            selection["payload"]["decision"]["related_task_refs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let resumed = run_chat(root.path(), &config, "/exit\n", &["--session", &id]);
+        assert!(
+            resumed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&resumed.stderr)
+        );
+    }
 }
 
 #[test]

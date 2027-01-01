@@ -100,6 +100,13 @@ fn selection_fragments(
         }
     };
     if prompt_version == Some(selection_refs::VERSION) {
+        if candidates
+            .context
+            .iter()
+            .any(|row| !row.summary_task_refs.is_empty())
+        {
+            instructions.push_str("\nSelect a summary only when every summary_task_refs entry is the focus or a related task. Omit unrelated summaries. Prefer the summary over repeating the same history.");
+        }
         instructions.push_str("\nPrior task structure is optional. Reuse it or choose a fresh focus and a different interpretation. For a different approach to the same goal, keep its task ref in related_task_refs when switching focus. Preserve applicable operator goals, permissions, constraints and formal acceptance criteria. A change of approach alone never supersedes them.");
         if candidates.context.iter().any(|row| row.is_knowledge()) {
             instructions.push_str(" Select only relevant knowledge: references, including contrary evidence and open questions. Selection proves no claim. The executor can inspect cited sources with context_read.");
@@ -1324,7 +1331,7 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
                     })
                     .flatten(),
                 correction_feedback: boundary.correction_feedback,
-                capacity_breakdown: None,
+                capacity_breakdown: Some(&mut self.rejected_context),
             })?;
         selection.planned_context_hash = candidate.context_fingerprint().to_owned();
         let epoch = selection.provider_session.clone();

@@ -68,20 +68,33 @@ pub(super) async fn execute(
         .map_err(|error| error.to_string())
         .and_then(|project| {
             LocalArtifactStore::for_project(&project)
-                .read_output_range(&args.blob_id, args.offset, args.max_bytes)
+                .read_output_range(
+                    &args.blob_id,
+                    args.offset,
+                    plan.readback_bytes(args.max_bytes),
+                )
                 .map_err(|error| error.to_string())
         });
     match read {
-        Ok((bytes, size)) => ToolExecutionOutcome::succeeded(
-            plan,
-            json!({
-                "blob_id":args.blob_id, "offset":args.offset,
-                "next_offset":args.offset + bytes.len() as u64, "stored_bytes":size,
-                "data_base64":STANDARD.encode(&bytes), "text":String::from_utf8_lossy(&bytes),
-                "text_lossy":std::str::from_utf8(&bytes).is_err(),
-                "has_more":args.offset + (bytes.len() as u64) < size
-            }),
-        ),
+        Ok((bytes, size)) => {
+            // Base64 is unescaped. The simultaneous text view can expand
+            // further for control bytes. Always advance on a non-empty page.
+            let budget = plan
+                .preview_bytes()
+                .saturating_sub(bytes.len().div_ceil(3) * 4);
+            let end = super::output::json_prefix_bytes(&bytes, budget.max(6));
+            let bytes = &bytes[..end];
+            ToolExecutionOutcome::succeeded(
+                plan,
+                json!({
+                    "blob_id":args.blob_id, "offset":args.offset,
+                    "next_offset":args.offset + bytes.len() as u64, "stored_bytes":size,
+                    "data_base64":STANDARD.encode(bytes), "text":String::from_utf8_lossy(bytes),
+                    "text_lossy":std::str::from_utf8(bytes).is_err(),
+                    "has_more":args.offset + (bytes.len() as u64) < size
+                }),
+            )
+        }
         Err(error) => {
             ToolExecutionOutcome::failed(plan, "output_read_failed", json!({"error":error}))
         }
@@ -114,9 +127,9 @@ pub(super) fn spec(registry: &ToolRegistry) -> ToolSpec {
         NAME,
         "1",
         super::description(
-            "reading a retained process-output Blob beyond its preview",
+            "paging process captures or ordered JSON result_blobs",
             "a current file or running Job/PTY output is needed.",
-            "the exact output_captures Blob ID and byte offset; do not rerun a completed command for truncated output.",
+            "the Blob ID and next_offset. Read result_blobs in order. Never rerun commands for truncated output.",
             "a bounded text view and exact base64 bytes; raw capture is not verified evidence.",
             false,
         ),

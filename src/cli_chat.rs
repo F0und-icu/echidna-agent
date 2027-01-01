@@ -19,6 +19,7 @@ macro_rules! console_eprintln {
 }
 
 mod audio;
+mod capacity;
 mod compaction;
 mod compaction_graph;
 mod context;
@@ -337,6 +338,7 @@ pub(crate) async fn run(
         let mut pending_phase = requested_phase.map(ResearchPhaseSelection::operator);
         let mut pending_images: Vec<vision::PendingImage> = Vec::new();
         let mut pending_audio: Vec<crate::domain::artifacts::ArtifactId> = Vec::new();
+        let mut stopped_capacity = None;
         let mut recovery_state = if capacity_required {
             console_println!(
                 "Restored Context exceeds available capacity. Before sending a task, use /context, /compact or /exit."
@@ -760,13 +762,21 @@ pub(crate) async fn run(
                     agent.refresh_current_context(current)?;
                     match agent.fresh_compaction_context_diagnostic()? {
                         Ok(plan) => {
-                            let pressure = compaction::ContextPressure::from_plan(&plan);
+                            let delivery = agent.delivery_input_estimate()?;
+                            let pressure = compaction::ContextPressure::from_plan(&plan, delivery);
                             let report = if recovery_state == recovery::RecoveryState::Ready {
                                 pressure.message()
                             } else {
                                 pressure.estimate()
                             };
                             console_println!("[current refreshed candidate] {report}");
+                            let reading =
+                                crate::app::agent_loop::ContextReading::plan(&plan, delivery);
+                            capacity::emit(
+                                session.session_id.as_str(),
+                                "refreshed",
+                                Some(&reading),
+                            )?;
                         }
                         Err((error, breakdown)) => {
                             let budget = agent.context_budget()?;
@@ -782,24 +792,17 @@ pub(crate) async fn run(
                                 )
                             );
                             if let Some(detail) = breakdown {
-                                let available = detail.fragment_budget.map_or_else(
-                                    || "unavailable: tool schema exceeds B".to_owned(),
-                                    |value| value.to_string(),
+                                capacity::show_components("current candidate", detail);
+                                let reading = crate::app::agent_loop::ContextReading::rejected(
+                                    budget,
+                                    detail,
+                                    &error.into(),
                                 );
-                                console_println!(
-                                    "[current candidate components] tool schema={} tokens; fragment budget after tools={available}; instructions={}, Memory={}, Summary={}, current/protected input={}, History/results={}, Turn updates/results={}, Research/project facts={}; required fragments={}; image items={}, opaque references={}. Component values are local fragment estimates, not Provider token counts; History and updates may contain mixed item kinds.",
-                                    detail.tool_schema_tokens,
-                                    detail.instructions,
-                                    detail.memory,
-                                    detail.summary,
-                                    detail.input,
-                                    detail.history,
-                                    detail.turn_updates,
-                                    detail.project_facts,
-                                    detail.required_fragments,
-                                    detail.images,
-                                    detail.opaque_items
-                                );
+                                capacity::emit(
+                                    session.session_id.as_str(),
+                                    "refreshed",
+                                    reading.as_ref(),
+                                )?;
                             } else {
                                 console_println!(
                                     "[current candidate components] unavailable for this failure."
@@ -808,7 +811,9 @@ pub(crate) async fn run(
                         }
                     }
                 }
-                if recovery_state != recovery::RecoveryState::Ready {
+                if let Some(report) = stopped_capacity {
+                    capacity::show_stopped(report);
+                } else if recovery_state != recovery::RecoveryState::Ready {
                     console_println!(
                         "[original stopped candidate] breakdown unavailable; it was not recorded."
                     );
@@ -817,7 +822,11 @@ pub(crate) async fn run(
                     Some(context) => {
                         console_println!(
                             "[last successful plan] {}",
-                            compaction::ContextPressure::from_plan(context.plan()).estimate()
+                            compaction::ContextPressure::from_plan(
+                                context.plan(),
+                                Some(context.delivery_tokens)
+                            )
+                            .estimate()
                         )
                     }
                     None => console_println!(
@@ -887,8 +896,25 @@ pub(crate) async fn run(
                 let current = session.refresh_context(&mut context_cache, &tools)?;
                 agent.refresh_current_context(current)?;
                 task_context::TaskContextRuntime::new(&session).restore_after_resume(&mut agent)?;
-                if capacity_required && agent.has_task_context() {
-                    capacity_required = agent.fresh_compaction_context_diagnostic()?.is_err();
+                let delivery_stop =
+                    stopped_capacity.is_some_and(|report| report.stage == "delivery");
+                if delivery_stop || (capacity_required && agent.has_task_context()) {
+                    let fresh = agent.fresh_compaction_context_diagnostic()?;
+                    capacity_required = fresh.is_err();
+                    let reading = match fresh {
+                        Ok(plan) => Some(crate::app::agent_loop::ContextReading::plan(&plan, None)),
+                        Err((error, Some(detail))) => {
+                            crate::app::agent_loop::ContextReading::rejected(
+                                agent.context_budget()?,
+                                detail,
+                                &error.into(),
+                            )
+                        }
+                        Err((_, None)) => None,
+                    };
+                    if let Some(reading) = reading {
+                        capacity::emit(session.session_id.as_str(), "refreshed", Some(&reading))?;
+                    }
                 }
                 disposition = resumed;
                 recovery_state = if capacity || capacity_required {
@@ -1155,6 +1181,32 @@ pub(crate) async fn run(
                     task_context::TaskContextRuntime::new(&session)
                         .restore_after_resume(&mut agent)?;
                 }
+                // The completed-Turn handoff may already have summarized this
+                // exact history while the manual command was waiting. An
+                // intervening reload or recovery invalidates that shortcut.
+                if recovery_state == recovery::RecoveryState::Ready
+                    && session.with_projection(|projection, _, _| {
+                        let state = projection.state();
+                        let next = state.next_event_sequence()?.get();
+                        Ok(state.latest_compaction().is_some_and(|last| {
+                            // The CompactionCreated event immediately follows
+                            // its source. Require it to be the latest event.
+                            last.source_event_sequence().get() + 2 == next
+                        }))
+                    })?
+                    && let Some(plan) = agent.fresh_compaction_context_probe()?
+                    && !compaction::ContextPressure::from_plan(&plan, None).should_remind()
+                {
+                    console_println!(
+                        "History already compacted. Current Context is below the pressure threshold. No model request was sent."
+                    );
+                    capacity::emit(
+                        session.session_id.as_str(),
+                        "refreshed",
+                        Some(&crate::app::agent_loop::ContextReading::plan(&plan, None)),
+                    )?;
+                    continue;
+                }
                 let cancellation = AgentCancellation::new();
                 let budget =
                     ModelRequestBudget::new(composition.runtime().model_request_limit_per_turn);
@@ -1359,6 +1411,7 @@ pub(crate) async fn run(
                         let error = vision::follow_up_error(error);
                         if agent.permits_explicit_recovery(&error) {
                             session.validate_stopped_runtime(&agent)?;
+                            stopped_capacity = None;
                             recovery_state = recovery::report_stop(&error, &request_budget);
                             input::reject_pending(&mut pending_input);
                             console_println!(
@@ -1512,6 +1565,7 @@ pub(crate) async fn run(
                         .map_err(ChatError::into_history_checkpoint_agent_loop_error)
                 }
                 ChatDurabilityCheckpoint::ModelDeliveryCommitted {
+                    reading,
                     step_id,
                     previous_step_id,
                     provider_session,
@@ -1565,6 +1619,9 @@ pub(crate) async fn run(
                         manifest.audit_event_id().clone(),
                         provider_session.clone(),
                     )));
+                    capacity::emit(session.session_id.as_str(), "accepted", Some(&reading))
+                        .map_err(ChatError::from)
+                        .map_err(ChatError::into_history_checkpoint_agent_loop_error)?;
                     Ok(())
                 }
                 ChatDurabilityCheckpoint::ExecutionReceipt(outcome) => {
@@ -1694,6 +1751,7 @@ pub(crate) async fn run(
             let mut auto_compacted = false;
             match outcome {
                 Ok(AgentTurnOutcome::Completed { .. }) => {
+                    stopped_capacity = None;
                     if let Some(display) = &display {
                         display.send(DisplayEvent::Turn { state: "completed" })?;
                     }
@@ -1735,13 +1793,22 @@ pub(crate) async fn run(
                     if composition.runtime().auto_compact && !signal_cancellation.is_cancelled() {
                         let current = session.refresh_context(&mut context_cache, &tools)?;
                         agent.refresh_current_context(current)?;
-                        let should_compact = agent.delivery_needs_compaction()?
-                            || match agent.fresh_compaction_context_probe()? {
-                                Some(plan) => {
-                                    compaction::ContextPressure::from_plan(&plan).should_remind()
-                                }
-                                None => true,
-                            };
+                        let should_compact = match agent.fresh_compaction_context_probe()? {
+                            Some(plan) => {
+                                let reading = crate::app::agent_loop::ContextReading::plan(
+                                    &plan,
+                                    agent.delivery_input_estimate()?,
+                                );
+                                capacity::emit(
+                                    session.session_id.as_str(),
+                                    "settled",
+                                    Some(&reading),
+                                )?;
+                                compaction::ContextPressure::from_plan(&plan, reading.delivery)
+                                    .should_remind()
+                            }
+                            None => true,
+                        };
                         if should_compact {
                             if tool_batch_compaction_deferred
                                 || request_budget.remaining() == Some(0)
@@ -1838,14 +1905,33 @@ pub(crate) async fn run(
                         return Err(ChatError::Agent(error));
                     }
                     session.validate_stopped_runtime(&agent)?;
+                    stopped_capacity = if let Some(detail) = agent.rejected_context() {
+                        crate::app::agent_loop::ContextReading::rejected(
+                            agent.context_budget()?,
+                            detail,
+                            &error,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(report) = stopped_capacity {
+                        capacity::show_stopped(report);
+                        capacity::emit(session.session_id.as_str(), "stopped", Some(&report))?;
+                    }
                     recovery_state = recovery::report_stop(&error, &request_budget);
                 }
             }
             if recovery_state == recovery::RecoveryState::Ready {
                 recovery::report_budget(&request_budget);
             }
-            if !auto_compacted && let Some(plan) = agent.last_context_plan() {
-                let pressure = compaction::ContextPressure::from_plan(plan);
+            if !auto_compacted
+                && recovery_state == recovery::RecoveryState::Ready
+                && let Some(context) = agent.last_successful_context()
+            {
+                let pressure = compaction::ContextPressure::from_plan(
+                    context.plan(),
+                    Some(context.delivery_tokens),
+                );
                 if pressure.should_remind() {
                     console_println!("{}", pressure.message());
                 }

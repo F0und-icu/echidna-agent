@@ -96,6 +96,94 @@ fn stop_held_pipe_descendant(project: &TestProject) {
 }
 
 #[tokio::test]
+async fn shared_preview_keeps_both_tool_results_and_the_complete_adapter_bytes() {
+    let project = TestProject::new("shared-budget");
+    let document = "订单 \"A\"\n".repeat(2_500);
+    project.write("draft.txt", &document);
+    let tools = ToolRegistry::for_project(&project.root);
+    let store = Captures::default();
+    let provider = ScriptedProvider::new([
+        vec![
+            ModelEvent::ToolCall {
+                call: tool_call("read", "read_file", json!({"path":"draft.txt"})),
+            },
+            ModelEvent::ToolCall {
+                call: tool_call(
+                    "print",
+                    "run_command",
+                    json!({"argv":["/bin/cat","draft.txt"]}),
+                ),
+            },
+        ],
+        vec![ModelEvent::TextDelta {
+            text: "done".to_owned(),
+        }],
+    ]);
+    let mut agent = AgentLoop::new(&provider, &tools).with_output_store(store.clone());
+    let turn = agent
+        .run_turn(&"a".repeat(306_000), AgentCancellation::new())
+        .await
+        .unwrap();
+    let AgentTurnOutcome::Completed { executions, .. } = turn else {
+        panic!("expected completion")
+    };
+    assert_eq!(executions.len(), 2);
+    assert_eq!(provider.requests().len(), 2);
+    agent.history().ensure_all_tool_calls_paired().unwrap();
+    let paged = &executions[0].result.output;
+    assert_eq!(paged["truncated"], true);
+    let id: BlobId = serde_json::from_value(paged["result_blobs"][0].clone()).unwrap();
+    let bytes = store.read_blob(&id).unwrap();
+    assert!(bytes.starts_with(paged["preview"].as_str().unwrap().as_bytes()));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["content"],
+        document
+    );
+    assert!(serde_json::to_vec(paged).unwrap().len() < bytes.len());
+    let command = &executions[1];
+    assert_eq!(command.result.output["exit_code"], 0);
+    assert_eq!(command.result.output["truncated"], true);
+    assert_eq!(
+        store
+            .read_blob(&command.receipt.output_captures[0].blob_id)
+            .unwrap(),
+        document.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn failed_large_result_publication_cannot_become_a_successful_preview() {
+    let project = TestProject::new("failed-json-publication");
+    project.write("draft.txt", "a".repeat(30_000));
+    let tools = ToolRegistry::for_project(&project.root);
+    let mut provider = provider("read_file", json!({"path":"draft.txt"}));
+    provider.capabilities.context_window = 128_000;
+    let mut agent = AgentLoop::new(&provider, &tools).with_output_store(Captures {
+        fail_on: Some(1),
+        ..Default::default()
+    });
+    let result = agent
+        .run_turn(&"a".repeat(306_000), AgentCancellation::new())
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(AgentLoopError::ToolOutputPublication { ref message }) if message.contains("injected disk failure")
+        ),
+        "expected publication failure, got {:?}",
+        result.err()
+    );
+    assert_eq!(provider.requests().len(), 1);
+    assert!(
+        !agent
+            .history()
+            .items()
+            .iter()
+            .any(|item| matches!(item, ContentItem::ToolResult { .. }))
+    );
+}
+
+#[tokio::test]
 async fn incomplete_direct_command_raw_blobs_match_receipt_and_publication_failure_stays_fatal() {
     let project = TestProject::new("incomplete-direct-capture");
     write_held_pipe_script(&project);

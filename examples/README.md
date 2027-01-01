@@ -78,8 +78,9 @@ route rejects that parameter. Returned summaries are not complete internal reaso
 ## Runtime and context budgets
 
 All six templates show the same current budget defaults. `auto_compact` defaults
-false in the runtime; the Codex template explicitly opts in. Other templates show
-false so enabling it is deliberate. `model_request_limit_per_turn = 0` defaults to
+to true and uses extra model requests under pressure. Explicit false disables
+pressure-triggered handoffs and keeps manual `/compact`. Separately enabled RSI
+retains its own handoff. `model_request_limit_per_turn = 0` defaults to
 unlimited admission. A positive limit is shared by Primary, Vision, RSI,
 compaction and model retries; it is not a context window or Provider usage count.
 

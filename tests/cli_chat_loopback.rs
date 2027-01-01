@@ -510,6 +510,16 @@ fn write_config(directory: &std::path::Path, base_url: &str) -> std::path::PathB
     config
 }
 
+// Keep explicit recovery fixtures on their scripted request sequence.
+fn manual_compaction(config: &std::path::Path) {
+    fs::OpenOptions::new()
+        .append(true)
+        .open(config)
+        .unwrap()
+        .write_all(b"\n[runtime]\nauto_compact = false\n")
+        .unwrap();
+}
+
 fn write_context_window_config(
     directory: &std::path::Path,
     base_url: &str,
@@ -1698,6 +1708,7 @@ fn ec_k4_two_primary_direct_images_keep_order_without_duplicate_history_and_surv
         ),
     ]);
     let config = write_direct_config(root.path(), &initial.base_url);
+    manual_compaction(&config);
     let initial_task = "Compare both attached images in order.";
     let output = run_chat(
         root.path(),
@@ -1770,6 +1781,7 @@ fn ec_k4_two_primary_direct_images_keep_order_without_duplicate_history_and_surv
         ),
     ]);
     let resumed_config = write_direct_config(root.path(), &resumed_server.base_url);
+    manual_compaction(&resumed_config);
     let resumed = run_chat(
         root.path(),
         &resumed_config,
@@ -1973,6 +1985,7 @@ fn f2a_model_view_image_follow_up_runs_secondary_before_the_next_primary_sample(
         ),
     ]);
     let config = write_dual_config(root.path(), &primary.base_url, &vision.base_url);
+    manual_compaction(&config);
     let output = run_chat(
         root.path(),
         &config,
@@ -2962,6 +2975,9 @@ fn synthetic_long_flow_preserves_authoritative_evidence_across_compaction_and_re
         ),
     ]);
     let resumed_config = write_config(root.path(), &resumed_server.base_url);
+    // This fixture counts the exact v2 resume audits. Do not introduce a
+    // second, automatic model handoff after the evidence review.
+    manual_compaction(&resumed_config);
     let resumed = run_chat(
         root.path(),
         &resumed_config,

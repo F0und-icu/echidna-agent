@@ -800,6 +800,52 @@ async fn poll_offsets_wait_for_utf8_boundaries_and_reject_continuation_bytes() {
 }
 
 #[tokio::test]
+async fn job_pages_charge_json_escapes_without_skipping_binary_source_bytes() {
+    let project = TestProject::new("job-escaped-bytes");
+    let tools = ToolRegistry::for_project(&project.root);
+    let bytes = [0x80u8, 0, b'\t', b'\\', b'"', 0x08, 0x0c].repeat(2400);
+    fs::write(project.root.join("bytes"), &bytes).unwrap();
+    let start = tools
+        .execute(plan(
+            &tools,
+            "start",
+            "start_job",
+            json!({"argv":["/bin/cat","bytes"],"timeout_ms":2000}),
+        ))
+        .await
+        .unwrap();
+    let job = start.result.output["job_id"].as_str().unwrap();
+    let first = poll_until_terminal(&tools, job, 0, 0).await;
+    let mut stream = first.result.output["stdout"].clone();
+    assert_eq!(stream["truncated"], true);
+    let mut offset = 0;
+    let mut data = String::new();
+    loop {
+        let next = stream["next_offset"].as_u64().unwrap() as usize;
+        assert!(next > offset);
+        assert_eq!(stream["offset"], offset);
+        assert_eq!(
+            stream["data"],
+            String::from_utf8_lossy(&bytes[offset..next]).as_ref()
+        );
+        data.push_str(stream["data"].as_str().unwrap());
+        let poll = plan(
+            &tools,
+            &format!("page-{next}"),
+            "poll_job",
+            json!({"job_id":job,"stdout_offset":next}),
+        );
+        assert!(stream["data"].to_string().len() <= poll.output_policy.max_bytes / 2 + 2);
+        if next == bytes.len() {
+            break;
+        }
+        offset = next;
+        stream = tools.execute(poll).await.unwrap().result.output["stdout"].clone();
+    }
+    assert_eq!(data, String::from_utf8_lossy(&bytes));
+}
+
+#[tokio::test]
 async fn poll_binary_output_allows_offsets_at_independent_continuation_bytes() {
     let project = TestProject::new("binary-offsets");
     let tools = ToolRegistry::for_project(&project.root);

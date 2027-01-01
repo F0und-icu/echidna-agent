@@ -174,7 +174,8 @@ fn f5_tool_views_show_directory_results_partial_failures_and_bounded_text() {
         format!("LINES_START\n{}HIDDEN_LINES_TAIL", "line\n".repeat(100)),
     )
     .unwrap();
-    let config = write_config(root.path(), &server.base_url);
+    // Exercise display-only truncation with enough room for the complete wire result.
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
     let output = run_chat(root.path(), &config, "inspect fixtures\n/exit\n", &[]);
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(output.status.success(), "{stderr}");

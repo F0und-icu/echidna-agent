@@ -68,8 +68,8 @@ startup_timeout_ms = 60000
 # Shared by primary, vision, compaction, RSI and model transport retries.
 # 0 disables the per-Turn request ceiling and is the default.
 model_request_limit_per_turn = 0
-# Opt in to compaction at durable settled-batch/completed-Turn boundaries.
-auto_compact = false
+# Pressure-triggered summaries use model requests. Set false to disable this trigger.
+auto_compact = true
 # Optional: same primary model's isolated compaction scope only.
 # Omitted inherits primary; set only an effort supported by that service.
 # compaction_reasoning_effort = "high"

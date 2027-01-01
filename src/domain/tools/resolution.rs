@@ -135,6 +135,21 @@ impl ResolvedToolPlan {
         &self.deferred_specs
     }
 
+    /// A deferred read is reachable only when this step can discover it.
+    pub(crate) fn can_read_output(&self) -> bool {
+        let direct = |name| {
+            self.advertised_specs
+                .iter()
+                .any(|spec| spec.name.as_str() == name)
+        };
+        direct("read_output")
+            || (direct("tool_search")
+                && self
+                    .deferred_specs
+                    .iter()
+                    .any(|spec| spec.name.as_str() == "read_output"))
+    }
+
     pub fn resolved_specs(&self) -> &[ToolSpec] {
         &self.resolved_specs
     }

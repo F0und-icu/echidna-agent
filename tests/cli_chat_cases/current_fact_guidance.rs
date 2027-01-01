@@ -87,7 +87,7 @@ fn legacy_zero_history_compaction_restores_latest_tool_batch_on_resume() {
                 text_response("second recovery done", "recovered-second"),
             ),
         ]);
-        let config = write_config(root.path(), &resumed_server.base_url);
+        let config = write_context_window_config(root.path(), &resumed_server.base_url, 272_000);
         let text = fs::read_to_string(&config)
             .unwrap()
             .replace("incremental_input = true", "incremental_input = false");
@@ -485,6 +485,7 @@ fn repeated_compaction_then_process_resume_refreshes_facts_without_reexecuting_c
         Duration::from_secs(60),
     );
     let config = write_config(harness.path(), &server.base_url);
+    manual_compaction(&config);
     // Explicit rules are not dependent on historical README reads or Summary.
     let rules = "Only use the configured report/test commands. Never rerun the once-only marker.";
     fs::write(harness.path().join("rules.md"), rules).unwrap();

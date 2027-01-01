@@ -1378,7 +1378,7 @@ fn peer_index_rebuild_counts_discarded_suffix_scan_and_writes() {
     let peer_path_for_bounds = peer_path.clone();
     let observed = Arc::new(AtomicUsize::new(0));
     let measured = Arc::clone(&observed);
-    let server = paged_server(move |step, wire| {
+    let reply = move |step, wire: &Value| {
         if step == 0 {
             return (
                 new_selection_response(wire, "peer-rebuild-initial-selection"),
@@ -1465,7 +1465,10 @@ fn peer_index_rebuild_counts_discarded_suffix_scan_and_writes() {
             }
             _ => panic!("unexpected peer rebuild request"),
         }
-    });
+    };
+    // The full rebuild after 128 durable appends can exceed the ordinary
+    // loopback wait. The assertions below bound I/O independently of host load.
+    let server = paged_server_with_request_waits(F2A_WAIT, Duration::from_secs(60), reply);
     let config = write_context_window_config(root.path(), &server.base_url, 272_000);
     let output = run_chat(
         root.path(),

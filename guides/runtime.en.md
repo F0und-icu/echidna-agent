@@ -183,7 +183,11 @@ Command Map ignores the Chat switch. The commander may set
 instruction defaults to local context. The choice preserves the Session and
 its running processes.
 
-Automatic compaction remains opt-in with `[runtime] auto_compact = true`. After
+Automatic compaction defaults to on and uses additional model requests.
+Set `auto_compact = false` under `[runtime]` to disable pressure-triggered
+handoffs. Manual `/compact` remains available. If you separately enable
+RSI, adopting an accepted change still requires its own handoff.
+History selection has its own switch. After
 a complete durable tool batch or completed Turn, fresh current context and
 accepted continuation determine pressure. Defaults are 80% of B for evaluation
 and a 50% soft target; required inputs, images and the latest complete tool batch
@@ -207,6 +211,31 @@ the previous derived handoff is retained; this refresh sends no model request.
 
 A failed automatic compaction sample suppresses further
 automatic sampling that Turn, but local capacity evaluation continues.
+
+An active Turn reserves one admission for the next primary request, including
+when a handoff needs several segments or a retry. New summaries ask for the
+original goal, permissions, acceptance criteria, evidence and unresolved
+questions. The model can choose another approach.
+
+Tools in a batch share preview space. The allowance tightens at 60%, 75%,
+85% and 95% of estimated input capacity. Process previews account for JSON
+escaping. Raw captures keep their original limits and byte offsets.
+When `read_output` is available directly or via `tool_search`, large file,
+directory, search and MCP replies can include `truncated`, `preview` and
+ordered `result_blobs`. Page each
+blob with `read_output` using `next_offset`. Join the decoded bytes before
+parsing JSON. A partial read still covers only what the tool returned.
+Without readback the original result remains subject to the final input check.
+
+The selector checks every task covered by a summary before adopting it.
+An unrelated summary follows the existing bounded correction and local
+continuation path. Missing or corrupted source data still fails verification.
+
+Use `/context` to check the rejected input and its deficit. The fragment
+budget already excludes tool definitions. The delivery estimate includes
+retained continuation and overlaps the logical plan. Never add them together.
+Image cost is unknown. Older records may lack these local estimates.
+After a delivery-only rejection, a fresh request may fit after `/resume`.
 
 After a recoverable stop, use `/resume` when prompted. If context recovery is
 already active, inspect the local estimate with `/context` and use `/compact`

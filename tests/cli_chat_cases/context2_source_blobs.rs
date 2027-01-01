@@ -201,19 +201,33 @@ fn legacy_omitted_followup_sources_are_verified_during_adoption_and_replay() {
 }
 
 #[test]
-fn missing_or_corrupt_protected_image_blocks_adoption_and_verified_replay() {
+fn missing_or_corrupt_image_capture_or_result_page_blocks_adoption_and_replay() {
     for stage in [
         "missing-during-sample",
         "corrupt-during-sample",
         "missing-capture-during-sample",
         "after-adoption",
+        "missing-page-during-sample",
+        "corrupt-page-after-adoption",
     ] {
+        let after_adoption = stage.ends_with("after-adoption");
+        let page = stage.contains("page");
         let root = TemporaryDirectory::new(stage);
         initialize_project(root.path());
         let png = png_bytes(12, 9);
         fs::write(root.path().join("original.png"), &png).unwrap();
         fs::write(root.path().join("large.txt"), "payload ".repeat(15_000)).unwrap();
-        let blob_id = format!("{:x}", Sha256::digest(&png));
+        let original = if page {
+            let data = "\0".repeat(100_000);
+            fs::write(root.path().join("control.bin"), &data).unwrap();
+            serde_json::to_vec(&json!({
+                "path":"control.bin", "content":data, "original_bytes":data.len(), "selected_bytes":data.len(),
+                "truncated":false, "start_line":null, "end_line":null
+            })).unwrap()
+        } else {
+            png
+        };
+        let blob_id = format!("{:x}", Sha256::digest(&original));
         let blob = root
             .path()
             .join(".echidna/artifacts/blobs/sha256")
@@ -245,6 +259,7 @@ project = "none"
 memory = "none"
 [tools]
 read_file = "direct"
+read_output = "direct"
 "#,
         )
         .unwrap();
@@ -256,7 +271,7 @@ read_file = "direct"
         let changed_blob = blob.clone();
         let fixture_root = root.path().to_path_buf();
         let thread = thread::spawn(move || {
-            let count = if stage == "after-adoption" { 6 } else { 5 };
+            let count = if after_adoption { 6 } else { 5 };
             for index in 0..count {
                 let mut socket =
                     f3_context::accept_before_deadline(&listener, "source Blob request");
@@ -280,7 +295,9 @@ read_file = "direct"
                         "expected a tool-free handoff"
                     );
                     match stage {
-                        "missing-during-sample" => fs::remove_file(&changed_blob).unwrap(),
+                        "missing-during-sample" | "missing-page-during-sample" => {
+                            fs::remove_file(&changed_blob).unwrap()
+                        }
                         "corrupt-during-sample" => {
                             fs::write(&changed_blob, b"corrupt source").unwrap()
                         }
@@ -310,7 +327,7 @@ read_file = "direct"
                     0..=2 => m4_long_flow_tool_response(
                         &format!("read-{index}"),
                         "read_file",
-                        json!({"path":"large.txt"}),
+                        json!({"path":if page && index == 2 {"control.bin"} else {"large.txt"}}),
                         &format!("read-response-{index}"),
                     ),
                     3 => compaction_summary_response(
@@ -323,11 +340,15 @@ read_file = "direct"
             }
         });
         let config = write_direct_config(root.path(), &url);
+        // Three reads cross 40% of the usable 272K window. The last
+        // result may be an escaped JSON page rather than inline text.
+        let fixture = fs::read_to_string(&config)
+            .unwrap()
+            .replace("context_window = 32768", "context_window = 272000");
         fs::write(
             &config,
             format!(
-                "{}\n[runtime]\nauto_compact = true\n",
-                fs::read_to_string(&config).unwrap()
+                "{fixture}\n[runtime]\nauto_compact = true\n[runtime.context_budget]\npressure_bps = 4000\ntarget_bps = 2500\n"
             ),
         )
         .unwrap();
@@ -339,7 +360,7 @@ read_file = "direct"
         );
         thread.join().unwrap();
         let wires = requests.try_iter().collect::<Vec<_>>();
-        assert_eq!(wires.len(), if stage == "after-adoption" { 6 } else { 5 });
+        assert_eq!(wires.len(), if after_adoption { 6 } else { 5 });
         super::task_context::selector_candidates(&wires[0]);
         let id = session_id(root.path());
         let events = session_events(root.path(), &id);
@@ -347,13 +368,14 @@ read_file = "direct"
             .iter()
             .filter(|event| event["event_type"] == "session.compaction_created")
             .count();
-        if stage == "after-adoption" {
+        if after_adoption {
             assert!(
                 output.status.success(),
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
             assert_eq!(compactions, 1);
+            assert_eq!(fs::read(&blob).unwrap(), original);
             fs::write(&blob, b"corrupt after successful adoption").unwrap();
             let resumed = run_chat(root.path(), &config, "/exit\n", &["--resume", "latest"]);
             assert!(!resumed.status.success());
@@ -383,7 +405,7 @@ read_file = "direct"
                 .count(),
             3
         );
-        fs::write(blob, &png).unwrap();
+        fs::write(blob, &original).unwrap();
         let state = reduced_session(&Project::discover(root.path()).unwrap(), &id);
         assert_eq!(state.history().ensure_all_tool_calls_paired(), Ok(()));
         assert_eq!(

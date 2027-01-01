@@ -115,6 +115,7 @@ pub(crate) use task_context::{TaskCompileCapture, TaskContextCapture, TaskMemory
 pub use task_context::{TaskContextSelected, TaskSelectionSample};
 
 pub(crate) use compaction::VerifiedCompactionGraph;
+pub(crate) use compaction::node_template_hash;
 pub(crate) use compaction::{CapturedFragment, capture_fragments, restore_fragments};
 pub(crate) use compaction::{
     CompactionContextCapture, CompactionSourceEntry, CompactionSourceNode,
@@ -125,7 +126,6 @@ pub use compaction::{
     ResearchStreamIdentity, SessionCompaction, SessionSummary, SessionSummaryDraft,
 };
 pub(crate) use compaction::{SessionSourceIdentity, TaskCompactionValidationFacts};
-pub(crate) use compaction::{compaction_instructions, node_template_hash};
 
 /// A read-only projection of one existing Receipt fact. It deliberately
 /// retains the original Event identity instead of introducing another Receipt

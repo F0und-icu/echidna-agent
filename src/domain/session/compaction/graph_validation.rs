@@ -91,19 +91,21 @@ impl CompactionSourcePlan {
             String,
             (ModelInputIR, crate::domain::context::ContextDeliveryMap),
         >,
-        capabilities: &crate::domain::model::ModelCapabilities,
-        task_fragments: Option<&[crate::domain::context::ContextFragment]>,
-        reference_limit: usize,
+        capture: &super::CompactionContextCapture,
         prior_graph: Option<&VerifiedCompactionGraph>,
     ) -> Result<VerifiedCompactionGraph, SessionError> {
-        if self.task_selection_event().is_some() != task_fragments.is_some() {
+        if self.task_selection_event().is_some() != capture.is_task_scoped() {
             return Err(invalid_task(
                 "task Compaction fragment proof is absent or unexpected",
             ));
         }
+        let task_fragments = self
+            .task_selection_event()
+            .map(|_| capture.fragments())
+            .transpose()?;
         let expected_capabilities =
             crate::domain::request_audit::RequestAuditCapabilityMapping::from_capabilities(
-                capabilities,
+                &capture.capabilities,
             )
             .map_err(|error| invalid_task(error.to_string()))?;
         let plan_bytes =
@@ -203,8 +205,9 @@ impl CompactionSourcePlan {
                 || audit.provider_session() != Some(sample.provider_session())
                 || proof.audit_event_id() != sample.audit_event_id()
                 || !proof.input().tool_specs.is_empty()
-                || expected_inputs.get(&node.id)
-                    != Some(&(proof.input().clone(), proof.delivery_map().clone()))
+                || expected_inputs.get(&node.id).is_none_or(|(input, map)| {
+                    input != proof.input() || map != proof.delivery_map()
+                })
                 || audit.full_context_delivery_map() != Some(proof.delivery_map())
             {
                 return Err(invalid_task(
@@ -245,7 +248,7 @@ impl CompactionSourcePlan {
             };
             let actual_template =
                 super::node_template_hash(proof.input(), proof.delivery_map(), source_text)?;
-            if proof.input().instructions != super::compaction_instructions(node.output_limit)
+            if proof.input().instructions != capture.instructions(node.output_limit)
                 || node.template_hash.as_deref() != Some(actual_template.as_str())
             {
                 return Err(invalid_task(
@@ -269,7 +272,7 @@ impl CompactionSourcePlan {
                     }
                     continue;
                 }
-                if let Some(fragments) = task_fragments {
+                if let Some(fragments) = &task_fragments {
                     let exact = fragments.iter().any(|fragment| {
                         let ContextFragmentContent::ContentItems { items } = fragment.content()
                         else {
@@ -478,7 +481,7 @@ impl CompactionSourcePlan {
             task_receipt_refs,
             task_artifact_refs,
             proof6,
-            reference_limit,
+            reference_limit: capture.reference_limit,
             reference_source: match (proof6, replay) {
                 (false, _) => None,
                 (true, Some((_, hashes))) => Some(

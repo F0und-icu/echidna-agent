@@ -47,7 +47,7 @@ impl Default for RuntimeSettings {
         Self {
             model_request_limit_per_turn:
                 crate::app::model_request_budget::DEFAULT_MODEL_REQUEST_LIMIT,
-            auto_compact: false,
+            auto_compact: true,
             task_selection: None,
             compaction_reasoning_effort: None,
             task_selection_reasoning_effort: None,

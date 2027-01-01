@@ -65,6 +65,9 @@ fn dedupe_results_survive_interruption_before_history_for_same_batch_and_later_t
         let expected_requests = expected_requests + if later_turn { 2 } else { 1 };
         let server = task_context::spawn_scripted_responses_server(steps);
         let config = write_config(root.path(), &server.base_url);
+        // The interruption under test is before the reused result enters
+        // History. Preserve it until the deliberate /compact after resume.
+        manual_compaction(&config);
         let input = if later_turn {
             "/phase experiment\nLaunch first.\nLaunch the same job.\n/exit\n"
         } else {
@@ -141,6 +144,7 @@ fn dedupe_results_survive_interruption_before_history_for_same_batch_and_later_t
             ),
         ]);
         let resumed_config = write_config(root.path(), &resumed_server.base_url);
+        manual_compaction(&resumed_config);
         let resumed = run_chat(
             root.path(),
             &resumed_config,

@@ -96,7 +96,7 @@ impl TaskDeliveryReplay {
             .as_ref()
             .and_then(|prior| prior.step_id.rsplit_once(":step:"))
             .map(|(turn, _)| turn);
-        let (mut candidate, mut candidate_map, mut snapshot, assessment) =
+        let (mut candidate, mut candidate_map, mut snapshot, assessment, _) =
             context_state::choose_delivery(DeliveryChoiceInput {
                 state_diff: StateDiffDeliveryInput {
                     correction_feedback: &sources.correction_feedback,

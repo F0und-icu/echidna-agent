@@ -23,6 +23,19 @@ fn unlimited_budget_counts_primary_and_vision_without_a_finite_replacement_cap()
 }
 
 #[test]
+fn handoff_retry_preserves_remaining_nodes_and_the_next_primary_admission() {
+    let budget = ModelRequestBudget::new(4);
+    let primary = ProviderSessionRole::Primary;
+    budget.admit(ProviderSessionRole::Vision).unwrap();
+    budget.admit_reserving(primary, 2).unwrap();
+    assert_eq!(budget.admit_reserving(primary, 2), Err(4));
+    budget.admit_reserving(primary, 1).unwrap();
+    assert_eq!(budget.admit_reserving(primary, 1), Err(4));
+    budget.admit(primary).unwrap();
+    assert_eq!(budget.counts().total(), 4);
+}
+
+#[test]
 fn positive_budgets_keep_exact_shared_exhaustion_and_counts() {
     for limit in [1, 32, 10_000] {
         let budget = ModelRequestBudget::new(limit);

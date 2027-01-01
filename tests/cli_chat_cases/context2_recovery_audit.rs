@@ -178,6 +178,8 @@ fn unaccepted_initial_vision_survives_failed_and_successful_compaction() {
         } else {
             write_direct_config(harness.path(), &primary.base_url)
         };
+        // Only request a handoff after cutting the second acceptance below.
+        manual_compaction(&config);
         let first = run_chat(
             root.path(),
             &config,

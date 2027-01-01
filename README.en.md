@@ -179,7 +179,7 @@ Each session binds one agent definition and runs one AgentLoop. When the model r
 A single conversation can move from a migration note to test coverage and back to the original draft. Echidna keeps the session history and selects material for each input.
 
 - **Return to earlier work.** By default, local retrieval finds candidates and a separate request to the primary model identifies relevant history. Set `task_selection = false` under `[runtime]` to skip the extra request. Web saves its **Context** setting per chat.
-- **Check available space.** Use `/context` for a local budget estimate. `/compact` asks the model to produce a handoff and uses model quota.
+- **Check available space.** Use `/context` to compare current estimates with the last successful plan and a rejected input. Automatic handoffs at high pressure use model quota. Set `auto_compact = false` to turn off this trigger. Manual `/compact` stays available.
 - **Recover after a stop.** When a turn stops in a recoverable state, use `/resume` inside Chat to rebuild the model session. After leaving the CLI, use `chat --resume latest` or specify a session ID.
 
 [How context is selected](guides/task-context.en.md) · [Compaction and budgets](guides/runtime.en.md#compaction-and-request-budgets) · [Session exports](guides/runtime.en.md#exports-and-diagnostics)

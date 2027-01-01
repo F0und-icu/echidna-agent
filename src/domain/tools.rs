@@ -30,6 +30,15 @@ pub(crate) use resource::scheduling_conflicts;
 
 pub(crate) const MAX_COMMANDS: usize = 32;
 
+/// These tools return a complete JSON value without a process capture or a
+/// cursor. Large values can be paged from the existing output Blob store.
+pub(crate) fn supports_result_preview(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "read_files" | "search_files" | "list_files"
+    ) || name.starts_with("mcp__")
+}
+
 macro_rules! string_id {
     ($name:ident) => {
         #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -268,6 +277,10 @@ pub struct ToolExecutionPlan {
     pub cache_policy: ToolCachePolicy,
     pub timeout_ms: u64,
     pub output_policy: ToolOutputPolicy,
+    /// Execution-local ceiling. The immutable catalog maximum remains part
+    /// of the advertised plan, including for a smaller preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview_bytes: Option<usize>,
     pub input_fingerprint: String,
     /// A Tool-owned stable description of every mutable read dependency. It
     /// is absent unless the adapter can prove a result-cache hit is safe.
@@ -370,6 +383,7 @@ impl ToolExecutionPlan {
             cache_policy: spec.cache_policy,
             timeout_ms: spec.timeout_ms,
             output_policy: spec.output_policy,
+            preview_bytes: None,
             input_fingerprint,
             cache_resource_fingerprint: None,
             resolved_tool_plan_fingerprint: None,
@@ -414,6 +428,35 @@ impl ToolExecutionPlan {
         &self.deferred_tool_specs
     }
 
+    pub(crate) fn bound_preview(&mut self, bytes: usize) -> Result<(), ToolContractError> {
+        if bytes < self.output_policy.max_bytes
+            && matches!(
+                self.call.name.as_str(),
+                "run_command"
+                    | "run_commands"
+                    | "input_pty"
+                    | "poll_pty"
+                    | "poll_job"
+                    | "read_output"
+            )
+        {
+            self.preview_bytes = Some(bytes);
+            self.plan_fingerprint = fingerprint(&PlanFingerprintInput::from(&*self))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn preview_bytes(&self) -> usize {
+        self.preview_bytes.unwrap_or(self.output_policy.max_bytes)
+    }
+
+    pub(crate) fn readback_bytes(&self, requested: usize) -> usize {
+        // A paged read returns both text and base64. Only a tighter batch
+        // allowance should shorten a read admitted by the readback policy.
+        self.preview_bytes
+            .map_or(requested, |limit| requested.min((limit / 3).max(1)))
+    }
+
     fn matches_spec(&self, spec: &ToolSpec) -> bool {
         self.call.name == spec.name
             && self.tool_version == spec.version
@@ -442,6 +485,8 @@ struct PlanFingerprintInput<'a> {
     cache_policy: ToolCachePolicy,
     timeout_ms: u64,
     output_policy: ToolOutputPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_bytes: Option<usize>,
     input_fingerprint: &'a str,
     cache_resource_fingerprint: Option<&'a str>,
     resolved_tool_plan_fingerprint: Option<&'a ResolvedToolPlanFingerprint>,
@@ -463,6 +508,7 @@ impl<'a> From<&'a ToolExecutionPlan> for PlanFingerprintInput<'a> {
             cache_policy: plan.cache_policy,
             timeout_ms: plan.timeout_ms,
             output_policy: plan.output_policy,
+            preview_bytes: plan.preview_bytes,
             input_fingerprint: &plan.input_fingerprint,
             cache_resource_fingerprint: plan.cache_resource_fingerprint.as_deref(),
             resolved_tool_plan_fingerprint: plan.resolved_tool_plan_fingerprint.as_ref(),

@@ -656,12 +656,12 @@ fn immediate_reload_compaction_budgets_the_new_instruction_binding() {
         ),
     ]);
     let config = write_context_window_config(root.path(), &server.base_url, 8192);
-    // This fixture tests retention under the revised definition rather than
-    // the default 50% soft target, which legitimately discards older prose.
+    // The only scripted handoff must follow the reload. Preserve the older
+    // prose until the revised definition can budget it explicitly.
     let configured = fs::read_to_string(&config).unwrap();
     fs::write(
         &config,
-        format!("{configured}\n[runtime.context_budget]\ntarget_bps = 8000\n"),
+        format!("{configured}\n[runtime]\nauto_compact = false\n[runtime.context_budget]\ntarget_bps = 8000\n"),
     )
     .unwrap();
     let input = format!(

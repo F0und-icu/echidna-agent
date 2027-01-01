@@ -632,7 +632,7 @@ async fn model_handoff_is_tool_free_isolated_bounded_and_does_not_replace_operat
         let capture = agent.capture_compaction_context(&provider, 1).unwrap();
         let plan = crate::legacy_v5_fixture::sample_plan(&source, 4000);
         let mut audit_count = 0;
-        let output = agent.sample_compaction(CompactionSampleInput { provider: &provider, agent_model_profile: None, source:&source, source_data:"recent actual source items".to_owned(), current_goal:"ORIGINAL-OPERATOR-GOAL".to_owned(), references:vec![EventId::new("event-1")], byte_limit:8192, request_budget:&budget, cancellation:AgentCancellation::new(), audit_context:&audit, graph: crate::app::agent_loop::CompactionGraphSample { capture: &capture, plan: &plan, plan_blob_id: crate::domain::artifacts::BlobId::new("a".repeat(64)).unwrap(), node_id: "root" } }, &mut |_attempt| { audit_count +=1; Ok(EventId::new("summary-audit")) }).await;
+        let output = agent.sample_compaction(CompactionSampleInput { provider: &provider, agent_model_profile: None, source:&source, source_data:"recent actual source items".to_owned(), current_goal:"ORIGINAL-OPERATOR-GOAL".to_owned(), references:vec![EventId::new("event-1")], byte_limit:8192, request_budget:&budget, reserve_requests:0, cancellation:AgentCancellation::new(), audit_context:&audit, graph: crate::app::agent_loop::CompactionGraphSample { capture: &capture, plan: &plan, plan_blob_id: crate::domain::artifacts::BlobId::new("a".repeat(64)).unwrap(), node_id: "root" } }, &mut |_attempt| { audit_count +=1; Ok(EventId::new("summary-audit")) }).await;
         assert_eq!(output.is_ok(), accepted);
         if let Ok(output) = output { assert_eq!(output.sample.narrative().current_goal(), "ORIGINAL-OPERATOR-GOAL"); }
         assert_eq!(audit_count, attempts);
@@ -699,6 +699,7 @@ async fn handoff_minimum_output_is_checked_before_admission_and_audit() {
                     references: vec![EventId::new("event-1")],
                     byte_limit: 8192,
                     request_budget: &budget,
+                    reserve_requests: 0,
                     cancellation: AgentCancellation::new(),
                     audit_context: &audit,
                     graph: crate::app::agent_loop::CompactionGraphSample {
@@ -855,6 +856,7 @@ async fn oversized_handoff_regenerates_once_with_shared_attempts_and_parent_isol
                     references: vec![EventId::new("event-1")],
                     byte_limit: 8192,
                     request_budget: &budget,
+                    reserve_requests: 0,
                     cancellation: AgentCancellation::new(),
                     audit_context: &audit,
                     graph: crate::app::agent_loop::CompactionGraphSample {
@@ -1004,6 +1006,7 @@ async fn cancelled_or_exhausted_summary_never_audits_or_dispatches() {
                     references: vec![EventId::new("event-1")],
                     byte_limit: 8192,
                     request_budget: &budget,
+                    reserve_requests: 0,
                     cancellation,
                     audit_context: &audit,
                     graph: crate::app::agent_loop::CompactionGraphSample {
@@ -1148,6 +1151,7 @@ async fn audit_append_failure_stops_summary_before_dispatch_without_replacing_pa
                 references: vec![EventId::new("event-1")],
                 byte_limit: 8192,
                 request_budget: &budget,
+                reserve_requests: 0,
                 cancellation: AgentCancellation::new(),
                 audit_context: &audit,
                 graph: crate::app::agent_loop::CompactionGraphSample {

@@ -619,6 +619,41 @@ async fn resize_reaches_the_interactive_child() {
 }
 
 #[tokio::test]
+async fn escaped_terminal_output_keeps_a_source_byte_cursor_between_polls() {
+    let project = TestProject::new("pty-escaped-output");
+    let tools = ToolRegistry::for_project(&project.root);
+    let bytes = "\0界".repeat(4500);
+    fs::write(project.root.join("bytes"), &bytes).unwrap();
+    let start = tools
+        .execute(plan(
+            &tools,
+            "start",
+            "start_pty",
+            json!({"argv":["/bin/cat","bytes"]}),
+        ))
+        .await
+        .unwrap();
+    let id = start.result.output["pty_session_id"].as_str().unwrap();
+    let first = poll_until_terminal(&tools, id, 0).await;
+    let output = &first.result.output["output"];
+    let next = output["next_offset"].as_u64().unwrap() as usize;
+    assert_eq!(output["truncated"], true);
+    assert_eq!(output["data"], &bytes[..next]);
+    let poll = plan(
+        &tools,
+        "tail",
+        "poll_pty",
+        json!({"pty_session_id":id,"offset":next}),
+    );
+    assert!(output["data"].to_string().len() <= poll.output_policy.max_bytes + 2);
+    let last = tools.execute(poll).await.unwrap();
+    let tail = &last.result.output["output"];
+    assert_eq!(tail["offset"], next);
+    assert_eq!(tail["next_offset"], bytes.len());
+    assert_eq!(tail["data"], &bytes[next..]);
+}
+
+#[tokio::test]
 async fn poll_preserves_utf8_boundaries_and_binary_byte_offsets() {
     let project = TestProject::new("offsets");
     let tools = ToolRegistry::for_project(&project.root);

@@ -96,9 +96,9 @@ pub(in crate::adapters::tools) async fn execute_poll(
         )
     };
     let stdout = lock_captured_output(&snapshot.1)
-        .slice_after_offset(arguments.stdout_offset, plan.output_policy.max_bytes / 2);
+        .slice_after_offset(arguments.stdout_offset, plan.preview_bytes() / 2);
     let stderr = lock_captured_output(&snapshot.2)
-        .slice_after_offset(arguments.stderr_offset, plan.output_policy.max_bytes / 2);
+        .slice_after_offset(arguments.stderr_offset, plan.preview_bytes() / 2);
     let (stdout, stderr) = match (stdout, stderr) {
         (Ok(stdout), Ok(stderr)) => (stdout, stderr),
         (stdout, stderr) => {

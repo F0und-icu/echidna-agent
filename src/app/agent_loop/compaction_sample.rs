@@ -21,6 +21,7 @@ pub(crate) struct CompactionSampleInput<'a> {
     pub(crate) references: Vec<EventId>,
     pub(crate) byte_limit: usize,
     pub(crate) request_budget: &'a ModelRequestBudget,
+    pub(crate) reserve_requests: usize,
     pub(crate) cancellation: AgentCancellation,
     pub(crate) audit_context: &'a RequestAuditRunContext,
     pub(crate) graph: CompactionGraphSample<'a>,
@@ -141,7 +142,7 @@ pub(crate) fn compile_captured_compaction_source(
             ContextFragmentPriority::Required,
             FragmentCachePolicy::ContentAddressed,
             ContextFragmentContent::Instructions {
-                text: crate::domain::session::compaction_instructions(output_limit),
+                text: capture.instructions(output_limit),
             },
         )?,
         ContextFragment::new(
@@ -264,7 +265,7 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
             || {
                 input
                     .request_budget
-                    .admit(ProviderSessionRole::Primary)
+                    .admit_reserving(ProviderSessionRole::Primary, input.reserve_requests)
                     .map_err(|limit| AgentLoopError::ModelRequestLimit { limit })?;
                 bytes.set(0);
                 final_audit = Some(record_attempt(attempt.clone())?);

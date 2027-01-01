@@ -418,6 +418,9 @@ impl ToolRegistry {
             );
         }
         builtin_spec.output_policy.max_bytes = self.window_policy().tool_output_bytes();
+        if crate::domain::tools::supports_result_preview(name.as_str()) {
+            builtin_spec.output_schema = paged_result_schema(builtin_spec.output_schema);
+        }
         debug_assert_eq!(&builtin_spec.name, name);
         builtin_spec
     }
@@ -867,6 +870,16 @@ impl BuiltinTool {
             }
         })
     }
+}
+
+fn paged_result_schema(full: Value) -> Value {
+    serde_json::json!({"oneOf":[full, {
+        "type":"object","properties":{
+            "truncated":{"const":true},"preview":{"type":"string"},
+            "read_with":{"const":"read_output"},
+            "result_blobs":{"type":"array","minItems":1,"items":{"type":"string","pattern":"^[0-9a-f]{64}$"}}
+        },"required":["truncated","preview","read_with","result_blobs"],"additionalProperties":false
+    }]})
 }
 
 #[allow(clippy::too_many_arguments)]

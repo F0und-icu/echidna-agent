@@ -46,6 +46,7 @@ fn translate(value: &mut Value, refs: &BTreeMap<&str, &str>) {
                     | "supersedes" => replace(value, refs),
                     "required_context_refs"
                     | "related_task_refs"
+                    | "summary_task_refs"
                     | "expansion_references"
                     | "source_event_refs" => {
                         for item in value.as_array_mut().expect("typed reference list") {

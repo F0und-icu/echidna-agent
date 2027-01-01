@@ -195,9 +195,22 @@ fn clerk_equivalent_keeps_original_tools_large_mcp_mirrors_and_image_across_comp
         })
         .collect::<Vec<_>>();
     assert_eq!(results.len(), 5);
-    for result in results {
+    for result in &results[..4] {
         assert_eq!(result.output["mcp_result"], mirror);
     }
+    // The fifth mirrored envelope crosses the shared preview allowance.
+    // The same bytes remain readable after adoption without polling again.
+    let encoded = serde_json::to_vec(&json!({"mcp_result":mirror})).unwrap();
+    let id = format!("{:x}", Sha256::digest(&encoded));
+    let page = &results[4].output;
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["result_blobs"], json!([id]));
+    let preview = page["preview"].as_str().unwrap();
+    assert!(!preview.is_empty() && encoded.starts_with(preview.as_bytes()));
+    assert_eq!(
+        fs::read(root.path().join(".echidna/artifacts/blobs/sha256").join(id)).unwrap(),
+        encoded
+    );
     assert_eq!(
         state
             .latest_compaction()

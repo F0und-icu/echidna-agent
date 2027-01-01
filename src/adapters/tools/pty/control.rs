@@ -159,7 +159,7 @@ async fn observe(
         // write window once, rather than copying output on every wake.
         if finished || written.is_none() {
             let output = lock_captured_output(&snapshot.1)
-                .slice_after_offset(arguments.offset, plan.output_policy.max_bytes);
+                .slice_after_offset(arguments.offset, plan.preview_bytes());
             if finished
                 || !matches!(&output, Ok(data) if data.data.is_empty() && data.read_error.is_none())
             {

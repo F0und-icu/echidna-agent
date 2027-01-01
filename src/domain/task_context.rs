@@ -100,6 +100,9 @@ pub(crate) struct ContextCandidate {
     pub(crate) memory_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) summary_ref: Option<String>,
+    /// The excerpt may stop before the scope. Keep the complete set typed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) summary_task_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) source_origin: Option<crate::domain::context::ContextOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -345,10 +348,18 @@ impl SelectionCandidates {
         }
         // Expansion/correction must not mask invalid ranges, scopes or authority.
         decision.validate_references(&self.input.reference, &tasks, &context)?;
-        match incomplete_core {
-            Some(error) => Err(error),
-            None => Ok(()),
+        if let Some(error) = incomplete_core {
+            return Err(error);
         }
+        for row in &self.context {
+            if !row.summary_task_refs.is_empty()
+                && decision.required_context_refs.contains(&row.reference)
+                && !decision.covers_tasks(&current_task, &row.summary_task_refs)
+            {
+                return Err(TaskSelectionError::SummaryOutsideScope);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -409,6 +420,12 @@ pub(crate) struct TaskSelectionDecision {
 }
 
 impl TaskSelectionDecision {
+    pub(crate) fn covers_tasks(&self, focus: &str, tasks: &[String]) -> bool {
+        tasks
+            .iter()
+            .all(|id| id == focus || self.related_task_refs.contains(id))
+    }
+
     pub(crate) fn validate_references(
         &self,
         input_ref: &str,
@@ -461,6 +478,10 @@ fn require_known(
 pub(crate) enum TaskSelectionError {
     #[error("task selection focus does not match its relation or supplied candidates")]
     InvalidFocus,
+    #[error(
+        "selected summary is outside the task scope: include all its summary_task_refs in focus or related_task_refs, or omit the summary"
+    )]
+    SummaryOutsideScope,
     #[error("task selection references unknown candidate `{reference}` in {field}")]
     UnknownReference {
         reference: String,

@@ -28,6 +28,7 @@ impl super::DurableChatSession {
         selection_event: Option<&EventId>,
         byte_limit: usize,
         output_limit: usize,
+        reserve_continuation: bool,
     ) -> Result<crate::domain::session::VerifiedCompactionGraph, ChatError> {
         let max_id = super::event_id(
             self.project.project_id(),
@@ -49,7 +50,7 @@ impl super::DurableChatSession {
         )
         .await?;
         if let Some(remaining) = request.budget.remaining()
-            && remaining < plan.nodes().len()
+            && remaining < plan.nodes().len() + usize::from(reserve_continuation)
         {
             return Err(AgentLoopError::ModelRequestLimit {
                 limit: request
@@ -74,7 +75,7 @@ impl super::DurableChatSession {
         let mut expected_inputs = BTreeMap::new();
         let mut accepted_audits = Vec::new();
         let mut root = None;
-        for node in plan.nodes() {
+        for (index, node) in plan.nodes().iter().enumerate() {
             if request.cancellation.is_cancelled() {
                 return Err(AgentLoopError::CompactionCancelled.into());
             }
@@ -96,7 +97,7 @@ impl super::DurableChatSession {
             if node.template_hash.as_deref()
                 != Some(
                     crate::domain::session::node_template_hash(
-                        &expected.model_input(),
+                        expected.model_input_ref(),
                         expected.delivery_map(),
                         &source_data,
                     )?
@@ -133,6 +134,8 @@ impl super::DurableChatSession {
                         references: references.to_vec(),
                         byte_limit,
                         request_budget: request.budget,
+                        reserve_requests: plan.nodes().len() - index - 1
+                            + usize::from(reserve_continuation),
                         cancellation: request.cancellation.clone(),
                         audit_context: request.audit,
                         graph: crate::app::agent_loop::CompactionGraphSample {
@@ -247,10 +250,6 @@ impl super::DurableChatSession {
                     })?;
                 proofs.insert(audit_id.clone(), proof);
             }
-            let task_fragments = plan
-                .task_selection_event()
-                .map(|_| capture.fragments())
-                .transpose()?;
             let graph = plan.verify_model_node_audits(
                 &blob_id,
                 contents,
@@ -259,9 +258,7 @@ impl super::DurableChatSession {
                 None,
                 &proofs,
                 &expected_inputs,
-                &capture.capabilities,
-                task_fragments.as_deref(),
-                capture.reference_limit,
+                capture,
                 projection
                     .state()
                     .latest_compaction()

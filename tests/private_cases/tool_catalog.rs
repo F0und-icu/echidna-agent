@@ -44,12 +44,30 @@ fn complete_catalogs_preserve_tool_membership_and_current_policy_contracts() {
     }
     let historical: BTreeMap<String, Value> =
         serde_json::from_str(include_str!("../fixtures/tools/catalog-baseline.json")).unwrap();
-    let expected: BTreeMap<String, Value> =
+    let prior: BTreeMap<String, Value> =
         serde_json::from_str(include_str!("../fixtures/tools/catalog-pty-input.json")).unwrap();
+    let expected: BTreeMap<String, Value> =
+        serde_json::from_str(include_str!("../fixtures/tools/catalog-result-pages.json")).unwrap();
     let actual: BTreeMap<String, Value> = cases
         .into_iter()
         .map(|(label, registry)| {
             let catalog = registry.catalog();
+            // Only the paged reply schemas and readback guidance may differ.
+            let mut old = catalog.clone();
+            for spec in &mut old {
+                match spec.name.as_str() {
+                    "read_file" | "read_files" | "list_files" | "search_files" => {
+                        spec.output_schema = spec.output_schema["oneOf"][0].take();
+                    }
+                    "read_output" => {
+                        spec.description = spec.description
+                            .replace("paging process captures or ordered JSON result_blobs", "reading a retained process-output Blob beyond its preview")
+                            .replace("the Blob ID and next_offset. Read result_blobs in order. Never rerun commands for truncated output.", "the exact output_captures Blob ID and byte offset; do not rerun a completed command for truncated output.");
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(format!("{:x}", Sha256::digest(serde_json::to_vec(&old).unwrap())), prior[&label]["sha256"], "historical contract for {label}");
             let bytes = serde_json::to_vec(&catalog).unwrap();
             (
                 label,
@@ -74,6 +92,22 @@ fn complete_catalogs_preserve_tool_membership_and_current_policy_contracts() {
         "CURRENT_CATALOG_JSON={}",
         serde_json::to_string(&actual).unwrap()
     );
+}
+
+#[test]
+fn deferred_result_readback_needs_direct_search_in_the_resolved_plan() {
+    use crate::domain::tools::{ToolExposure, ToolExposurePlan, ToolName};
+    let registry = ToolRegistry::for_project("/fixture/catalog");
+    let plan = registry
+        .resolve_tool_plan(
+            &ToolExposurePlan::new([
+                (ToolName::new("read_output"), ToolExposure::Deferred),
+                (ToolName::new("tool_search"), ToolExposure::Hidden),
+            ]),
+            &Default::default(),
+        )
+        .unwrap();
+    assert!(!plan.can_read_output());
 }
 
 #[test]

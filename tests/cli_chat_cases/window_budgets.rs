@@ -370,6 +370,253 @@ fn configured_core_storage_limit_is_shared_by_schema_write_and_context_loading()
 }
 
 #[test]
+fn paged_file_result_can_be_read_across_the_blob_boundary_without_reexecution() {
+    let root = TemporaryDirectory::new("window-json-pages");
+    initialize_project(root.path());
+    let definition = definition(root.path());
+    // Quoted CSV fits the file read policy. Escaping it for the JSON result
+    // would exceed the per-call share of a two-call batch.
+    let rows = "\"abc\"\n".repeat(145_000);
+    fs::write(root.path().join("rows.csv"), &rows).unwrap();
+    fs::write(root.path().join("note.txt"), "ok").unwrap();
+    let bytes = serde_json::to_vec(&json!({
+        "path":"rows.csv", "content":rows, "original_bytes":rows.len(), "selected_bytes":rows.len(),
+        "truncated":false, "start_line":null, "end_line":null
+    }))
+    .unwrap();
+    let split = 1024 * 1024;
+    let ids = bytes
+        .chunks(split)
+        .map(|chunk| format!("{:x}", Sha256::digest(chunk)))
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 2);
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(
+            200,
+            calls(&[
+                ("rows", "read_file", json!({"path":"rows.csv"})),
+                ("note", "read_file", json!({"path":"note.txt"})),
+            ]),
+        ),
+        Response(
+            200,
+            calls(&[
+                (
+                    "tail",
+                    "read_output",
+                    json!({"blob_id":ids[0],"offset":split-12,"max_bytes":12}),
+                ),
+                (
+                    "head",
+                    "read_output",
+                    json!({"blob_id":ids[1],"max_bytes":12}),
+                ),
+            ]),
+        ),
+        Response(200, text_response("Read the requested range.", "page-done")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 1_048_576);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Inspect the CSV and note.\n/exit\n",
+        &["--agent", definition.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server
+        .requests
+        .try_iter()
+        .map(|r| request_body(&r))
+        .collect::<Vec<_>>();
+    server.join();
+    assert_eq!(requests.len(), 4);
+    let rows = result(&requests[2], "rows");
+    assert_eq!(rows["truncated"], true);
+    assert_eq!(rows["result_blobs"], json!(ids));
+    assert!(bytes.starts_with(rows["preview"].as_str().unwrap().as_bytes()));
+    assert_eq!(result(&requests[2], "note")["content"], "ok");
+    let tail = result(&requests[3], "tail");
+    let head = result(&requests[3], "head");
+    assert_eq!(tail["next_offset"], split);
+    assert_eq!(tail["has_more"], false);
+    assert_eq!(head["next_offset"], 12);
+    assert_eq!(head["has_more"], true);
+    assert_eq!(
+        [
+            tail["text"].as_str().unwrap(),
+            head["text"].as_str().unwrap()
+        ]
+        .concat()
+        .as_bytes(),
+        &bytes[split - 12..split + 12]
+    );
+    let state = reduced_session(
+        &Project::discover(root.path()).unwrap(),
+        &session_id(root.path()),
+    );
+    assert_eq!(state.execution_receipt_count(), 4);
+    assert_audits_reconstruct(root.path(), &state);
+}
+
+#[test]
+fn control_bytes_fit_command_and_readback_budgets_without_changing_the_capture() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let root = TemporaryDirectory::new("encoded-output");
+    initialize_project(root.path());
+    let agent = definition(root.path());
+    for name in ["first", "second"] {
+        fs::write(root.path().join(name), "a".repeat(220_000)).unwrap();
+    }
+    let bytes = vec![0u8; 100_000];
+    fs::write(root.path().join("raw"), &bytes).unwrap();
+    let blob = format!("{:x}", Sha256::digest(&bytes));
+    let server = spawn_scripted_responses_server(vec![
+        InitialSelection,
+        Response(
+            200,
+            calls(&[
+                ("first", "read_file", json!({"path":"first"})),
+                ("second", "read_file", json!({"path":"second"})),
+            ]),
+        ),
+        Response(
+            200,
+            calls(&[("produce", "run_command", json!({"argv":["/bin/cat","raw"]}))]),
+        ),
+        Response(
+            200,
+            calls(&[(
+                "page",
+                "read_output",
+                json!({"blob_id":blob,"max_bytes":32640,"offset":123}),
+            )]),
+        ),
+        Response(200, text_response("DONE", "encoded-output-done")),
+    ]);
+    let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+    manual_compaction(&config);
+    let output = run_chat(
+        root.path(),
+        &config,
+        "Inspect the two documents and captured bytes.\n/exit\n",
+        &["--agent", agent.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server
+        .requests
+        .try_iter()
+        .map(|raw| request_body(&raw))
+        .collect::<Vec<_>>();
+    server.join();
+    assert_eq!(requests.len(), 5);
+    let command = result(&requests[3], "produce");
+    assert_eq!(command["truncated"], true);
+    assert!(
+        command["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("[...retained prefix...]")
+    );
+    assert!(serde_json::to_vec(&command["stdout"]).unwrap().len() <= 130560 + 2);
+    assert_eq!(command["output_captures"][0]["blob_id"], blob);
+    assert_eq!(
+        fs::read(
+            root.path()
+                .join(".echidna/artifacts/blobs/sha256")
+                .join(blob)
+        )
+        .unwrap(),
+        bytes
+    );
+    let page = result(&requests[4], "page");
+    let count = page["text"].as_str().unwrap().len();
+    assert!((1..32640).contains(&count));
+    assert_eq!(page["next_offset"], 123 + count);
+    assert_eq!(page["has_more"], true);
+    assert_eq!(
+        STANDARD
+            .decode(page["data_base64"].as_str().unwrap())
+            .unwrap(),
+        bytes[123..123 + count]
+    );
+    let state = reduced_session(
+        &Project::discover(root.path()).unwrap(),
+        &session_id(root.path()),
+    );
+    assert_eq!(state.execution_receipt_count(), 4);
+    assert_audits_reconstruct(root.path(), &state);
+}
+
+#[test]
+fn result_pages_require_access_to_read_output_in_the_current_tool_plan() {
+    for (exposure, paged) in [
+        ("", false),
+        ("read_output = \"deferred\"\ntool_search = \"direct\"", true),
+        ("read_output = \"direct\"", true),
+    ] {
+        let root = TemporaryDirectory::new("page-availability");
+        initialize_project(root.path());
+        let agent = definition(root.path());
+        let manifest = fs::read_to_string(&agent).unwrap();
+        fs::write(
+            &agent,
+            manifest.replace("read_output = \"direct\"", exposure),
+        )
+        .unwrap();
+        let data = "\"".repeat(180_000);
+        fs::write(root.path().join("doc"), &data).unwrap();
+        fs::write(root.path().join("note"), "ok").unwrap();
+        let server = spawn_scripted_responses_server(vec![
+            InitialSelection,
+            Response(
+                200,
+                calls(&[
+                    ("doc", "read_file", json!({"path":"doc"})),
+                    ("note", "read_file", json!({"path":"note"})),
+                ]),
+            ),
+            Response(200, text_response("ALL-DONE", "done")),
+        ]);
+        let config = write_context_window_config(root.path(), &server.base_url, 272_000);
+        let output = run_chat(
+            root.path(),
+            &config,
+            "Inspect both files.\n/exit\n",
+            &["--agent", agent.to_str().unwrap()],
+        );
+        assert!(
+            output.status.success(),
+            "{exposure}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let requests = server
+            .requests
+            .try_iter()
+            .map(|raw| request_body(&raw))
+            .collect::<Vec<_>>();
+        server.join();
+        assert_eq!(requests.len(), 3);
+        let doc = result(&requests[2], "doc");
+        assert_eq!(doc["result_blobs"].is_array(), paged, "{exposure}");
+        if paged {
+            assert_eq!(doc["read_with"], "read_output");
+        } else {
+            assert_eq!(doc["content"].as_str(), Some(data.as_str()));
+        }
+        assert_eq!(result(&requests[2], "note")["content"], "ok");
+    }
+}
+
+#[test]
 fn capacity_readback_admits_the_active_limit_and_uses_the_scaled_default() {
     for (window, default_bytes, extended) in [(131072, 3933, false), (272000, 8160, true)] {
         let root = TemporaryDirectory::new("window-readback");

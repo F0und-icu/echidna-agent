@@ -229,7 +229,7 @@ async fn execute_one(
     let output = run(
         project_root,
         &arguments,
-        plan.output_policy.max_bytes,
+        plan.preview_bytes(),
         MAX_CAPTURE_STREAM_BYTES,
         cancellation,
     )
@@ -268,7 +268,7 @@ async fn execute_batch_observed(
         Ok(keys) => keys,
         Err(error) => return Ok(invalid_plan(plan, error)),
     };
-    let max_each = per_item_limit(plan.output_policy.max_bytes, arguments.commands.len());
+    let max_each = per_item_limit(plan.preview_bytes(), arguments.commands.len());
     let raw_each = batch_capture_stream_limit(arguments.commands.len());
     let observation = BatchObservation {
         plan: &plan,

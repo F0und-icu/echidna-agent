@@ -48,6 +48,45 @@ pub(super) fn bounded_text(bytes: &[u8], max_bytes: usize) -> BoundedText {
     }
 }
 
+/// ToolResult is charged after JSON encoding. Return the unescaped UTF-8
+/// length that fits, from the front or back of a valid string.
+fn json_text_len(chars: impl Iterator<Item = char>, remaining: &mut usize) -> usize {
+    let mut len = 0;
+    for ch in chars {
+        let width = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            '\0'..='\x1f' => 6,
+            _ => ch.len_utf8(),
+        };
+        if width > *remaining {
+            break;
+        }
+        *remaining -= width;
+        len += ch.len_utf8();
+    }
+    len
+}
+
+/// Cursor offsets count source bytes. Each invalid sequence renders as one
+/// replacement character, which may cost more bytes than its source.
+pub(super) fn json_prefix_bytes(bytes: &[u8], mut budget: usize) -> usize {
+    let mut consumed = 0;
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        let len = json_text_len(valid.chars(), &mut budget);
+        consumed += len;
+        if len < valid.len() || chunk.invalid().is_empty() {
+            break;
+        }
+        let Some(left) = budget.checked_sub(char::REPLACEMENT_CHARACTER.len_utf8()) else {
+            break;
+        };
+        budget = left;
+        consumed += chunk.invalid().len();
+    }
+    consumed
+}
+
 /// Bounded process output with one explicit caller-offset interpretation.
 /// Jobs and PTY sessions share this byte-first owner so UTF-8 and arbitrary
 /// binary streams cannot diverge in their incremental poll behavior.
@@ -168,25 +207,26 @@ impl CapturedOutput {
 
     /// The tail is from the retained prefix, never from beyond the raw ceiling.
     pub(super) fn preview(&self, limit: usize) -> BoundedText {
-        let mut view = bounded_text(&self.bytes, limit);
-        if view.truncated && limit >= 64 {
+        let text = String::from_utf8_lossy(&self.bytes);
+        let mut budget = limit;
+        let end = json_text_len(text.chars(), &mut budget);
+        let truncated = end < text.len();
+        let text = if truncated && limit >= 64 {
             let marker = "\n[...retained prefix...]\n";
-            let side = ((limit - marker.len()) / 2).min(self.bytes.len());
-            let tail = String::from_utf8_lossy(&self.bytes[self.bytes.len() - side..]);
-            let mut start = tail.len().saturating_sub(side);
-            while !tail.is_char_boundary(start) {
-                start += 1;
-            }
-            view.text = format!(
-                "{}{}{}",
-                bounded_text(&self.bytes[..side], side).text,
-                marker,
-                &tail[start..]
-            );
+            // Both marker newlines take an extra byte in JSON.
+            let mut head = (limit - marker.len() - 2) / 2;
+            let mut tail = head;
+            let start = json_text_len(text.chars(), &mut head);
+            let last = text.len() - json_text_len(text.chars().rev(), &mut tail);
+            format!("{}{}{}", &text[..start], marker, &text[last..])
+        } else {
+            text[..end].to_owned()
+        };
+        BoundedText {
+            text,
+            original_bytes: usize::try_from(self.observed_bytes).unwrap_or(usize::MAX),
+            truncated: truncated || self.truncated,
         }
-        view.original_bytes = usize::try_from(self.observed_bytes).unwrap_or(usize::MAX);
-        view.truncated |= self.truncated || self.observed_bytes > limit as u64;
-        view
     }
 
     /// Makes a bounded capture failure visible to callers. The underlying
@@ -228,16 +268,12 @@ impl CapturedOutput {
                 reason: "offset_not_utf8_boundary",
             });
         }
-        let mut end = available.min(offset.saturating_add(max_bytes));
-        if let Some(text) = utf8_prefix {
-            end = text.floor_char_boundary(end);
-        }
-        let data = bounded_text(&bytes[offset..end], max_bytes);
+        let end = offset + json_prefix_bytes(&bytes[offset..available], max_bytes);
         Ok(OutputSlice {
             offset: base + offset as u64,
             next_offset: base + end as u64,
-            data: data.text,
-            truncated: self.truncated || end < available || data.truncated,
+            data: String::from_utf8_lossy(&bytes[offset..end]).into_owned(),
+            truncated: self.truncated || end < available,
             read_error: self.read_error.clone(),
         })
     }

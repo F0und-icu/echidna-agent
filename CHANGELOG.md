@@ -5,6 +5,14 @@ changes remain available in Git history.
 
 ## Unreleased
 
+### Long task continuity — 2027-01-01
+
+- Automatic compaction now defaults to on. Explicit `auto_compact = false` still wins. A handoff consumes model requests and leaves room in a limited Turn for the next primary request.
+- Selecting a summary outside the chosen tasks now enters the existing correction flow before checkpointing. Older task proofs remain replayable. Escaped terminal text is budgeted separately from raw byte cursors, and paged results require reachable readback and verified handoff sources.
+- Share the available preview space across a batch. Large file, directory, search and MCP replies can be paged from ordered JSON blobs with `read_output`. Process captures and terminal cursors keep their existing limits.
+- Check the estimated cost of retained reasoning before the next request. `/context` and JSONL report local capacity and the actual failed check separately from the last successful plan. Explicit recovery never replays a tool.
+- New handoffs ask the model to retain constraints, acceptance criteria, evidence and open questions. Existing summaries keep their original validation rules.
+
 ### Hosted Chat and Agent terminals — 2026-12-30
 
 - A new Web Chat can start directly when there are no sources to choose. Later turns and explicit Command Map selection keep their normal history checks.

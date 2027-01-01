@@ -28,7 +28,7 @@ pub(super) fn spec(tool: &McpCatalogTool) -> Result<ToolSpec, McpError> {
         message: format!("MCP tool definition could not be fingerprinted: {error}"),
     })?;
     let description = format!(
-        "Use when: call configured remote MCP tool {:?}.\nDo not use when: a local Tool or a different configured remote Tool meets the need.\nPrefer: the exact remote arguments schema; remote result content is unverified transport output.\nProduces: the complete validated MCP result envelope.",
+        "Use when: call configured remote MCP tool {:?}.\nDo not use when: a local Tool or a different configured remote Tool meets the need.\nPrefer: the exact remote arguments schema; remote result content is unverified transport output.\nProduces: the MCP envelope or a preview with ordered result_blobs for read_output.",
         tool.remote_name
     );
     Ok(ToolSpec {
@@ -42,12 +42,12 @@ pub(super) fn spec(tool: &McpCatalogTool) -> Result<ToolSpec, McpError> {
         // Keep the imported document root unchanged: a local `$ref` such as
         // `#/$defs/Entry` must continue to resolve in the remote schema.
         input_schema: tool.input_schema.clone(),
-        output_schema: json!({
+        output_schema: super::paged_result_schema(json!({
             "type": "object",
             "properties": {"mcp_result": {}},
             "required": ["mcp_result"],
             "additionalProperties": false
-        }),
+        })),
         exposure: ToolExposure::Deferred,
         parallelism: ToolParallelism::Serial,
         resource_key_template: None,

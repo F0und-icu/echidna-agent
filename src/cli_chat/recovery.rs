@@ -68,7 +68,14 @@ pub(super) fn report_stop(error: &AgentLoopError, budget: &ModelRequestBudget) -
         );
     }
     let capacity = is_capacity_error(error);
-    let next = if capacity {
+    let next = if matches!(
+        error,
+        AgentLoopError::ProviderContinuationUnavailable {
+            reason: crate::app::agent_loop::ContinuationRejection::DeliveryBudgetExceeded { .. }
+        }
+    ) {
+        "Use /context to inspect the delivery deficit, then /resume to rebuild from durable History. Check /context again before continuing or using /compact."
+    } else if capacity {
         "Use /resume, then /context to inspect the input budget and /compact to reduce context before sending another task."
     } else {
         "Use /resume to rebuild ProviderSession explicitly, then enter a new task."

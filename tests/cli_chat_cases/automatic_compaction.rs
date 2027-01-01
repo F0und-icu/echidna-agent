@@ -481,8 +481,8 @@ fn oversized_completed_handoff_regenerates_and_adopts_only_the_valid_summary() {
 }
 
 #[test]
-fn automatic_compaction_is_opt_in_and_low_pressure_retains_continuation() {
-    for (enabled, large) in [(None, true), (Some(false), true), (Some(true), false)] {
+fn automatic_compaction_respects_opt_out_and_low_pressure_retains_continuation() {
+    for (enabled, large) in [(None, false), (Some(false), true), (Some(true), false)] {
         let root = TemporaryDirectory::new("auto-opt-in");
         initialize_project(root.path());
         let definition = definition(root.path(), false, None);
@@ -1092,7 +1092,113 @@ fn large_protected_task_allows_useful_reduction_but_defers_without_old_work() {
 }
 
 #[test]
-fn completed_reasoning_delivery_alone_can_trigger_opted_in_compaction() {
+fn over_budget_continuation_uses_one_handoff_or_explicit_recovery_without_replay() {
+    for (enabled, older_work) in [(None, true), (Some(false), true), (None, false)] {
+        let root = TemporaryDirectory::new("batch-delivery-deficit");
+        initialize_project(root.path());
+        let definition = definition(root.path(), false, None);
+        let response = format!(
+            "data: {}\n\n{}",
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"reasoning","content":[{"type":"reasoning_text","text":"retained-step ".repeat(60_000)}]}}),
+            m4_long_flow_tool_response(
+                "once",
+                "run_command",
+                json!({"argv":["/bin/sh","-c","printf x >> once.txt"]}),
+                "once-command",
+            ),
+        );
+        let mut responses = vec![ScriptedResponse::InitialSelection];
+        if older_work {
+            responses.push(ScriptedResponse::Response(
+                200,
+                m4_long_flow_tool_response(
+                    "prepare",
+                    "run_command",
+                    json!({"argv":["/usr/bin/printf","ready"]}),
+                    "prepare-command",
+                ),
+            ));
+        }
+        responses.push(ScriptedResponse::Response(200, response));
+        // Only the latest complete batch and the exact operator input are
+        // available in the single-batch case. Neither may become a summary.
+        let handoff = enabled.is_none() && older_work;
+        let input = if handoff {
+            responses.push(ScriptedResponse::Response(
+                200,
+                compaction_summary_response(
+                    "The marker was written. Check the result without repeating it.",
+                    "once-summary",
+                ),
+            ));
+            responses.push(ScriptedResponse::Response(
+                200,
+                text_response("MARKER-OK", "once-done"),
+            ));
+            "Write the marker once.\n/exit\n"
+        } else {
+            "Write the marker once.\n/context\n/resume\n/context\n/exit\n"
+        };
+        let server = spawn_scripted_responses_server(responses);
+        let config = config(root.path(), &server.base_url, enabled);
+        fs::write(
+            &config,
+            fs::read_to_string(&config)
+                .unwrap()
+                .replace("context_window = 32768", "context_window = 272000"),
+        )
+        .unwrap();
+        let output = run_chat(
+            root.path(),
+            &config,
+            input,
+            &["--agent", definition.to_str().unwrap()],
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let diagnostic = &stderr[stderr.ceil_char_boundary(stderr.len().saturating_sub(1600))..];
+        assert!(output.status.success(), "{stdout}\n{diagnostic}");
+        selector_candidates(&f2a_request_body(&server.requests, "select marker task"));
+        if older_work {
+            server.requests.recv_timeout(F2A_WAIT).unwrap();
+        }
+        server.requests.recv_timeout(F2A_WAIT).unwrap();
+        if handoff {
+            assert!(stdout.contains("MARKER-OK"), "{stdout}\n{diagnostic}");
+            let summary = request_body(&server.requests.recv_timeout(F2A_WAIT).unwrap());
+            assert_handoff_request(&summary);
+            assert!(!summary.to_string().contains("retained-step"));
+            let next = request_body(&server.requests.recv_timeout(F2A_WAIT).unwrap());
+            assert!(next["previous_response_id"].is_null());
+            assert!(json_contains_text(&next["input"], "Write the marker once."));
+            assert!(!json_contains_type(&next["input"], "reasoning"));
+            assert_eq!(compactions(root.path()).len(), 1);
+        } else {
+            assert!(stderr.contains("DELIVERY_BUDGET_EXCEEDED"), "{diagnostic}");
+            assert_eq!(
+                stdout.contains("Automatic tool-batch compaction deferred"),
+                !older_work
+            );
+            assert!(
+                stdout.contains("[original stopped candidate] stage=delivery"),
+                "{stdout}"
+            );
+            assert!(stdout.contains("[current refreshed candidate]"), "{stdout}");
+            assert!(!stdout.contains("breakdown unavailable"));
+            assert!(compactions(root.path()).is_empty());
+        }
+        assert!(server.requests.try_recv().is_err());
+        server.join();
+        assert_eq!(
+            fs::read_to_string(root.path().join("once.txt")).unwrap(),
+            "x"
+        );
+    }
+}
+
+#[test]
+fn completed_reasoning_delivery_alone_triggers_compaction_by_default() {
     let root = TemporaryDirectory::new("auto-reasoning-delivery");
     initialize_project(root.path());
     let definition = definition(root.path(), false, None);
@@ -1114,7 +1220,7 @@ fn completed_reasoning_delivery_alone_can_trigger_opted_in_compaction() {
         ScriptedResponse::NewSelection,
         ScriptedResponse::Response(200, text_response("NEXT-COMPLETE", "next-reasoning")),
     ]);
-    let config = config(root.path(), &server.base_url, Some(true));
+    let config = config(root.path(), &server.base_url, None);
     fs::write(
         &config,
         fs::read_to_string(&config)
@@ -1141,6 +1247,15 @@ fn completed_reasoning_delivery_alone_can_trigger_opted_in_compaction() {
     server.requests.recv_timeout(F2A_WAIT).unwrap();
     let handoff = request_body(&server.requests.recv_timeout(F2A_WAIT).unwrap());
     assert_handoff_request(&handoff);
+    let instructions = handoff["instructions"].as_str().unwrap();
+    for phrase in [
+        "permissions and constraints",
+        "formal acceptance criteria",
+        "ruled-out hypotheses",
+        "reuse or replace the plan",
+    ] {
+        assert!(instructions.contains(phrase));
+    }
     assert!(!handoff.to_string().contains("retained-reasoning"));
     let selector = request_body(&server.requests.recv_timeout(F2A_WAIT).unwrap());
     assert_eq!(selector_candidates(&selector)["input"]["text"], "next task");

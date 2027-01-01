@@ -59,6 +59,9 @@ pub(super) struct ContextCompilationInput<'a> {
 pub(super) struct SelectedHistory {
     items: Vec<ContentItem>,
     provenance: BTreeMap<usize, ContextProvenance>,
+    /// A live selection precedes this suffix. Resume instead reconstructs
+    /// the whole projection from durable event identities.
+    pub(super) completed_suffix_len: Option<usize>,
 }
 
 /// Source-bound task material follows its exact delivered operator source.
@@ -202,7 +205,11 @@ impl SelectedHistory {
             provenance.insert(items.len(), value);
             items.push(source.item.clone());
         }
-        Ok(Self { items, provenance })
+        Ok(Self {
+            items,
+            provenance,
+            completed_suffix_len: None,
+        })
     }
     pub(super) fn retained_for_compaction(
         &self,
@@ -222,7 +229,13 @@ impl SelectedHistory {
                 items.push(item.clone());
             }
         }
-        Ok(Self { items, provenance })
+        Ok(Self {
+            items,
+            provenance,
+            completed_suffix_len: self
+                .completed_suffix_len
+                .map(|len| len.min(compaction.retained_history().len())),
+        })
     }
 }
 
@@ -269,6 +282,25 @@ pub(super) fn preview_operator_context(
     protected: &crate::domain::session::ProtectedOperatorContext,
     selected: Option<&SelectedHistory>,
 ) -> Result<PreviewOperatorContext, AgentLoopError> {
+    if let Some(selected) = selected
+        && let Some(len) = selected.completed_suffix_len
+    {
+        // Completion closes the accepted input. An older protected legacy
+        // input must not move the update boundary back across selected calls.
+        let start = history.len() - len;
+        let suffix = protected
+            .retained_provenance
+            .range(start..)
+            .map(|(index, source)| (*index - start, source.clone()))
+            .collect();
+        let earlier = protected.all_without_active(&suffix, history)?;
+        return Ok(PreviewOperatorContext {
+            turn_history_start: start,
+            detached: Some((vec![ContentItem::user_text("Continue.")], BTreeMap::new())),
+            protected: Some(selected.without_selected_protected(&earlier)),
+            active_provenance: suffix,
+        });
+    }
     if let Some(index) = protected.retained_provenance.keys().next_back().copied() {
         let active_provenance =
             BTreeMap::from([(0, protected.retained_provenance[&index].clone())]);
@@ -916,6 +948,7 @@ pub(super) fn choose_delivery(
         ContextDeliveryMap,
         crate::domain::context::StepSnapshot,
         crate::domain::context::BaselineAssessment,
+        u32,
     ),
     AgentLoopError,
 > {
@@ -923,6 +956,7 @@ pub(super) fn choose_delivery(
         BaselineAssessment, BaselineInvalidationReason, InternalRequestMetadata, StepSnapshot,
     };
     let full_input = choice.state_diff.full_input;
+    let full_tokens = choice.state_diff.current_plan.rendered_input_tokens;
     let full_map = choice.state_diff.full_delivery_map;
     let committed = choice.state_diff.committed_delivery;
     let full_snapshot = StepSnapshot::capture_with_renderer(
@@ -936,14 +970,7 @@ pub(super) fn choose_delivery(
     let full_assessment = choice
         .provider_session
         .assess_delivery(&full_snapshot, choice.capabilities.incremental_input);
-    let retains_reasoning = committed.is_some_and(|state| {
-        state.input.content_items.iter().any(|item| {
-            matches!(
-                item,
-                ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. }
-            )
-        })
-    });
+    let retains_reasoning = committed.is_some_and(|state| state.retains_reasoning());
     if (retains_reasoning
         || matches!(
             full_assessment,
@@ -951,7 +978,7 @@ pub(super) fn choose_delivery(
                 reason: BaselineInvalidationReason::InputNotAppendOnly
             }
         ))
-        && let Some((candidate, map)) = state_diff_delivery_input(choice.state_diff)?
+        && let Some((candidate, map, tokens)) = state_diff_delivery_input(choice.state_diff)?
     {
         let snapshot = StepSnapshot::capture_with_renderer(
             choice.turn,
@@ -966,7 +993,7 @@ pub(super) fn choose_delivery(
             .assess_delivery(&snapshot, choice.capabilities.incremental_input);
         match assessment {
             BaselineAssessment::AppendOnlyCandidate { .. } => {
-                return Ok((candidate, map, snapshot, assessment));
+                return Ok((candidate, map, snapshot, assessment, tokens));
             }
             BaselineAssessment::FullRequest { reason }
                 if reason.permits_full_input_relationship(full_input, &candidate)
@@ -983,7 +1010,7 @@ pub(super) fn choose_delivery(
                             )
                         })) =>
             {
-                return Ok((candidate, map, snapshot, assessment));
+                return Ok((candidate, map, snapshot, assessment, tokens));
             }
             BaselineAssessment::FullRequest { reason } if retains_reasoning => {
                 return Err(AgentLoopError::ProviderContinuationUnavailable {
@@ -998,6 +1025,7 @@ pub(super) fn choose_delivery(
         full_map.clone(),
         full_snapshot,
         full_assessment,
+        full_tokens,
     ))
 }
 
@@ -1229,7 +1257,7 @@ pub(super) fn compile_context(
 
 pub(super) fn state_diff_delivery_input(
     input: StateDiffDeliveryInput<'_>,
-) -> Result<Option<(ModelInputIR, ContextDeliveryMap)>, AgentLoopError> {
+) -> Result<Option<(ModelInputIR, ContextDeliveryMap, u32)>, AgentLoopError> {
     let StateDiffDeliveryInput {
         correction_feedback,
         selected_constraints,
@@ -1257,12 +1285,7 @@ pub(super) fn state_diff_delivery_input(
     let committed_world_state = committed.world_state.as_ref();
     let committed_project_snapshot = committed.project_snapshot.as_ref();
     let committed_project_memory_core = committed.project_memory_core.as_ref();
-    let retains_reasoning = committed_input.content_items.iter().any(|item| {
-        matches!(
-            item,
-            ContentItem::Reasoning { .. } | ContentItem::OpaqueContinuation { .. }
-        )
-    });
+    let retains_reasoning = committed.retains_reasoning();
     committed_delivery_map.validate_against(committed_input)?;
     if committed_history_len > history.len() || !plan_allows_history_append(current_plan) {
         return continuation_unavailable_or_none(
@@ -1430,9 +1453,9 @@ pub(super) fn state_diff_delivery_input(
     candidate.tool_specs = full_input.tool_specs.clone();
     candidate.requirements = full_input.requirements.clone();
     match planner.validate_rendered_model_input(&candidate, budget) {
-        Ok(()) => {
+        Ok(tokens) => {
             delivery_map.validate_against(&candidate)?;
-            Ok(Some((candidate, delivery_map)))
+            Ok(Some((candidate, delivery_map, tokens)))
         }
         Err(ContextPlannerError::RenderedInputExceedsBudget {
             rendered_input_tokens,
@@ -1509,7 +1532,7 @@ fn memory_snapshot_identity(fragment: Option<&ContextFragment>) -> String {
 fn continuation_unavailable_or_none(
     retains_reasoning: bool,
     reason: ContinuationRejection,
-) -> Result<Option<(ModelInputIR, ContextDeliveryMap)>, AgentLoopError> {
+) -> Result<Option<(ModelInputIR, ContextDeliveryMap, u32)>, AgentLoopError> {
     if retains_reasoning {
         Err(AgentLoopError::ProviderContinuationUnavailable { reason })
     } else {

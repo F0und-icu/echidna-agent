@@ -4,10 +4,8 @@
 
 use crate::adapters::session_compaction::{SessionCompactionFacts, load_session_compaction_facts};
 use crate::adapters::tools::ToolRegistry;
-use crate::app::agent_loop::AgentLoop;
-use crate::domain::context::{
-    ContextDecision, ContextDecisionManifest, ContextPlan, ContextWindowPolicy,
-};
+use crate::app::agent_loop::{AgentLoop, CompactionFit};
+use crate::domain::context::{ContextDecision, ContextPlan, ContextWindowPolicy};
 use crate::domain::session::{
     SessionCompaction, SessionError, SessionEvent, SessionState, SessionSummaryDraft,
 };
@@ -63,7 +61,14 @@ impl<Provider: ModelProvider + ?Sized>
             let needs_compaction = if self.composition.runtime().auto_compact
                 && !self.request.cancellation.is_cancelled()
             {
-                Some(agent.batch_needs_compaction(active)?)
+                let pressure = agent.batch_capacity(active)?;
+                super::capacity::emit(self.session.session_id.as_str(), "settled", Some(&pressure))
+                    .map_err(|error| {
+                        crate::app::agent_loop::AgentLoopError::ToolBatchCompaction {
+                            message: error.to_string(),
+                        }
+                    })?;
+                Some(pressure.under_pressure())
             } else {
                 None
             };
@@ -151,7 +156,9 @@ impl<Provider: ModelProvider + ?Sized>
             let Some(needs_compaction) = needs_compaction else {
                 return Ok(());
             };
-            if self.deferred || !needs_compaction {
+            // An automatic handoff must not spend the last admission needed
+            // to continue the current task.
+            if self.deferred || !needs_compaction || self.request.budget.remaining() == Some(1) {
                 return Ok(());
             }
             (self.end_answer)();
@@ -342,6 +349,25 @@ impl DurableChatSession {
     where
         Provider: ModelProvider + ?Sized,
     {
+        super::capacity::emit(self.session_id.as_str(), "compacting", None)?;
+        let result = self
+            .prepare_and_apply_compaction(agent, active, replacement, request)
+            .await;
+        if let Err(error) = &result
+            && automatically_deferred(error)
+        {
+            super::capacity::emit(self.session_id.as_str(), "deferred", None)?;
+        }
+        result
+    }
+
+    async fn prepare_and_apply_compaction<Provider: ModelProvider + ?Sized>(
+        &self,
+        agent: &mut AgentLoop<'_, '_, Provider, ToolRegistry>,
+        active: Option<&crate::app::agent_loop::ToolBatchContext<'_>>,
+        replacement: Option<&crate::domain::research_control::PromptComposition>,
+        request: CompactionRequestContext<'_>,
+    ) -> Result<AppliedCompactionSummary, ChatError> {
         let policy = request
             .composition
             .runtime()
@@ -349,12 +375,20 @@ impl DurableChatSession {
             .for_capabilities(request.composition.agent_profile().primary().capabilities())
             .map_err(crate::app::agent_loop::AgentLoopError::from)?;
         let protected = self.durable_state()?.current_protected_operator_context()?;
-        let capture = agent.capture_compaction_context_for_task(
-            request.composition.compaction_provider().0,
-            policy.compaction_reference_items(),
-            agent.has_task_context(),
-            Some(&protected),
-        )?;
+        // A definition checkpoint replaces the prompt independently of size.
+        let previous = if replacement.is_some() {
+            None
+        } else {
+            agent.compaction_demand(active)?
+        };
+        let capture = agent
+            .capture_compaction_context_for_task(
+                request.composition.compaction_provider().0,
+                policy.compaction_reference_items(),
+                agent.has_task_context(),
+                Some(&protected),
+            )?
+            .for_handoff();
         let capture_bytes =
             serde_json::to_vec(&capture).map_err(|error| ChatError::CompactionSummarySource {
                 message: error.to_string(),
@@ -392,13 +426,9 @@ impl DurableChatSession {
                 // capacity/retention preflight proves no useful replacement fits.
                 select_compaction(state, &facts, policy, None, CompactionSelection::Preview, |candidate| {
                     let protected = state.protected_operator_context_for(candidate)?;
-                    match (active, replacement) {
-                        (Some(active), Some(prompt)) => agent
-                            .preflight_checkpoint_definition(candidate, active, prompt, &protected),
-                        (Some(active), None) => {
-                            agent.preflight_tool_batch_compaction(candidate, active, &protected)
-                        }
-                        (None, _) => agent.preflight_compaction(candidate, state, &events, &protected),
+                    match active {
+                        Some(active) => agent.preflight_batch_context(candidate, active, replacement, previous, &protected),
+                        None => agent.preflight_compaction(candidate, state, &events, previous, &protected),
                     }
                     .map_err(ChatError::from)
                 })?;
@@ -475,6 +505,7 @@ impl DurableChatSession {
                 selection_event.as_ref(),
                 policy.summary_bytes(),
                 output_limit,
+                active.is_some(),
             )
             .await?;
         if request.cancellation.is_cancelled() {
@@ -510,7 +541,7 @@ impl DurableChatSession {
             )
             .map_err(ChatError::CompactionFacts)?
             .with_verified_graph(graph)?;
-            let (draft, compaction, reached_soft_target) = select_compaction(
+            let (draft, compaction, fit) = select_compaction(
                 projection.state(),
                 &facts,
                 policy,
@@ -520,16 +551,19 @@ impl DurableChatSession {
                     let protected = projection
                         .state()
                         .protected_operator_context_for(candidate)?;
-                    match (active, replacement) {
-                        (Some(active), Some(prompt)) => agent
-                            .preflight_checkpoint_definition(candidate, active, prompt, &protected),
-                        (Some(active), None) => {
-                            agent.preflight_tool_batch_compaction(candidate, active, &protected)
-                        }
-                        (None, _) => agent.preflight_compaction(
+                    match active {
+                        Some(active) => agent.preflight_batch_context(
+                            candidate,
+                            active,
+                            replacement,
+                            previous,
+                            &protected,
+                        ),
+                        None => agent.preflight_compaction(
                             candidate,
                             projection.state(),
                             &events,
+                            previous,
                             &protected,
                         ),
                     }
@@ -537,11 +571,12 @@ impl DurableChatSession {
                 },
             )?;
             let validation = facts.context();
+            let fit = fit.expect("model adoption requires a preflighted Context");
             let result = AppliedCompactionSummary {
                 revision: compaction.summary().revision(),
                 source_history_items: compaction.source_history_item_count(),
                 retained_history_items: compaction.retained_history().len(),
-                reached_soft_target,
+                reached_soft_target: fit.reading.needed <= u64::from(fit.target),
             };
 
             // Candidate state cannot affect active Context. It exists only to
@@ -566,6 +601,7 @@ impl DurableChatSession {
                 projection.retain_compaction_source(source.clone())?;
             }
             agent.apply_compaction(projection.state(), Some(&validation))?;
+            super::capacity::emit(self.session_id.as_str(), "compacted", Some(&fit.reading))?;
             Ok(result)
         })
     }
@@ -589,13 +625,20 @@ fn select_compaction(
     mut fits: impl FnMut(
         &SessionCompaction,
     ) -> Result<Option<crate::app::agent_loop::CompactionFit>, ChatError>,
-) -> Result<(SessionSummaryDraft, SessionCompaction, bool), ChatError> {
+) -> Result<
+    (
+        SessionSummaryDraft,
+        SessionCompaction,
+        Option<CompactionFit>,
+    ),
+    ChatError,
+> {
     let history = state
         .full_normalized_history()
         .map_err(SessionError::from)?;
     let minimum_recent = state.latest_uncompleted_batch_items()?;
     let mut references = policy.compaction_reference_items();
-    let mut smallest: Option<(u64, SessionSummaryDraft, SessionCompaction)> = None;
+    let mut smallest: Option<(CompactionFit, SessionSummaryDraft, SessionCompaction)> = None;
     let mut summary_too_large = None;
     let mut valid_candidate_seen = false;
     loop {
@@ -644,17 +687,17 @@ fn select_compaction(
                 Ok(candidate) => {
                     valid_candidate_seen = true;
                     if selection == CompactionSelection::SourceRefresh {
-                        return Ok((draft, candidate, false));
+                        return Ok((draft, candidate, None));
                     }
                     if let Some(fit) = fits(&candidate)? {
-                        if fit.demand <= u64::from(fit.target) {
-                            return Ok((draft, candidate, true));
+                        if fit.reading.needed <= u64::from(fit.target) {
+                            return Ok((draft, candidate, Some(fit)));
                         }
                         if smallest
                             .as_ref()
-                            .is_none_or(|(demand, _, _)| fit.demand < *demand)
+                            .is_none_or(|(best, _, _)| fit.reading.needed < best.reading.needed)
                         {
-                            smallest = Some((fit.demand, draft.clone(), candidate));
+                            smallest = Some((fit, draft.clone(), candidate));
                         }
                     }
                 }
@@ -672,7 +715,7 @@ fn select_compaction(
         }
         if references == 0 {
             return smallest
-                .map(|(_, draft, candidate)| (draft, candidate, false))
+                .map(|(fit, draft, candidate)| (draft, candidate, Some(fit)))
                 .ok_or_else(|| {
                     if valid_candidate_seen {
                         ChatError::CompactionNotUseful
@@ -706,6 +749,7 @@ impl ContextPressureLevel {
 
 pub(super) struct ContextPressure {
     level: ContextPressureLevel,
+    delivery: Option<u32>,
     estimated_demand: u64,
     window: u32,
     input_limit: u32,
@@ -718,42 +762,33 @@ pub(super) struct ContextPressure {
 }
 
 impl ContextPressure {
-    pub(super) fn from_plan(plan: &ContextPlan) -> Self {
-        Self::from_manifest(plan.context_decision_manifest())
-    }
-
-    fn from_manifest(manifest: &ContextDecisionManifest) -> Self {
+    pub(super) fn from_plan(plan: &ContextPlan, delivery: Option<u32>) -> Self {
+        let manifest = plan.context_decision_manifest();
         let mut artifact_references = 0;
         let mut truncations = 0;
         let mut exclusions = 0;
-        let candidate_tokens = manifest
-            .candidates()
-            .iter()
-            .map(|candidate| {
-                match candidate.decision() {
-                    ContextDecision::Include => {}
-                    ContextDecision::ArtifactRef { .. } => artifact_references += 1,
-                    ContextDecision::Truncate { .. } => truncations += 1,
-                    ContextDecision::Exclude => exclusions += 1,
-                }
-                u64::from(candidate.token_estimate())
-            })
-            .sum::<u64>();
-        let estimated_demand =
-            u64::from(manifest.fixed_input_tokens()).saturating_add(candidate_tokens);
+        for candidate in manifest.candidates() {
+            match candidate.decision() {
+                ContextDecision::Include => {}
+                ContextDecision::ArtifactRef { .. } => artifact_references += 1,
+                ContextDecision::Truncate { .. } => truncations += 1,
+                ContextDecision::Exclude => exclusions += 1,
+            }
+        }
         let input_limit = manifest.budget().input_token_limit();
-        let working_set = manifest.budget().working_set_input_tokens();
-        let threshold_reached = estimated_demand >= u64::from(working_set);
-        let level = if truncations > 0 || exclusions > 0 {
+        let reading = crate::app::agent_loop::ContextReading::plan(plan, delivery);
+        let level = if truncations > 0 || exclusions > 0 || reading.needed > u64::from(input_limit)
+        {
             ContextPressureLevel::Critical
-        } else if artifact_references > 0 || threshold_reached {
+        } else if artifact_references > 0 || reading.under_pressure() {
             ContextPressureLevel::Warning
         } else {
             ContextPressureLevel::Normal
         };
         Self {
             level,
-            estimated_demand,
+            estimated_demand: plan.capacity.demand(),
+            delivery,
             window: manifest.budget().context_window_tokens(),
             input_limit,
             fixed_input: manifest.fixed_input_tokens(),
@@ -780,7 +815,7 @@ impl ContextPressure {
 
     pub(super) fn estimate(&self) -> String {
         format!(
-            "[context pressure: {}] planner demand estimate={}/{} input tokens; window={}, output reserve={}, tool-loop reserve={}, fixed input={}; artifact_refs={}, truncations={}, exclusions={}. Provider usage is not inferred. Image token cost is unknown.",
+            "[context pressure: {}] planner demand estimate={}/{} input tokens; window={}, output reserve={}, tool-loop reserve={}, fixed input={}; artifact_refs={}, truncations={}, exclusions={}. Delivery estimate={} (overlaps the plan). Provider usage is not inferred. Image token cost is unknown.",
             self.level.as_str(),
             self.estimated_demand,
             self.input_limit,
@@ -791,6 +826,8 @@ impl ContextPressure {
             self.artifact_references,
             self.truncations,
             self.exclusions,
+            self.delivery
+                .map_or_else(|| "unavailable".to_owned(), |n| n.to_string()),
         )
     }
 }

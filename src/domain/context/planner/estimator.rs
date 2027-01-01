@@ -26,7 +26,7 @@ pub(super) fn estimate_fragment_tokens(
         ContextFragmentContent::Instructions { text } => Ok(estimate_encoded_tokens(
             text.len().saturating_add(INSTRUCTION_SEPARATOR_BYTES),
         )),
-        ContextFragmentContent::ContentItems { items } => estimate_content_items_tokens(items),
+        ContextFragmentContent::ContentItems { items } => estimate_content_items_tokens(items, &[]),
     }
 }
 
@@ -35,12 +35,13 @@ pub(super) fn estimate_fragment_tokens(
 pub(super) fn estimate_rendered_channels_tokens(
     instructions: &str,
     content_items: &[ContentItem],
+    suffix: &[ContentItem],
 ) -> Result<u32, ContextPlannerError> {
     let instruction_tokens = estimate_encoded_tokens(instructions.len());
-    let content_tokens = if content_items.is_empty() {
+    let content_tokens = if content_items.is_empty() && suffix.is_empty() {
         0
     } else {
-        estimate_content_items_tokens(content_items)?
+        estimate_content_items_tokens(content_items, suffix)?
     };
     Ok(instruction_tokens.saturating_add(content_tokens))
 }
@@ -48,7 +49,7 @@ pub(super) fn estimate_rendered_channels_tokens(
 pub(super) fn estimate_artifact_reference_tokens(
     artifact_id: &ArtifactId,
 ) -> Result<u32, ContextPlannerError> {
-    estimate_content_items_tokens(&[artifact_reference_item(artifact_id)])
+    estimate_content_items_tokens(&[artifact_reference_item(artifact_id)], &[])
 }
 
 pub(super) fn artifact_reference_item(artifact_id: &ArtifactId) -> ContentItem {
@@ -89,12 +90,22 @@ pub(super) fn truncate_content_to_token_limit(
     }
 }
 
-fn estimate_content_items_tokens(items: &[ContentItem]) -> Result<u32, ContextPlannerError> {
-    let encoded =
-        serde_json::to_vec(items).map_err(|error| ContextPlannerError::CanonicalEncoding {
-            message: error.to_string(),
-        })?;
-    let charged_bytes = items.iter().try_fold(
+fn estimate_content_items_tokens(
+    items: &[ContentItem],
+    suffix: &[ContentItem],
+) -> Result<u32, ContextPlannerError> {
+    // Encode one array across the committed input and any new tool results.
+    // Separate estimates would round twice and charge a second set of brackets.
+    let mut items = items.iter().chain(suffix);
+    let mut encoded = Vec::new();
+    serde::Serializer::collect_seq(
+        &mut serde_json::Serializer::new(&mut encoded),
+        items.clone(),
+    )
+    .map_err(|error| ContextPlannerError::CanonicalEncoding {
+        message: error.to_string(),
+    })?;
+    let charged_bytes = items.try_fold(
         encoded.len(),
         |total, item| -> Result<usize, ContextPlannerError> {
             if let ContentItem::AudioArtifact { role, artifact_id } = item {

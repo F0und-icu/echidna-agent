@@ -435,7 +435,9 @@ max_core_file_bytes = 524288     # Core storage cap; unit: bytes.
 # max_content_bytes = 1048576   # Optional fixed content cap, absent by default.
 ```
 
-These are purpose-specific limits, not disjoint shares to sum to 100%. Tool-free
+Automatic compaction defaults to on and uses additional model requests.
+Set `auto_compact = false` in `[runtime]` to disable pressure-triggered compaction.
+These limits apply independently. Tool-free
 compaction releases only the tool-loop reserve; output/reasoning room remains.
 
 In Chat, use `/image PATH` to select a local image. You can repeat the command: images queue in input order and the next ordinary task submits the whole queue as that Turn's initial context. With `primary_direct`, each image reaches the primary; with `secondary_tool`, each image gets its own retained observation before the primary request. If a later image fails, is cancelled, or reaches the shared request limit, earlier durable image facts remain, but the task and queued images are not submitted to the primary. The queue exists only in the current Chat process; restart and `/resume` do not replay image processing.

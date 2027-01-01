@@ -266,6 +266,7 @@ impl<Provider: ModelProvider + ?Sized, Tools: ToolExecutor + ?Sized>
         let scheduled = execution::execute(
             execution::ExecutionContext {
                 tools: input.tools,
+                preview_bytes: None,
                 output_publisher: self.output_publisher.as_deref(),
                 history: &mut history,
                 completed_idempotency: &mut idempotency,

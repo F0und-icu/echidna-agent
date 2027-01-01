@@ -37,9 +37,9 @@ use super::window_policy::ContextBudgetPolicy;
 use crate::domain::model::{ModelCapabilities, ModelInputIR, ModelRequestRequirements};
 use crate::domain::tools::ToolSpec;
 
-/// Bounded numerical summary of the exact fragments supplied to one failed
-/// compilation. These are planner estimates, not Provider token counts.
-#[derive(Clone, Debug, Default)]
+/// Bounded numerical summary of a single compilation, including rejected
+/// candidates. These are planner estimates, not Provider token counts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub(crate) struct ContextCapacityBreakdown {
     pub(crate) tool_schema_tokens: u32,
     pub(crate) fragment_budget: Option<u32>,
@@ -56,6 +56,17 @@ pub(crate) struct ContextCapacityBreakdown {
 }
 
 impl ContextCapacityBreakdown {
+    pub(crate) fn demand(self) -> u64 {
+        u64::from(self.tool_schema_tokens)
+            + self.instructions
+            + self.memory
+            + self.summary
+            + self.input
+            + self.history
+            + self.turn_updates
+            + self.project_facts
+    }
+
     fn from_fragments(fragments: &[ContextFragment], budget: ContextBudget, tools: u32) -> Self {
         let mut result = Self {
             tool_schema_tokens: tools,
@@ -315,12 +326,10 @@ impl ContextPlanner {
         }
         ensure_unique_ids(&fragments)?;
         sort_full_order(&mut fragments);
+        let capacity =
+            ContextCapacityBreakdown::from_fragments(&fragments, budget, fixed_input_tokens);
         if let Some(breakdown) = breakdown {
-            *breakdown = Some(ContextCapacityBreakdown::from_fragments(
-                &fragments,
-                budget,
-                fixed_input_tokens,
-            ));
+            *breakdown = Some(capacity);
         }
         let decisions = select_decisions(&fragments, budget, fixed_input_tokens)?;
         let full_logical_manifest = FullLogicalManifest {
@@ -370,9 +379,12 @@ impl ContextPlanner {
             fixed_input_tokens.saturating_add(estimator::estimate_rendered_channels_tokens(
                 &rendered.model_input.instructions,
                 &rendered.model_input.content_items,
+                &[],
             )?);
         validate_rendered_input_tokens(rendered_input_tokens, budget)?;
         Ok(ContextPlan {
+            capacity,
+            rendered_input_tokens,
             context_fingerprint: fingerprint.clone(),
             prompt_cache_key: hash(&(
                 &self.versions.planner_version,
@@ -391,6 +403,14 @@ impl ContextPlanner {
             model_input: rendered.model_input,
             delivery_map: rendered.delivery_map,
         })
+    }
+
+    /// Bound the next tool batch using only the newly returned items.
+    /// The validated delivery already paid for the preceding input.
+    pub(crate) fn added_tokens(
+        items: &[crate::domain::model::ContentItem],
+    ) -> Result<u32, ContextPlannerError> {
+        estimator::estimate_rendered_channels_tokens("", items, &[])
     }
 
     /// Renders one already-selected additive content Fragment through the
@@ -418,14 +438,16 @@ impl ContextPlanner {
         &self,
         model_input: &ModelInputIR,
         budget: ContextBudget,
-    ) -> Result<(), ContextPlannerError> {
-        let rendered_input_tokens = self.estimate_rendered_model_input(model_input)?;
-        validate_rendered_input_tokens(rendered_input_tokens, budget)
+    ) -> Result<u32, ContextPlannerError> {
+        let rendered_input_tokens = self.estimate_rendered_model_input(model_input, &[])?;
+        validate_rendered_input_tokens(rendered_input_tokens, budget)?;
+        Ok(rendered_input_tokens)
     }
 
     pub(crate) fn estimate_rendered_model_input(
         &self,
         model_input: &ModelInputIR,
+        suffix: &[crate::domain::model::ContentItem],
     ) -> Result<u32, ContextPlannerError> {
         let canonical_tools = canonical_tool_schemas(&model_input.tool_specs).map_err(|error| {
             ContextPlannerError::CanonicalEncoding {
@@ -437,6 +459,7 @@ impl ContextPlanner {
             .saturating_add(estimator::estimate_rendered_channels_tokens(
                 &model_input.instructions,
                 &model_input.content_items,
+                suffix,
             )?))
     }
 }

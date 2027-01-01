@@ -120,15 +120,26 @@ impl CompactionContextCapture {
         capture
     }
 
+    /// Versions 1/2 are frozen project/task captures with the original
+    /// handoff. 3/4 bind new handoffs to the structured instructions.
+    pub(crate) fn for_handoff(mut self) -> Self {
+        self.schema_version = if self.is_task_scoped() { 4 } else { 3 };
+        self
+    }
+
+    pub(crate) fn instructions(&self, output_limit: usize) -> String {
+        super::compaction_instructions(output_limit, matches!(self.schema_version, 3 | 4))
+    }
+
     pub(crate) fn is_task_scoped(&self) -> bool {
-        self.schema_version == 2
+        matches!(self.schema_version, 2 | 4)
     }
 
     pub(crate) fn fragments(
         &self,
     ) -> Result<Vec<crate::domain::context::ContextFragment>, SessionError> {
         use crate::domain::context::ContextFragmentSource;
-        if !matches!(self.schema_version, 1 | 2)
+        if !matches!(self.schema_version, 1..=4)
             || self.reference_limit == 0
             || self.policy.validate().is_err()
         {
@@ -140,7 +151,7 @@ impl CompactionContextCapture {
                 ContextFragmentSource::ResearchWorldState
                     | ContextFragmentSource::ProjectSnapshot
                     | ContextFragmentSource::ProjectMemoryCore
-            ) || self.schema_version == 2
+            ) || self.is_task_scoped()
                 && (saved.source == ContextFragmentSource::RecentHistory
                     || (saved.source == ContextFragmentSource::RetrievedMemory
                         && saved.id.as_str().starts_with("task-memory:"))))

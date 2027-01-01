@@ -15,6 +15,11 @@ use crate::domain::tools::ToolResultStatus;
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Event<'a> {
+    ContextCapacity {
+        session_id: &'a str,
+        phase: &'static str,
+        report: Option<&'a crate::app::agent_loop::ContextReading>,
+    },
     Session {
         session_id: &'a str,
         disposition: &'a str,

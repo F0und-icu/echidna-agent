@@ -406,6 +406,7 @@ pub(crate) mod continuation_regression {
                             references: vec![EventId::new("source-1")],
                             byte_limit: 8192,
                             request_budget: &budget,
+                            reserve_requests: 0,
                             cancellation: cancellation.clone(),
                             audit_context: &audit_context,
                             graph: crate::app::agent_loop::CompactionGraphSample {

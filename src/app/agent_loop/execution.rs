@@ -5,6 +5,7 @@ use crate::app::tool_scheduler;
 
 pub(super) struct ExecutionContext<'a, Tools: ?Sized> {
     pub(super) tools: &'a Tools,
+    pub(super) preview_bytes: Option<usize>,
     pub(super) output_publisher: Option<&'a output_capture::OutputPublisher<'a>>,
     pub(super) history: &'a mut ConversationHistory,
     pub(super) completed_idempotency: &'a mut BTreeMap<IdempotencyKey, ToolExecutionOutcome>,
@@ -30,8 +31,11 @@ where
             .tools
             .plan_model_call(resolved_tool_plan, execution_id, call.clone())
         {
-            Ok(plan) => {
+            Ok(mut plan) => {
                 if resolved_tool_plan.validates_execution_plan(&plan) {
+                    if let Some(bytes) = context.preview_bytes {
+                        plan.bound_preview(bytes)?;
+                    }
                     plans.push(plan);
                     prepared.push(PreparedToolCall::Planned);
                 } else {
@@ -53,6 +57,10 @@ where
     let planned_outcome_count = plans.len();
     let scheduled = {
         let observe_children = durability_stage.is_some();
+        let result_pages = context
+            .output_publisher
+            .zip(context.preview_bytes)
+            .filter(|_| resolved_tool_plan.can_read_output());
         let mut checkpoint_receipt = |checkpoint: tool_scheduler::ExecutionCheckpoint<'_>| {
             let outcome = match checkpoint {
                 tool_scheduler::ExecutionCheckpoint::Parent(outcome) => outcome,
@@ -62,7 +70,8 @@ where
                             message: "child checkpoint requires an ArtifactStore".to_owned(),
                         }
                     })?;
-                    observation.checkpoint.output_captures = publish(&observation.captures)?;
+                    observation.checkpoint.output_captures =
+                        output_capture::publish_captures(publish, &observation.captures)?;
                     observation.checkpoint.validate()?;
                     let stage = durability_stage.as_deref_mut().ok_or_else(|| {
                         AgentLoopError::ToolOutputPublication {
@@ -76,6 +85,9 @@ where
                 }
             };
             output_capture::publish_outcome(context.output_publisher, outcome)?;
+            if let Some((publish, bytes)) = result_pages {
+                output_capture::bound_result(publish, &mut outcome.result, bytes)?;
+            }
             outcome.receipt.validate_output_captures(&outcome.result)?;
             if let Some(stage) = durability_stage.as_deref_mut() {
                 stage(ChatDurabilityCheckpoint::ExecutionReceipt(outcome))?;

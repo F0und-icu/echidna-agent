@@ -68,7 +68,7 @@ fn environment_prompt_revision_resumes_known_generations_without_rewriting_selec
             InitialSelection,
             Response(200, text_response("resumed", "environment-resumed")),
         ]);
-        let config = write_config(harness.path(), &server.base_url);
+        let config = write_context_window_config(harness.path(), &server.base_url, 272_000);
         let output = f2a_wait_child(
             spawn_f2a_chat(
                 root.path(),
@@ -173,7 +173,7 @@ fn environment_guidance_delivers_actual_dialect_observations_and_versioned_promp
             text_response("observed dialects retained", "environment-done"),
         ),
     ]);
-    let config = write_config(harness.path(), &server.base_url);
+    let config = write_context_window_config(harness.path(), &server.base_url, 272_000);
     let output = f2a_wait_child(
         spawn_f2a_chat(
             &alias,

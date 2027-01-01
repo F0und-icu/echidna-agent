@@ -21,6 +21,109 @@ fn capabilities(window: u32, output: Option<u32>) -> ModelCapabilities {
 }
 
 #[test]
+fn million_window_reports_the_rejected_guard_and_shares_the_remaining_preview() {
+    use crate::app::agent_loop::{AgentLoopError, ContextReading, ContinuationRejection};
+    use crate::domain::context::{
+        ContextFragment, ContextFragmentContent, ContextFragmentId, ContextFragmentPriority,
+        ContextFragmentSource, ContextPlannerError, FragmentCachePolicy, tool_schema_token_cost,
+    };
+    let budget = ContextBudget::new(1_048_576, 131_072, 131_072).unwrap();
+    let planner = ContextPlanner::current();
+    let caps = capabilities(1_048_576, None);
+    let root = crate::support::TemporaryDirectory::new("capacity-guards");
+    let mut tools = ToolRegistry::for_project(root.path()).specs();
+    tools.truncate(1);
+    let extra = 15_371 - tool_schema_token_cost(&tools).unwrap();
+    tools[0]
+        .description
+        .push_str(&"x".repeat(4 * extra as usize));
+    assert_eq!(tool_schema_token_cost(&tools).unwrap(), 15_371);
+    let fragment = |tokens: usize| {
+        ContextFragment::new(
+            ContextFragmentId::new("fixture").unwrap(),
+            ContextFragmentSource::BasePrompt,
+            ContextFragmentPriority::Required,
+            FragmentCachePolicy::DoNotCache,
+            ContextFragmentContent::Instructions {
+                text: "a".repeat(tokens * 4 - 2),
+            },
+        )
+        .unwrap()
+    };
+    let mut components = None;
+    let error = planner
+        .compile_with_capacity_breakdown(
+            vec![fragment(813_670)],
+            budget,
+            &caps,
+            tools.clone(),
+            Default::default(),
+            None,
+            &mut components,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        ContextPlannerError::RequiredFragmentsExceedBudget {
+            required_tokens: 813_670,
+            input_token_limit: 771_061
+        }
+    );
+    let stopped = ContextReading::rejected(budget, components.unwrap(), &error.into()).unwrap();
+    assert_eq!(stopped.stage, "required");
+    assert_eq!(
+        stopped.needed - u64::from(budget.input_token_limit()),
+        42_609
+    );
+    assert!(stopped.delivery.is_none());
+    let plan = planner
+        .compile(
+            vec![fragment(780_992 - 15_371)],
+            budget,
+            &caps,
+            tools,
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    let accepted = ContextReading::plan(&plan, None);
+    assert_eq!(accepted.needed, 780_992);
+    assert!(accepted.under_pressure());
+    let mut actual = plan.model_input();
+    actual.instructions.push_str(&"b".repeat(5_965 * 4));
+    let error = planner
+        .validate_rendered_model_input(&actual, budget)
+        .unwrap_err();
+    let ContextPlannerError::RenderedInputExceedsBudget {
+        rendered_input_tokens,
+        input_token_limit,
+    } = error
+    else {
+        panic!("{error}")
+    };
+    let stopped = ContextReading::rejected(
+        budget,
+        plan.capacity,
+        &AgentLoopError::ProviderContinuationUnavailable {
+            reason: ContinuationRejection::DeliveryBudgetExceeded {
+                rendered_input_tokens,
+                input_token_limit,
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(stopped.stage, "delivery");
+    assert_eq!(stopped.delivery, Some(786_957));
+    assert_eq!(stopped.needed - u64::from(input_token_limit), 525);
+    assert_eq!(accepted.needed, 780_992);
+    let allowance = budget.preview_bytes(accepted.needed, 1);
+    assert!(allowance < 5_440 * 4);
+    assert_eq!(budget.preview_bytes(accepted.needed, 4) * 4, allowance);
+    assert!(budget.preview_bytes(0, 1) > budget.preview_bytes(500_000, 1));
+    assert!(budget.preview_bytes(stopped.needed, 2) > 0);
+}
+
+#[test]
 fn compiled_fixed_cost_agrees_with_independent_rendered_input_validation() {
     use crate::domain::context::{
         ContextFragment, ContextFragmentContent, ContextFragmentId, ContextFragmentPriority,
@@ -65,9 +168,20 @@ fn compiled_fixed_cost_agrees_with_independent_rendered_input_validation() {
                 None,
             )
             .unwrap();
-        let tokens = planner
-            .estimate_rendered_model_input(&plan.model_input())
+        let mut input = plan.model_input();
+        let tokens = planner.estimate_rendered_model_input(&input, &[]).unwrap();
+        let suffix = [
+            ContentItem::user_text("result\n中文"),
+            ContentItem::user_text("b"),
+        ];
+        let joined = planner
+            .estimate_rendered_model_input(&input, &suffix)
             .unwrap();
+        input.content_items.extend(suffix);
+        assert_eq!(
+            joined,
+            planner.estimate_rendered_model_input(&input, &[]).unwrap()
+        );
         let exact = ContextBudget::new(tokens, 0, 0).unwrap();
         assert!(
             planner
@@ -357,11 +471,28 @@ fn policy_uses_actual_usable_capacity_and_has_no_old_long_window_content_ceiling
     .unwrap();
     assert_eq!(capped.summary_bytes(), 4096);
     assert_eq!(capped.tool_output_bytes(), 4096);
+    let tools = ToolRegistry::for_project(".").with_window_policy(capped);
+    let call = ToolCall::new(
+        ToolCallId::new("read"),
+        ToolName::new("read_output"),
+        serde_json::json!({"blob_id":"a".repeat(64), "max_bytes":4096}),
+    );
+    let mut plan = tools.plan(ExecutionId::new("paged"), call).unwrap();
+    assert_eq!(plan.readback_bytes(4096), 4096);
+    plan.bound_preview(900).unwrap();
+    assert_eq!(plan.readback_bytes(4096), 300);
+    assert_eq!(plan.readback_bytes(12), 12);
 }
 
 #[test]
 fn config_defaults_validation_and_fingerprint_share_one_policy_snapshot() {
     let default: crate::provider_composition::RuntimeSettings = toml::from_str("").unwrap();
+    assert!(default.auto_compact);
+    assert!(
+        !toml::from_str::<crate::provider_composition::RuntimeSettings>("auto_compact = false")
+            .unwrap()
+            .auto_compact
+    );
     assert_eq!(default.context_budget, ContextBudgetPolicy::default());
     let configured: crate::provider_composition::RuntimeSettings = toml::from_str(
         "[context_budget]\npressure_bps = 7500\ntarget_bps = 4000\nsummary_bps = 300\ncompaction_reference_items = 42\n"

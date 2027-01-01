@@ -1094,7 +1094,7 @@ fn partial_excerpt_retains_complete_protected_constraint_and_resumes() {
         assert_eq!(selections.len(), if valid { 3 } else { 2 });
         if valid {
             let selected = selections[2];
-            assert_eq!(selected["payload"]["request_proof_version"], 12);
+            assert_eq!(selected["payload"]["request_proof_version"], 15);
             let range = &selected["payload"]["selected_excerpts"][0];
             let constraint = &selected["payload"]["selected_constraints"][0];
             assert_eq!(range["source_event_id"], constraint["source_event_id"]);
@@ -1619,12 +1619,12 @@ fn hot_task_selection_preserves_local_history_and_verifiable_resume_without_extr
             .iter()
             .map(|(_, e)| e["payload"]["request_proof_version"].as_u64().unwrap())
             .collect::<Vec<_>>(),
-        [14, 14, 12, 14]
+        [17, 17, 15, 17]
     );
     for (index, field, value) in [
         (0, "sample_event_id", json!("not-a-sample")),
-        (2, "request_proof_version", json!(14)),
-        (3, "request_proof_version", json!(12)),
+        (2, "request_proof_version", json!(17)),
+        (3, "request_proof_version", json!(15)),
     ] {
         let (position, _) = selections[index];
         let mut changed = events[..=position].to_vec();

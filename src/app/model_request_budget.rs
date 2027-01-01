@@ -48,9 +48,19 @@ impl ModelRequestBudget {
     /// Reserve before audit/dispatch. A later local or transport failure is
     /// not refunded; admitted attempts are not claimed as delivered requests.
     pub(crate) fn admit(&self, role: ProviderSessionRole) -> Result<(), usize> {
+        self.admit_reserving(role, 0)
+    }
+
+    /// A retry for one handoff node cannot consume the admissions needed
+    /// by the remaining nodes or the next Primary sample in an active Turn.
+    pub(crate) fn admit_reserving(
+        &self,
+        role: ProviderSessionRole,
+        reserve: usize,
+    ) -> Result<(), usize> {
         let mut counts = self.counts.lock().expect("request admission lock poisoned");
         if let Some(limit) = self.limit
-            && counts.total() >= limit
+            && counts.total() >= limit.saturating_sub(reserve)
         {
             return Err(limit);
         }
